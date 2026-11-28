@@ -86,6 +86,11 @@ jobs:
       - name: Install dependencies
         run: uv sync --locked --extra kumo
 
+      - name: Install the relate CLI the graph tests clone with
+        run: |
+          make relate-cli
+          echo "$PWD/dev_tools/bin" >> "$GITHUB_PATH"
+
       - name: Start the NDB cluster
         run: docker compose -f dev_tools/ndb/docker-compose.yml up -d --wait
 

@@ -7974,6 +7974,52 @@
         ]
       }
     },
+    "/api/graph": {
+      "get": {
+        "description": "Where the graph is published and what it holds: the publish time, the\ngraph model version, and the count of each label and relationship type.\n\n``published`` is false, with no counts, before the graph job first ran.",
+        "operationId": "get_graph_api_graph_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Get Graph Api Graph Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Graph",
+        "tags": [
+          "graph"
+        ]
+      }
+    },
+    "/api/graph/publish": {
+      "post": {
+        "description": "Start the graph job, unless a run is already queued or running.\n\n404 when the system has no graph job, which a system built before the\ngraph job existed does not.",
+        "operationId": "publish_graph_api_graph_publish_post",
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StatusResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Publish Graph",
+        "tags": [
+          "graph"
+        ]
+      }
+    },
     "/api/me": {
       "get": {
         "description": "The verified caller: Hopsworks username, ontology role and its permissions.",

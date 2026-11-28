@@ -10,8 +10,8 @@ none (:func:`auto_ontology.infra.feature_flags.seed_from_config`,
 source, or only ``--source <data source name>``. A failure in one source does
 not stop the others. Afterwards the tagging rules are replayed and, when
 semantic compilation is switched on, the compile job is started, so a new
-source reaches chat without waiting for the nightly compile. The exit code is
-non-zero when any source failed.
+source reaches chat without waiting for the nightly compile; when it is off,
+the graph job is. The exit code is non-zero when any source failed.
 """
 
 from __future__ import annotations
@@ -84,12 +84,15 @@ def main(argv: list[str]) -> int:
             replay_rules("ingest")
     logger.info("Ingest finished: %d source(s) succeeded, %d failed", succeeded, failed)
 
-    # After the lease is released: the compile job takes it in its own pod.
-    if succeeded and is_semantic_compilation_enabled():
-        from auto_ontology.hopsworks.jobs import start_pipeline_job
+    # After the lease is released: the compile and graph jobs take it in their
+    # own pods. A compile run starts the graph job when it ends.
+    from auto_ontology.hopsworks.jobs import start_graph_job, start_pipeline_job
 
+    if succeeded and is_semantic_compilation_enabled():
         try:
             start_pipeline_job("compile")
         except Exception:
             logger.exception("Could not start the compile job")
+    elif succeeded:
+        start_graph_job()
     return 1 if failed else 0

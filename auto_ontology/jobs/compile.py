@@ -9,7 +9,8 @@ others), reconciles the semantic vectors, propagates PII tags to the new
 attributes, and replays the tagging rules. The pass is recorded in
 ``semantic_compilation_history`` with its stage as it goes. A pass is skipped
 while semantic compilation is switched off in Settings, unless ``--force``.
-The exit code is non-zero when any database failed.
+A pass that ran starts the graph job. The exit code is non-zero when any
+database failed.
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ import argparse
 import logging
 import time
 
+from auto_ontology.hopsworks.jobs import start_graph_job
 from auto_ontology.ingestion_service.config import is_semantic_compilation_enabled
 from auto_ontology.ingestion_service.history import (
     RUN_FAILED,
@@ -83,4 +85,6 @@ def main(argv: list[str]) -> int:
         if not args.force and not is_semantic_compilation_enabled():
             logger.info("Semantic compilation is switched off in Settings; skipping")
             return 0
-        return 0 if compile_all() else 1
+        succeeded = compile_all()
+    start_graph_job()
+    return 0 if succeeded else 1

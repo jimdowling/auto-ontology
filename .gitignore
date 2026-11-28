@@ -6,6 +6,9 @@
 .venv/
 **/__pycache__/
 
+# make relate-cli
+dev_tools/bin/
+
 # Build artefacts (e.g. auto-ontology-mcp wheels from `uv build`)
 dist/
 *.egg-info/

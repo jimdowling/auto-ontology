@@ -59,3 +59,23 @@ def test_a_mismatch_is_a_config_error(change, message: str) -> None:
     change(document)
     with pytest.raises(ConfigError, match=message):
         parse(document)
+
+
+def test_the_app_and_a_job_find_the_same_graph(tmp_path, monkeypatch) -> None:
+    from auto_ontology.hopsworks import config
+
+    mount = tmp_path / "hopsfs"
+    system = mount / "Resources" / "sales-ontology"
+    system.mkdir(parents=True)
+    (system / "ontology.yaml").write_text("schema_version: 1\n")
+    monkeypatch.setattr(config, "_HOPSFS_MOUNT", mount)
+
+    monkeypatch.chdir(system)
+    monkeypatch.delenv("ONTOLOGY_CONFIG", raising=False)
+    from_app = config.graph_path()
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("ONTOLOGY_CONFIG", "Resources/sales-ontology/ontology.yaml")
+    from_job = config.graph_path()
+
+    assert from_app == from_job == (system / "relate.db").resolve()

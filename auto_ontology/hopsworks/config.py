@@ -89,6 +89,18 @@ def config_path() -> str:
     return os.environ.get("ONTOLOGY_CONFIG", "ontology.yaml")
 
 
+def graph_path() -> Path:
+    """Where the ontology graph is published: ``relate.db`` beside ``ontology.yaml``.
+
+    Absolute. The app reads ``./ontology.yaml`` in the system directory and a job
+    names it by its project-relative path, so both resolve to the same directory
+    under ``/hopsfs``.
+    """
+    path = config_path()
+    located = _resolve(path) or Path(path)
+    return located.resolve().parent / "relate.db"
+
+
 def parse(document: dict[str, Any]) -> OntologyConfig:
     """Validate a loaded ``ontology.yaml``. Raises :class:`ConfigError` on any mismatch."""
     try:

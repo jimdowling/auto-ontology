@@ -58,3 +58,27 @@ def test_the_context_manager_releases_on_error() -> None:
     with pytest.raises(LeaseHeldError):
         with pipeline_lease():
             pass
+
+
+def test_a_waiting_job_takes_the_lease_once_it_is_released(monkeypatch) -> None:
+    import threading
+
+    from auto_ontology.jobs import runtime
+
+    monkeypatch.setattr(runtime, "WAIT_POLL_SECONDS", 0.1)
+    assert runtime.acquire("pipeline", "compile#1")
+    releaser = threading.Timer(0.5, runtime.release, ("pipeline", "compile#1"))
+    releaser.start()
+    with runtime.pipeline_lease(wait_seconds=10):
+        assert not runtime.acquire("pipeline", "other#2")
+    releaser.join()
+
+
+def test_a_waiting_job_gives_up_at_its_deadline(monkeypatch) -> None:
+    from auto_ontology.jobs import runtime
+
+    monkeypatch.setattr(runtime, "WAIT_POLL_SECONDS", 0.1)
+    assert runtime.acquire("pipeline", "compile#1")
+    with pytest.raises(runtime.LeaseHeldError):
+        with runtime.pipeline_lease(wait_seconds=0.3):
+            pass

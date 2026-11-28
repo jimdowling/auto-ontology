@@ -16,6 +16,7 @@ import argparse
 import logging
 from pathlib import Path
 
+from auto_ontology.hopsworks.jobs import start_graph_job
 from auto_ontology.jobs.runtime import pipeline_lease
 
 logger = logging.getLogger(__name__)
@@ -44,4 +45,5 @@ def main(argv: list[str]) -> int:
     with pipeline_lease():
         summary = import_model(_read(args.file), replace=not args.merge, embed=True)
     logger.info("Imported %s: %s", args.file, summary)
+    start_graph_job()
     return 0

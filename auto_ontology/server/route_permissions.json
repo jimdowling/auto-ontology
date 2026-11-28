@@ -110,6 +110,9 @@
   "GET /api/exploration/terms/{}/path/{}": [
     "catalog:read"
   ],
+  "GET /api/graph": [
+    "catalog:read"
+  ],
   "GET /api/health": [],
   "GET /api/me": [],
   "GET /api/owners": [
@@ -213,6 +216,9 @@
   ],
   "POST /api/custom-prompts": [
     "prompt:create"
+  ],
+  "POST /api/graph/publish": [
+    "catalog:edit"
   ],
   "POST /api/model/export": [
     "modelInterchange:export"

@@ -36,6 +36,7 @@ from auto_ontology.server.conversations.router import router as conversations_ro
 from auto_ontology.server.settings.router import router as settings_router  # noqa: E402
 from auto_ontology.server.datasources.router import router as datasources_router  # noqa: E402
 from auto_ontology.server.exploration.router import router as exploration_router  # noqa: E402
+from auto_ontology.server.graph.router import router as graph_router  # noqa: E402
 from auto_ontology.server.health.router import router as health_router  # noqa: E402
 from auto_ontology.server.metadata.router import router as metadata_router  # noqa: E402
 from auto_ontology.server.rules.router import router as rules_router  # noqa: E402
@@ -137,6 +138,7 @@ def create_app() -> FastAPI:
     )
     app.include_router(search_router, prefix="/api", tags=["search"])
     app.include_router(sources_router, prefix="/api", tags=["sources"])
+    app.include_router(graph_router, prefix="/api", tags=["graph"])
 
     # Last, so every API route matches before the UI's catch-all mount. The
     # directory exists in the image (the Vite build writes it), not in a

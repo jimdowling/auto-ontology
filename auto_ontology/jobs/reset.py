@@ -16,6 +16,7 @@ import argparse
 import logging
 
 from auto_ontology.dal.reset import delete_all_data, delete_semantic_layer
+from auto_ontology.hopsworks.jobs import start_graph_job
 from auto_ontology.jobs.compile import compile_all
 from auto_ontology.jobs.runtime import pipeline_lease
 
@@ -35,7 +36,10 @@ def main(argv: list[str]) -> int:
         if args.all:
             result = delete_all_data(args.database)
             logger.info("Removed database %s: %s", args.database, result)
-            return 0
-        deleted = delete_semantic_layer(args.database)
-        logger.info("Deleted %d semantic rows; compiling again", deleted)
-        return 0 if compile_all() else 1
+            status = 0
+        else:
+            deleted = delete_semantic_layer(args.database)
+            logger.info("Deleted %d semantic rows; compiling again", deleted)
+            status = 0 if compile_all() else 1
+    start_graph_job()
+    return status

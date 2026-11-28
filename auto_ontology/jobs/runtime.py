@@ -17,6 +17,7 @@ import logging
 import os
 import socket
 import threading
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import timedelta
@@ -33,6 +34,7 @@ logger = logging.getLogger(__name__)
 PIPELINE_LEASE = "pipeline"
 LEASE_SECONDS = 600
 RENEW_SECONDS = 120
+WAIT_POLL_SECONDS = 15
 
 
 class LeaseHeldError(RuntimeError):
@@ -99,13 +101,17 @@ def release(name: str, holder: str) -> None:
 
 
 @contextmanager
-def pipeline_lease() -> Iterator[None]:
+def pipeline_lease(wait_seconds: float = 0) -> Iterator[None]:
     """Hold the pipeline lease for the block. Raises :class:`LeaseHeldError`
-    when another job holds it, and the schema error when the schema is behind."""
+    when another job still holds it after ``wait_seconds``, and the schema error
+    when the schema is behind."""
     require_current_schema()
     holder = _holder()
-    if not acquire(PIPELINE_LEASE, holder):
-        raise LeaseHeldError("another ontology pipeline job is running")
+    deadline = time.monotonic() + wait_seconds
+    while not acquire(PIPELINE_LEASE, holder):
+        if time.monotonic() >= deadline:
+            raise LeaseHeldError("another ontology pipeline job is running")
+        time.sleep(WAIT_POLL_SECONDS)
     stop = threading.Event()
 
     def keep_alive() -> None:

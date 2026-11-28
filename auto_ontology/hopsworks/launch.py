@@ -38,6 +38,7 @@ JOB_MODULES = {
     "embed": "embed",
     "reset": "reset",
     "import": "import_model",
+    "graph": "graph",
 }
 
 
@@ -122,8 +123,8 @@ def app() -> None:
 
 
 def job(step: str) -> None:
-    """Run one pipeline step (``ingest``, ``compile``, ``embed``, ``reset``, ``import``).
-    Does nothing in a spawned child process."""
+    """Run one pipeline step (``ingest``, ``compile``, ``embed``, ``reset``,
+    ``import``, ``graph``). Does nothing in a spawned child process."""
     if _in_spawned_child():
         return
     logging.basicConfig(

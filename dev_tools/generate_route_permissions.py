@@ -31,6 +31,8 @@ EXTRA: dict[str, list[str]] = {
     "DELETE /api/sources/{}": ["connection:manage"],
     "POST /api/semantic-compilation/trigger": ["semanticCompilation:manage"],
     "GET /api/sql-attributes": ["catalog:read"],
+    "GET /api/graph": ["catalog:read"],
+    "POST /api/graph/publish": ["catalog:edit"],
 }
 
 #: Routes upstream had that the Hopsworks app does not serve.

@@ -4,7 +4,7 @@
 
 """Starting the ontology's Hopsworks jobs from the app.
 
-The ingest, compile, embed, reset and import jobs are named in
+The ingest, compile, embed, reset, import and graph jobs are named in
 ``ontology.yaml``. A job the app starts runs as the app's starter, with that
 member's credentials. Starting a job that already has an execution queued or
 running does nothing, so repeated edits collapse into one embed run and a
@@ -94,3 +94,20 @@ def start_pipeline_job(step: str, args: str | None = None) -> bool:
     job.run(args=run_arguments(job, args), await_termination=False)
     logger.info("Started the %s job", step)
     return True
+
+
+def start_graph_job() -> bool:
+    """Start the graph job after the ontology changed; returns whether a run started.
+
+    Never raises: a system built before the graph job existed has none in
+    ``ontology.yaml``, and a run that cannot start leaves the graph to the next one.
+    A run already waiting for the pipeline lease reads the store after the
+    current job, so a second start is not needed.
+    """
+    try:
+        return start_pipeline_job("graph")
+    except UnknownJobError:
+        logger.info("ontology.yaml names no graph job; the graph is not published")
+    except Exception:
+        logger.exception("Could not start the graph job")
+    return False

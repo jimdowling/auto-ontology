@@ -33,10 +33,11 @@ PORTED = {
     "catalog.store.rows": "auto_ontology.catalog.store.rows",
     "catalog.store.schemas": "auto_ontology.catalog.store.schemas",
     "groups": "auto_ontology.dal.groups",
+    "pii": "auto_ontology.dal.pii",
+    "rules": "auto_ontology.dal.rules",
 }
 PARTIAL = {
     "tags": "auto_ontology.dal.tags",
-    "pii": "auto_ontology.dal.pii",
     "users": "auto_ontology.dal.users",
     "zones": "auto_ontology.dal.zones",
     "owners": "auto_ontology.dal.owners",

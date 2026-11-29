@@ -454,12 +454,95 @@ _ACCESS_STEPS = (
 )
 # endregion
 
+# region governance
+# ---------------------------------------------------------------------------
+# Governance group: Tag and Rule
+#
+#   (Term|Table|Column|ColumnAttribute|SqlAttribute)-[:TAGGED]->(Tag)
+#       a label: ``tagged``, ``tagged_by``, and ``rule_id`` when a rule
+#       applied it
+#   (Rule)-[:APPLIES {position}]->(Tag)
+#       the tags a rule applies, in the order they were picked
+#
+# A rule's labels are found through the tags it applies: its id is a property
+# of the ``TAGGED`` relationship, which relate 1.4.0 finds only by walking
+# every one of the type, while the tags lead to theirs.
+# ---------------------------------------------------------------------------
+
+TAG = "Tag"
+RULE = "Rule"
+TAGGED = "TAGGED"
+APPLIES = "APPLIES"
+
+
+def name_key(name: str) -> str:
+    """``lower(trim(name))`` as MySQL computed the unique key of a tag or a
+    rule: ``TRIM`` strips spaces only."""
+    return name.strip(" ").lower()
+
+
+_GOVERNANCE_MODELS = (
+    NodeModel(
+        TAG,
+        (
+            _ID,
+            Property("name"),
+            Property("created", default=utcnow),
+            Property("modified"),
+            Property("created_by"),
+            Property("modified_by"),
+        ),
+        key=("name_key",),
+        derived={"name_key": ("name", name_key)},
+    ),
+    NodeModel(
+        RULE,
+        (
+            _ID,
+            Property("name"),
+            Property("search_term"),
+            Property("text_match_option", default="contains"),
+            Property("filters", encode=_json(), decode=_from_json, default="{}"),
+            Property("created", default=utcnow),
+            Property("modified"),
+            Property("created_by"),
+            Property("modified_by"),
+        ),
+        key=("name_key",),
+        derived={"name_key": ("name", name_key)},
+    ),
+)
+
+#: A tag and a rule own nothing: their relationships go with them.
+_GOVERNANCE_OWNED: dict[str, tuple[tuple[str, str], ...]] = {}
+
+_GOVERNANCE_STEPS = (
+    Step(
+        "governance-1",
+        (
+            _unique("tag_id", TAG, "id"),
+            # Unique rather than a node key: ``name_key`` is derived on every
+            # write, and the catalog tests declare the same uniqueness for
+            # their stand-in tags, which relate refuses beside a node key.
+            _unique("tag_name_key", TAG, "name_key"),
+            _unique("rule_id", RULE, "id"),
+            _unique("rule_name_key", RULE, "name_key"),
+        ),
+    ),
+)
+# endregion
+
 # ---------------------------------------------------------------------------
 # All groups
 # ---------------------------------------------------------------------------
 
 MODELS: dict[str, NodeModel] = {
-    model.label: model for model in (*_CATALOG_MODELS, *_ACCESS_MODELS)
+    model.label: model
+    for model in (
+        *_CATALOG_MODELS,
+        *_ACCESS_MODELS,
+        *_GOVERNANCE_MODELS,
+    )
 }
 
 #: Deleting a node of the key label deletes the nodes it owns: for each
@@ -468,9 +551,9 @@ MODELS: dict[str, NodeModel] = {
 #: goes with it. Nothing else does: a node reached by a relationship that is
 #: not listed survives. A group whose nodes hang off another group's adds to
 #: that label's entry.
-OWNED: dict[str, tuple[tuple[str, str], ...]] = {**_CATALOG_OWNED}
+OWNED: dict[str, tuple[tuple[str, str], ...]] = {**_CATALOG_OWNED, **_GOVERNANCE_OWNED}
 
-STEPS: tuple[Step, ...] = (*_CATALOG_STEPS, *_ACCESS_STEPS)
+STEPS: tuple[Step, ...] = (*_CATALOG_STEPS, *_ACCESS_STEPS, *_GOVERNANCE_STEPS)
 
 
 def node(label: str) -> NodeModel:

@@ -182,6 +182,9 @@ def prepare(model: dict[str, Any]) -> list[str]:
     converter would turn into a dimension: it becomes a metric. A field of a
     temporal datatype is marked as a time dimension. A row-level expression
     loses the table qualifiers of its SQL, which a dimension does not have.
+    A dataset with a single-column key and a time dimension gets a metric
+    ``<dataset>_count`` of its distinct keys unless a metric counts them
+    already, so a source with no aggregate in its history still has one.
     """
     report: list[str] = []
     datasets = {str(dataset["name"]) for dataset in model.get("datasets") or []}
@@ -225,9 +228,63 @@ def prepare(model: dict[str, Any]) -> list[str]:
                     entry["expression"] = tree.sql(dialect="snowflake")
             kept.append(found)
         dataset["fields"] = kept
+        counted = _count(dataset, metrics, taken)
+        if counted is not None:
+            report.append(
+                f"metric {counted} added: the number of {dataset['name']} rows, "
+                f"by its key {dataset['primary_key'][0]}"
+            )
     if not metrics:
         model.pop("metrics")
     return report
+
+
+def _count(
+    dataset: dict[str, Any], metrics: list[dict[str, Any]], taken: set[str]
+) -> str | None:
+    """Add the metric ``<dataset>_count``, the number of distinct keys of a
+    dataset with a single-column key and a time dimension, unless a metric is
+    already that count; returns the name added, or ``None``."""
+    keys = dataset.get("primary_key") or []
+    fields = {str(found["name"]): found for found in dataset.get("fields") or []}
+    if len(keys) != 1 or str(keys[0]) not in fields:
+        return None
+    if not any(
+        (found.get("dimension") or {}).get("is_time") for found in fields.values()
+    ):
+        return None
+    key = _parse(_expression(fields[str(keys[0])])[1])
+    if not isinstance(key, exp.Column):
+        return None
+    name = str(dataset["name"])
+    for metric in metrics:
+        tree = _parse(_expression(metric)[1])
+        counted = tree.find(exp.Column) if isinstance(tree, exp.Count) else None
+        if (
+            counted is not None
+            and counted.name == key.name
+            and counted.table in ("", name)
+        ):
+            return None
+    made = f"{name}_count"
+    if made in taken:
+        return None
+    taken.add(made)
+    metrics.append(
+        {
+            "name": made,
+            "expression": {
+                "dialects": [
+                    {
+                        "dialect": "ANSI_SQL",
+                        "expression": f"COUNT(DISTINCT {name}.{key.name})",
+                    }
+                ]
+            },
+            "description": f"Number of {name} rows, counted by {keys[0]}",
+        }
+    )
+    return made
 
 
 def _valid(name: str, used: Iterable[str]) -> str:
@@ -315,6 +372,25 @@ def _readable(text: str, binding: Binding) -> str | None:
     return tree.sql(dialect="snowflake")
 
 
+def _unreadable(text: str, binding: Binding) -> str:
+    """Why ``text``, which :func:`_readable` refused, cannot be written in
+    feature names: the first column it reads that is not mounted, or whose
+    feature carries another name."""
+    tree = None if _IDENTIFIER.match(text) else _parse(text)
+    columns = [text] if tree is None else [c.name for c in tree.find_all(exp.Column)]
+    mounted = {source.lower(): feature for source, feature in binding.features.items()}
+    for column in columns:
+        feature = mounted.get(column.lower())
+        if feature is None:
+            return f"it reads column {column}, which the feature group does not mount"
+        if feature.lower() != column.lower():
+            return (
+                f"it reads column {column} through feature {feature}, and the "
+                "semantic layer addresses a column by its feature's name"
+            )
+    return "it reads a column the semantic layer cannot address"
+
+
 def _columns(state: _Models, bound: Mapping[str, Binding]) -> None:
     """Write every expression in feature names, and leave out what reads a
     column the semantic layer cannot address."""
@@ -323,30 +399,32 @@ def _columns(state: _Models, bound: Mapping[str, Binding]) -> None:
         for kind in ("entities", "dimensions"):
             kept = []
             for element in model.get(kind) or []:
-                text = _readable(str(element.get("expr") or element["name"]), binding)
+                source = str(element.get("expr") or element["name"])
+                text = _readable(source, binding)
                 if text is None:
                     state.report.append(
-                        f"{model['name']}.{element['name']} left out: it reads a "
-                        "column that has no feature named after it"
+                        f"{model['name']}.{element['name']} left out: "
+                        f"{_unreadable(source, binding)}"
                     )
                     continue
                 if text != element["name"]:
                     element["expr"] = text
                 kept.append(element)
             model[kind] = kept
-    unreadable = set()
+    unreadable: dict[str, str] = {}
     for metric in state.metrics:
         owner = state.model_of(metric)
         if owner is None:
             continue
         params = metric["type_params"]
-        text = _readable(str(params.get("expr") or ""), bound[owner])
+        source = str(params.get("expr") or "")
+        text = _readable(source, bound[owner])
         if text is None:
-            unreadable.add(metric["name"])
+            unreadable[metric["name"]] = _unreadable(source, bound[owner])
         else:
             params["expr"] = text
-    if unreadable:
-        state.drop_metrics(unreadable, "it reads a column with no feature of its name")
+    for name, reason in unreadable.items():
+        state.drop_metrics({name}, reason)
 
 
 def _entities(state: _Models, ossie: Mapping[str, Any]) -> None:

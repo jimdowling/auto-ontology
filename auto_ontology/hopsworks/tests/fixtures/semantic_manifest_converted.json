@@ -331,6 +331,21 @@
       }
     },
     {
+      "name": "customer_count",
+      "description": "Number of customer rows, counted by customer_number",
+      "type": "simple",
+      "type_params": {
+        "expr": "customer_id",
+        "input_measures": [],
+        "metric_aggregation_params": {
+          "semantic_model": "customer",
+          "agg": "count_distinct"
+        },
+        "join_to_timespine": false,
+        "is_private": false
+      }
+    },
+    {
       "name": "total_revenue",
       "description": "Sum of order totals",
       "type": "simple",
@@ -385,6 +400,21 @@
         "metric_aggregation_params": {
           "semantic_model": "order_item",
           "agg": "sum"
+        },
+        "join_to_timespine": false,
+        "is_private": false
+      }
+    },
+    {
+      "name": "payment_count",
+      "description": "Number of payment rows, counted by payment_id",
+      "type": "simple",
+      "type_params": {
+        "expr": "payment_id",
+        "input_measures": [],
+        "metric_aggregation_params": {
+          "semantic_model": "payment",
+          "agg": "count_distinct"
         },
         "join_to_timespine": false,
         "is_private": false

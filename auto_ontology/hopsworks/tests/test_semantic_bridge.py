@@ -123,6 +123,8 @@ def test_aggregates_become_metrics_and_dates_time_dimensions(
         "order_count",
         "average_order_value",
         "units_sold",
+        "customer_count",
+        "payment_count",
     }
     # A bare column is qualified by its dataset, which a metric needs.
     assert _expression(metrics["units_sold"]) == "SUM(order_item.quantity)"
@@ -141,8 +143,42 @@ def test_aggregates_become_metrics_and_dates_time_dimensions(
     }
     line_total = _expression(fields[("order_item", "order_item_line_total")])
     assert line_total == "quantity * unit_price"
-    assert len(report) == 8
+    assert len(report) == 10
     assert "order_item.units_sold is an aggregate: metric units_sold" in report
+
+
+def test_a_dataset_with_a_key_and_a_date_gets_a_count_metric(
+    ossie: dict[str, Any],
+) -> None:
+    report = prepare(ossie)
+
+    metrics = {metric["name"]: metric for metric in ossie["metrics"]}
+    # The key is customer_number, a field over the column customer_id.
+    assert (
+        _expression(metrics["customer_count"]) == "COUNT(DISTINCT customer.customer_id)"
+    )
+    assert _expression(metrics["payment_count"]) == "COUNT(DISTINCT payment.payment_id)"
+    assert (
+        "metric customer_count added: the number of customer rows, "
+        "by its key customer_number"
+    ) in report
+    # order_count already counts the orders; product and order_item have no date.
+    assert not {
+        "order_count_2",
+        "order_count_count",
+        "product_count",
+        "order_item_count",
+    } & set(metrics)
+    assert sum(line.startswith("metric ") for line in report) == 2
+
+
+def test_no_count_metric_without_a_single_column_key(ossie: dict[str, Any]) -> None:
+    payment = next(d for d in ossie["datasets"] if d["name"] == "payment")
+    payment["primary_key"] = ["payment_id", "order_id"]
+
+    prepare(ossie)
+
+    assert "payment_count" not in {metric["name"] for metric in ossie["metrics"]}
 
 
 def test_the_manifest_is_bound_to_the_feature_groups(
@@ -177,6 +213,8 @@ def test_the_manifest_is_bound_to_the_feature_groups(
         "customer_lifetime_value",
         "total_revenue",
         "order_count",
+        "customer_count",
+        "payment_count",
         "average_order_value",
     }
 
@@ -290,11 +328,31 @@ def test_a_column_whose_feature_has_another_name_is_left_out(
     dimensions = {d["name"] for d in _model(converted, "customer")["dimensions"]}
     assert "customer_country" not in dimensions and "customer_email" in dimensions
     assert (
-        "customer.customer_country left out: it reads a column that has no "
-        "feature named after it"
+        "customer.customer_country left out: it reads column country through "
+        "feature billing_country, and the semantic layer addresses a column by "
+        "its feature's name"
     ) in report
     assert not {"total_revenue", "average_order_value"} & _metrics(converted)
     assert "order_count" in _metrics(converted)
+
+
+def test_a_column_the_feature_group_does_not_mount_is_left_out_as_such(
+    prepared: dict[str, Any], converted: dict[str, Any]
+) -> None:
+    bindings = _bindings()
+    customer = bindings["retail.sales.customer"]
+    bindings["retail.sales.customer"] = Binding(
+        customer.feature_group,
+        customer.version,
+        {k: v for k, v in customer.features.items() if k != "email"},
+    )
+
+    report = finish(converted, prepared, bindings)
+
+    assert (
+        "customer.customer_email left out: it reads column email, which the "
+        "feature group does not mount"
+    ) in report
 
 
 def test_a_column_is_read_by_its_feature_whatever_the_case(

@@ -374,11 +374,93 @@ _CATALOG_STEPS = (
     ),
 )
 
+# region access
+# ---------------------------------------------------------------------------
+# Access group: Zone and ZONE_OF, Group, its HAS_MEMBER Accounts
+# ---------------------------------------------------------------------------
+
+ZONE = "Zone"
+GROUP = "Group"
+ACCOUNT = "Account"
+#: Zone to the Database, Schema or Table it grants.
+ZONE_OF = "ZONE_OF"
+#: Group to an Account, a Hopsworks username, that belongs to it.
+HAS_MEMBER = "HAS_MEMBER"
+
+
+def _name_key(name: str) -> str:
+    """MySQL's ``lower(trim(name))``: ``TRIM`` strips spaces only."""
+    return name.strip(" ").lower()
+
+
+_ACCESS_MODELS = (
+    NodeModel(
+        ZONE,
+        (
+            _ID,
+            Property("name"),
+            Property("description"),
+            Property("color"),
+            Property("enabled", encode=_boolean, default=True),
+        ),
+        # Names repeat across databases: the rule is the DAL's, not a key.
+        key=("id",),
+        derived={"name_key": ("name", _name_key)},
+    ),
+    NodeModel(
+        GROUP,
+        (
+            _ID,
+            Property("name"),
+            Property("description"),
+            Property("color"),
+            Property("role"),
+            Property("created", default=utcnow),
+        ),
+        key=("name_key",),
+        derived={"name_key": ("name", _name_key)},
+    ),
+    # No row of its own in RonDB: the user id of a membership. It exists while
+    # some group has it as a member.
+    NodeModel(ACCOUNT, (Property("id"),), key=("id",)),
+)
+
+
+def _exists(name: str, label: str, prop: str) -> str:
+    return (
+        f"CREATE CONSTRAINT {name} IF NOT EXISTS "
+        f"FOR (n:{label}) REQUIRE n.{prop} IS NOT NULL"
+    )
+
+
+_ACCESS_STEPS = (
+    Step(
+        "access-1",
+        (
+            _unique("zone_id", ZONE, "id"),
+            _index("zone_name_key", ZONE, "name_key"),
+            # The NOT NULL columns of ``zone`` and ``user_group``.
+            _exists("zone_name", ZONE, "name"),
+            _exists("zone_enabled", ZONE, "enabled"),
+            _unique("user_group_id", GROUP, "id"),
+            _node_key("user_group_key", GROUP, "name_key"),
+            _exists("user_group_name", GROUP, "name"),
+            _exists("user_group_color", GROUP, "color"),
+            _exists("user_group_role", GROUP, "role"),
+            _exists("user_group_created", GROUP, "created"),
+            _node_key("account_key", ACCOUNT, "id"),
+        ),
+    ),
+)
+# endregion
+
 # ---------------------------------------------------------------------------
 # All groups
 # ---------------------------------------------------------------------------
 
-MODELS: dict[str, NodeModel] = {model.label: model for model in _CATALOG_MODELS}
+MODELS: dict[str, NodeModel] = {
+    model.label: model for model in (*_CATALOG_MODELS, *_ACCESS_MODELS)
+}
 
 #: Deleting a node of the key label deletes the nodes it owns: for each
 #: ``(relationship type, label)``, the nodes of that label at the end of its
@@ -388,7 +470,7 @@ MODELS: dict[str, NodeModel] = {model.label: model for model in _CATALOG_MODELS}
 #: that label's entry.
 OWNED: dict[str, tuple[tuple[str, str], ...]] = {**_CATALOG_OWNED}
 
-STEPS: tuple[Step, ...] = (*_CATALOG_STEPS,)
+STEPS: tuple[Step, ...] = (*_CATALOG_STEPS, *_ACCESS_STEPS)
 
 
 def node(label: str) -> NodeModel:

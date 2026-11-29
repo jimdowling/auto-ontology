@@ -443,7 +443,7 @@ def _hang_everything_on(ids: dict[str, str]) -> None:
         "CREATE (o)-[:HAS_ATTRIBUTE]->(a), (a)-[:PROPERTY_OF]->(m)\n"
         "CREATE (g:Tag {id: 'g', name: 'finance', name_key: 'finance'})\n"
         "CREATE (t)-[:TAGGED]->(g), (o)-[:TAGGED]->(g)\n"
-        "CREATE (z:Zone {id: 'z', name: 'z'}), (z)-[:ZONE_OF]->(s), (z)-[:ZONE_OF]->(t)",
+        "CREATE (z:Zone {id: 'z', name: 'z', enabled: true}), (z)-[:ZONE_OF]->(s), (z)-[:ZONE_OF]->(t)",
         {
             "order": ids["public.orders.customer_id"],
             "customer": ids["archive.customers.id"],

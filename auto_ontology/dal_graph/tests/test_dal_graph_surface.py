@@ -8,7 +8,8 @@ A ported module has exactly the public functions and classes of its
 counterpart, each with the same parameters: names, kinds and defaults. Type
 hints are left out of the comparison, since the relate side has them where
 the SQL side does not. A module the catalog group needed only part of (tags,
-PII, zone scoping) has a subset of its counterpart's, each the same.
+PII), or whose SQL-typed functions have no counterpart (zone scoping, zones,
+owners), has a subset of its counterpart's, each the same.
 """
 
 from __future__ import annotations
@@ -31,11 +32,14 @@ PORTED = {
     "catalog.store.registry": "auto_ontology.catalog.store.registry",
     "catalog.store.rows": "auto_ontology.catalog.store.rows",
     "catalog.store.schemas": "auto_ontology.catalog.store.schemas",
+    "groups": "auto_ontology.dal.groups",
 }
 PARTIAL = {
     "tags": "auto_ontology.dal.tags",
     "pii": "auto_ontology.dal.pii",
     "users": "auto_ontology.dal.users",
+    "zones": "auto_ontology.dal.zones",
+    "owners": "auto_ontology.dal.owners",
 }
 
 

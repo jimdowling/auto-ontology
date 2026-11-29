@@ -9,8 +9,10 @@ another's data. A zone covers what it has a ``ZONE_OF`` relationship to: a
 database, a schema or a table.
 
 ``resolve_table_filter`` of ``auto_ontology.dal.users`` returns a SQL
-predicate and has no counterpart here: its callers take the id set from
-:func:`resolve_accessible_catalog_ids`.
+predicate and has no counterpart here. Nothing but its own tests calls it; a
+read scoped to zones takes ``table_ids`` from
+:func:`resolve_accessible_catalog_ids` and filters with ``IN $ids``, where
+``None`` is no filter and an empty set denies.
 """
 
 from __future__ import annotations

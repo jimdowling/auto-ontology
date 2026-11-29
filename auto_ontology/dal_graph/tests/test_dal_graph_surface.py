@@ -38,6 +38,9 @@ PORTED = {
     "terms": "auto_ontology.dal.terms",
     "attributes": "auto_ontology.dal.attributes",
     "candidates": "auto_ontology.dal.candidates",
+    "sql_attributes": "auto_ontology.dal.sql_attributes",
+    "custom_analyses": "auto_ontology.dal.custom_analyses",
+    "pql_analyses": "auto_ontology.dal.pql_analyses",
 }
 PARTIAL = {
     "tags": "auto_ontology.dal.tags",
@@ -46,6 +49,8 @@ PARTIAL = {
     "owners": "auto_ontology.dal.owners",
     # All but attribute_family_prefix, which returns a SQL subquery.
     "term_families": "auto_ontology.dal.term_families",
+    # The acronyms of settings; configurations and prompts stay in RonDB.
+    "acronyms": "auto_ontology.dal.settings",
 }
 
 

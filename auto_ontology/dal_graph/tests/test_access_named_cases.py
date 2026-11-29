@@ -51,7 +51,8 @@ def _node(label: str, **values: object) -> str:
 def _other(label: str, **props: object) -> str:
     """A node of another group's label, stamped as that group would."""
     node_id = str(uuid.uuid4())
-    # The node key of the terms group's labels: every part must be set.
+    # The node keys of the terms group's labels: every part must be set; and
+    # the analyses group's NOT NULL flags.
     keys = {
         "Term": {"source": "semantic"},
         "ColumnAttribute": {
@@ -60,6 +61,7 @@ def _other(label: str, **props: object) -> str:
             "term_name": "",
             "table_id": "",
         },
+        "SqlAttribute": {"certified": False, "pii_processed": False},
     }.get(label, {})
     with provenance.source(provenance.Source.MODEL, "access-test"):
         cypher.write(

@@ -134,7 +134,13 @@ class RelateTermsOverlay(differential.RelateOverlay):
 
     def custom_analysis(self, name: str, description: str, sql_id: str) -> str:
         analysis_id = self._create(
-            "CustomAnalysis", {"name": name, "description": description}
+            "CustomAnalysis",
+            {
+                "name": name,
+                "description": description,
+                "origin": "person",
+                "state": "certified",
+            },
         )
         self._link(("CustomAnalysis", analysis_id), "HAS_SQL", ("Sql", sql_id))
         return analysis_id

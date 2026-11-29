@@ -723,7 +723,13 @@ class RelateOverlay:
     ) -> str:
         attribute_id = self._create(
             "SqlAttribute",
-            {"name": name, "source": source, "pii_processed": pii_processed},
+            # The analyses group's node key and NOT NULL flags.
+            {
+                "name": name,
+                "source": source,
+                "pii_processed": pii_processed,
+                "certified": False,
+            },
         )
         self._link(("SqlAttribute", attribute_id), "HAS_SQL", ("Sql", sql_id))
         return attribute_id

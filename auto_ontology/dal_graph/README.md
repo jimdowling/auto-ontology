@@ -45,7 +45,10 @@ order; each step names the file that holds the precedent.
 8. **End every order in a unique key.** MySQL put NULLs first; use
    `cypher.nulls_first`.
 9. **Keep MySQL's string rules.** `TRIM` strips spaces only. A binary
-   collation means exact, case-sensitive keys.
+   collation means exact, case-sensitive keys. One rule is not kept:
+   `utf8mb4_bin` pads, so RonDB's `=` and unique keys ignored trailing
+   spaces, and the port compares exactly
+   (`tests/test_analyses_named_cases.py` pins both).
 10. **Replace try-insert-catch-duplicate** by `merge_node` or a lookup.
 11. **Add the module to `PORTED`** in `tests/test_dal_graph_surface.py`.
 12. **Extend the differential harness** (`tests/differential.py`,

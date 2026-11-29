@@ -12,11 +12,13 @@ their names. ``total_counter`` is kept.
 
 What this module writes was learnt from the query history, and is stamped so
 (:attr:`~auto_ontology.store.provenance.Source.QUERY_HISTORY`), in whichever
-binding it runs.
+binding it runs, except a statement written together with the SqlAttribute
+or CustomAnalysis that has it, which takes its caller's stamp.
 """
 
 from __future__ import annotations
 
+import contextlib
 import logging
 from collections.abc import Iterable
 from typing import Any
@@ -92,11 +94,18 @@ def add_query(edges: Iterable[tuple[CatalogNode, CatalogNode, dict]]) -> None:
     relationships between them.
 
     Each edge is one unit: both endpoints and their relationship, or nothing.
+    A statement from the query history is stamped as the query history's. One
+    with a ``HAS_SQL`` edge is the statement a SqlAttribute or a
+    CustomAnalysis is created or edited with: it is a person's, a model's or
+    an import's, so its writes take the caller's binding and source block.
+
     Raises ``ValueError`` for a nested property value and
     :class:`~auto_ontology.dal_graph.catalog.store.registry.UnknownLink` for a
     relationship between labels the store has no mapping for.
     """
-    with provenance.source(Source.QUERY_HISTORY):
+    edges = list(edges)
+    owned = any(_link_kind(properties) == Edges.HAS_SQL for *_, properties in edges)
+    with contextlib.nullcontext() if owned else provenance.source(Source.QUERY_HISTORY):
         for source, target, properties in edges:
             _write_link(source, target, properties)
 

@@ -484,9 +484,11 @@ def _hub_world() -> dict[str, str]:
         "shop", [(ids["public"], "o", {ids["Order"]: "orders"})]
     )
     cypher.write(
-        "CREATE (q:SqlAttribute {id: 'sa', name: 'n'}) SET q += $prov\n"
+        "CREATE (q:SqlAttribute {id: 'sa', name: 'n', certified: false,"
+        " pii_processed: false}) SET q += $prov\n"
         "CREATE (z:Zone {id: 'z', name: 'z', enabled: true}) SET z += $prov\n"
-        "CREATE (k:CustomAnalysis {id: 'ca', name: 'k'}) SET k += $prov"
+        "CREATE (k:CustomAnalysis {id: 'ca', name: 'k', origin: 'person',"
+        " state: 'certified'}) SET k += $prov"
     )
     support.index_foreign_lookups()
     graph().write(

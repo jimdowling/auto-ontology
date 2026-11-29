@@ -8,7 +8,9 @@ Every module here has the name, the public functions, the signatures and the
 return shapes of its counterpart: ``dal_graph.datasources`` of
 ``dal.datasources``, and ``dal_graph.catalog`` of the store half of
 ``auto_ontology.catalog`` (``catalog/store/`` and ``catalog/write.py``), whose
-SQL lives outside ``dal/``. Nothing calls this package yet. Switching a
+SQL lives outside ``dal/``; ``dal_graph.acronyms`` is the acronym half of
+``dal.settings``, whose configurations and prompts stay in RonDB. Nothing
+calls this package yet. Switching a
 caller is an import change, plus ``carry()`` where it hands work to a thread.
 
 The functions reach the store through :mod:`auto_ontology.store.context` and

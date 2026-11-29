@@ -360,6 +360,9 @@ class RelateOverlay:
                 props[name] = values[name]
         if label == "Tag":
             props["name_key"] = values["name"].strip().lower()
+        if label == "SqlAttribute":
+            # The analyses group's NOT NULL flags.
+            props |= {"certified": False, "pii_processed": False}
         with provenance.source(provenance.Source.MODEL, "access-overlay"):
             cypher.write(
                 f"CREATE (n:{label}) SET n = $props SET n += $prov", props=props

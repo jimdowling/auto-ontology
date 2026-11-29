@@ -189,12 +189,19 @@ class NodeModel:
 
     def created(self, values: Mapping[str, Any]) -> Row:
         """:meth:`stored` plus the defaults of every property not given, or
-        given as ``None``, and a fresh ``id`` when there is none."""
+        given as ``None``, and a fresh ``id`` when there is none. A callable
+        default is called once per call, so properties sharing one (a
+        ``created_at`` and an ``updated_at``) get one value."""
         out = self.stored(values)
+        called: dict[Callable[[], Any], Any] = {}
         for candidate in self.properties:
             if out.get(candidate.name) is None and candidate.default is not None:
                 default = candidate.default
-                out[candidate.name] = default() if callable(default) else default
+                if callable(default):
+                    if default not in called:
+                        called[default] = default()
+                    default = called[default]
+                out[candidate.name] = default
         return {name: value for name, value in out.items() if value is not None}
 
     def row(self, stored: Mapping[str, Any]) -> Row:
@@ -663,6 +670,136 @@ _TERMS_STEPS = (
 )
 # endregion
 
+# region analyses
+# ---------------------------------------------------------------------------
+# Analyses group: SqlAttribute, CustomAnalysis, PqlAnalysis, Acronym
+#
+#   (:SqlAttribute)-[:PROPERTY_OF]->(:Term)     at most one per attribute
+#   (:SqlAttribute)-[:HAS_SQL]->(:Sql)
+#   (:CustomAnalysis)-[:HAS_SQL]->(:Sql)
+#
+# None of the four owns a node. A Sql is shared with the query history and
+# survives a SqlAttribute, a reset and an import; only the delete route of a
+# CustomAnalysis takes its Sql with it, by name
+# (``dal_graph.custom_analyses.delete_custom_analysis_node``).
+# ---------------------------------------------------------------------------
+
+SQL_ATTRIBUTE = "SqlAttribute"
+CUSTOM_ANALYSIS = "CustomAnalysis"
+PQL_ANALYSIS = "PqlAnalysis"
+ACRONYM = "Acronym"
+
+HAS_SQL = "HAS_SQL"
+
+#: The CHECK constraints' vocabularies.
+SQL_ATTRIBUTE_SOURCES = ("manual", "sql", "table", "bridgeTable")
+#: A person's analysis, or the suggestion step's question.
+ANALYSIS_ORIGINS = ("person", "suggested")
+ANALYSIS_STATES = ("suggested", "certified", "rejected")
+
+
+def _one_of(allowed: tuple[str, ...]) -> Callable[[Any], Any]:
+    def check(value: Any) -> Any:
+        if value is not None and value not in allowed:
+            raise ValueError(f"{value!r} is not one of {', '.join(allowed)}")
+        return value
+
+    return check
+
+
+_ANALYSES_MODELS = (
+    NodeModel(
+        SQL_ATTRIBUTE,
+        (
+            _ID,
+            Property("name"),
+            Property("description"),
+            Property("expression"),
+            Property("source", encode=_one_of(SQL_ATTRIBUTE_SOURCES)),
+            _flag_property("certified"),
+            Property("owner_id"),
+            Property("description_suggestion"),
+            _flag_property("pii_processed"),
+            *_EDITED,
+            Property("imported_id"),
+        ),
+        key=("name",),
+    ),
+    NodeModel(
+        CUSTOM_ANALYSIS,
+        (
+            _ID,
+            Property("name"),
+            Property("description"),
+            Property("imported_id"),
+            Property("origin", encode=_one_of(ANALYSIS_ORIGINS), default="person"),
+            Property("state", encode=_one_of(ANALYSIS_STATES), default="certified"),
+            # The semantic layer's query of a suggestion, as JSON text.
+            Property("structured_query", encode=_json(), decode=_from_json),
+        ),
+        key=("name",),
+    ),
+    # Upserted by id: two may share a name.
+    NodeModel(
+        PQL_ANALYSIS,
+        (
+            _ID,
+            Property("name"),
+            Property("description"),
+            Property("pql"),
+            Property("imported_id"),
+        ),
+        key=("id",),
+    ),
+    NodeModel(
+        ACRONYM,
+        (
+            _ID,
+            Property("name"),
+            Property("description", default=""),
+            Property("created_at", default=utcnow),
+            Property("updated_at", default=utcnow),
+        ),
+        key=("name",),
+    ),
+)
+
+_ANALYSES_OWNED: dict[str, tuple[tuple[str, str], ...]] = {}
+
+_ANALYSES_STEPS = (
+    Step(
+        "analyses-1",
+        (
+            _unique("sql_attribute_id", SQL_ATTRIBUTE, "id"),
+            _node_key("sql_attribute_key", SQL_ATTRIBUTE, "name"),
+            _unique("custom_analysis_id", CUSTOM_ANALYSIS, "id"),
+            _node_key("custom_analysis_key", CUSTOM_ANALYSIS, "name"),
+            # The suggestions are read by origin.
+            _index("custom_analysis_origin", CUSTOM_ANALYSIS, "origin"),
+            _node_key("pql_analysis_key", PQL_ANALYSIS, "id"),
+            # The conflict checks look a name or a PQL text up.
+            _index("pql_analysis_name", PQL_ANALYSIS, "name"),
+            _index("pql_analysis_pql", PQL_ANALYSIS, "pql"),
+            _unique("acronym_id", ACRONYM, "id"),
+            _node_key("acronym_key", ACRONYM, "name"),
+            # A model import matches its YAML ids against these, as RonDB's
+            # ix_sql_attribute_imported_id and ix_custom_analysis_imported_id.
+            _index("sql_attribute_imported_id", SQL_ATTRIBUTE, "imported_id"),
+            _index("custom_analysis_imported_id", CUSTOM_ANALYSIS, "imported_id"),
+            # The NOT NULL columns.
+            _exists("sql_attribute_certified", SQL_ATTRIBUTE, "certified"),
+            _exists("sql_attribute_pii_processed", SQL_ATTRIBUTE, "pii_processed"),
+            _exists("custom_analysis_origin_set", CUSTOM_ANALYSIS, "origin"),
+            _exists("custom_analysis_state_set", CUSTOM_ANALYSIS, "state"),
+            _exists("pql_analysis_name_set", PQL_ANALYSIS, "name"),
+            _exists("acronym_description", ACRONYM, "description"),
+            _exists("acronym_created_at", ACRONYM, "created_at"),
+            _exists("acronym_updated_at", ACRONYM, "updated_at"),
+        ),
+    ),
+)
+# endregion
+
 # ---------------------------------------------------------------------------
 # All groups
 # ---------------------------------------------------------------------------
@@ -686,6 +823,7 @@ MODELS: dict[str, NodeModel] = {
         *_ACCESS_MODELS,
         *_GOVERNANCE_MODELS,
         *_TERMS_MODELS,
+        *_ANALYSES_MODELS,
     )
 }
 
@@ -696,7 +834,7 @@ MODELS: dict[str, NodeModel] = {
 #: not listed survives. A group whose nodes hang off another group's adds to
 #: that label's entry.
 OWNED: dict[str, tuple[tuple[str, str], ...]] = _owned(
-    _CATALOG_OWNED, _GOVERNANCE_OWNED, _TERMS_OWNED
+    _CATALOG_OWNED, _GOVERNANCE_OWNED, _TERMS_OWNED, _ANALYSES_OWNED
 )
 
 STEPS: tuple[Step, ...] = (
@@ -704,6 +842,7 @@ STEPS: tuple[Step, ...] = (
     *_ACCESS_STEPS,
     *_GOVERNANCE_STEPS,
     *_TERMS_STEPS,
+    *_ANALYSES_STEPS,
 )
 
 

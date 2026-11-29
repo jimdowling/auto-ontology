@@ -13,8 +13,7 @@ no statement or no Term vanishes; a CustomAnalysis with no statement comes
 back blank.
 
 A node's properties are its row as the SQL table had it: every column, absent
-ones ``None``. SqlAttribute and CustomAnalysis have no node model yet; until
-their group adds one, :data:`_ROWS` names their columns.
+ones ``None``, as its node model reads it.
 """
 
 from __future__ import annotations
@@ -30,36 +29,7 @@ from auto_ontology.utils.sample_values import stringify_sample_values
 
 logger = logging.getLogger(__name__)
 
-_SQL_ATTRIBUTE = "SqlAttribute"
-
-#: Columns of a row whose label has no node model, with their SQL defaults.
-_ROWS: dict[str, dict[str, Any]] = {
-    _SQL_ATTRIBUTE: {
-        "id": None,
-        "name": None,
-        "description": None,
-        "expression": None,
-        "source": None,
-        "certified": False,
-        "owner_id": None,
-        "description_suggestion": None,
-        "pii_processed": False,
-        "created": None,
-        "modified": None,
-        "created_by": None,
-        "modified_by": None,
-        "imported_id": None,
-    },
-    Labels.CUSTOM_ANALYSIS: {
-        "id": None,
-        "name": None,
-        "description": None,
-        "imported_id": None,
-        "origin": "person",
-        "state": "certified",
-        "structured_query": None,
-    },
-}
+_SQL_ATTRIBUTE = graph_schema.SQL_ATTRIBUTE
 
 #: Labels that resolve to a node here. The others in ``Labels.LIST_OF_ALL``
 #: are accepted and fall through to the plain-properties branch.
@@ -75,16 +45,10 @@ _NODE_LABELS = (
 
 def _row(label: str, properties: dict[str, Any]) -> dict[str, Any]:
     """The SQL row of a node of *label* from its stored properties."""
-    model = graph_schema.MODELS.get(label)
-    if model is not None:
-        row = model.row(properties)
-        if label == Labels.SQL:
-            row["sql_hash"] = properties.get("sql_hash")
-        return row
-    return {
-        name: default if properties.get(name) is None else properties[name]
-        for name, default in _ROWS[label].items()
-    }
+    row = graph_schema.node(label).row(properties)
+    if label == Labels.SQL:
+        row["sql_hash"] = properties.get("sql_hash")
+    return row
 
 
 def _table_payloads(table_ids: list[str]) -> dict[str, dict[str, Any]]:

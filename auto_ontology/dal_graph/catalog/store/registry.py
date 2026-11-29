@@ -15,9 +15,8 @@ properties opportunistically. Identity differs per label: ``Table`` and
 ``(database_name, name)``, ``Database`` with ``name``, and a ``Sql`` is one
 node per statement text.
 
-Only labels whose group is ported have an entry. ``CustomAnalysis``,
-``SqlAttribute`` and ``Conversation``, and the ``HAS_SQL`` relationship from
-the first two, are added with their groups' node models.
+Only labels whose group is ported have an entry. ``Conversation`` is added
+with its group's node model.
 """
 
 from __future__ import annotations
@@ -26,6 +25,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 
 from auto_ontology.catalog.constants import Edges, Labels
+from auto_ontology.semantic.constants import LABEL_SQL_ATTRIBUTE
 from auto_ontology.store import graph_schema
 from auto_ontology.store.graph_schema import NodeModel, md5_hex
 
@@ -88,6 +88,10 @@ ENTITIES: dict[str, EntitySpec] = {
         natural_key=("sql_full_query",),
         hashed_keys={"sql_full_query": "sql_hash"},
     ),
+    Labels.CUSTOM_ANALYSIS: _spec(Labels.CUSTOM_ANALYSIS, natural_key=("name",)),
+    # Creating a SqlAttribute stores its statement with `add_query`, as an
+    # ingest does, so the attribute reaches the same tables and columns.
+    LABEL_SQL_ATTRIBUTE: _spec(LABEL_SQL_ATTRIBUTE, natural_key=("name",)),
 }
 
 
@@ -134,6 +138,8 @@ LINKS: dict[tuple[str, str, str], LinkSpec] = _links(
     ),
     LinkSpec(Edges.SQL, Labels.SQL, Labels.TABLE),
     LinkSpec(Edges.SQL, Labels.SQL, Labels.COLUMN),
+    LinkSpec(Edges.HAS_SQL, Labels.CUSTOM_ANALYSIS, Labels.SQL),
+    LinkSpec(Edges.HAS_SQL, LABEL_SQL_ATTRIBUTE, Labels.SQL),
 )
 
 

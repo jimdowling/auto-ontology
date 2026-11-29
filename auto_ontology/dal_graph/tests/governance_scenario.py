@@ -443,7 +443,8 @@ class RelateGovernanceOverlay(RelateOverlay):
 
     def statement_attribute(self, name: str, term_id: str | None, sql_id: str) -> str:
         attribute_id = self._create(
-            "SqlAttribute", {"name": name, "source": "sql", "pii_processed": False}
+            "SqlAttribute",
+            {"name": name, "source": "sql", "pii_processed": False, "certified": False},
         )
         self._link(("SqlAttribute", attribute_id), "HAS_SQL", ("Sql", sql_id))
         if term_id is not None:

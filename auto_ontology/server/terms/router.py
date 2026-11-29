@@ -13,9 +13,9 @@ from pydantic import BaseModel, Field
 
 from auto_ontology.dal import sql_attributes as sql_attr_dal
 from auto_ontology.dal import terms as terms_dal
-from auto_ontology.dal.owners import CATALOG_EDIT, edit_subject
+from auto_ontology.dal.owners import CATALOG_EDIT
 from auto_ontology.server.identity import resolve_internal_user
-from auto_ontology.server.owners import enforce_edit, owner_from_body
+from auto_ontology.server.owners import enforce_edit_of, owner_from_body
 from auto_ontology.server.pagination import LIMIT_QUERY, SKIP_QUERY
 from auto_ontology.server.terms import service as term_service
 from auto_ontology.server.responses import (
@@ -129,9 +129,7 @@ def update_column_attribute(
     Column's data-VDB embedding (same behaviour as catalog column edit).
     """
     patch = body.model_dump(exclude_unset=True)
-    subject = edit_subject(attr_id)
-    if subject is not None:
-        enforce_edit(request, subject)
+    enforce_edit_of(request, attr_id, "ColumnAttribute not found")
     if not patch:
         raise HTTPException(
             status_code=422, detail="No ColumnAttribute fields to update"
@@ -209,9 +207,7 @@ def update_term(request: Request, term_id: str, body: TermUpdate) -> dict:
     if not patch:
         raise HTTPException(status_code=422, detail="No Term fields to update")
 
-    subject = edit_subject(term_id)
-    if subject is not None:
-        enforce_edit(request, subject)
+    enforce_edit_of(request, term_id, "Term not found")
     set_owner = "owner_id" in patch
     owner_id = (
         owner_from_body(patch.get("owner_id"), CATALOG_EDIT) if set_owner else None

@@ -49,7 +49,7 @@ def writes(monkeypatch: pytest.MonkeyPatch) -> list[str]:
 @pytest.fixture
 def unchecked_target(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep cascade tests focused on tag cleanup, not entity authorization."""
-    monkeypatch.setattr(router, "edit_subject", lambda _item_id: None)
+    monkeypatch.setattr(router, "enforce_edit_of", lambda *_args: None)
 
 
 @pytest.mark.parametrize("name", ["PII", "pii", " Pii "])

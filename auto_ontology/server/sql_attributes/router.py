@@ -10,9 +10,9 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from auto_ontology.dal import terms as terms_dal
-from auto_ontology.dal.owners import CATALOG_EDIT, edit_subject
+from auto_ontology.dal.owners import CATALOG_EDIT
 from auto_ontology.server.identity import resolve_internal_user
-from auto_ontology.server.owners import enforce_edit, owner_from_body
+from auto_ontology.server.owners import enforce_edit_of, owner_from_body
 from auto_ontology.server.sql_attributes import service as dal
 from auto_ontology.server.responses import (
     DescriptionSuggestionResponse,
@@ -95,9 +95,7 @@ def get_sql_attribute_description_suggestion(request: Request, attr_id: str) -> 
     may not edit this attribute. A suggestion is cached on the attribute,
     so the same edit check as a save applies.
     """
-    subject = edit_subject(attr_id)
-    if subject is not None:
-        enforce_edit(request, subject)
+    enforce_edit_of(request, attr_id, f"SqlAttribute {attr_id!r} not found")
     if dal.get_sql_attribute_by_id(attr_id) is None:
         raise HTTPException(
             status_code=404,
@@ -169,9 +167,7 @@ def update_sql_attribute(
     exist or SQL can't be parsed. Returns 403 when the caller may not edit
     this attribute, the same check as the metadata patch.
     """
-    subject = edit_subject(attr_id)
-    if subject is not None:
-        enforce_edit(request, subject)
+    enforce_edit_of(request, attr_id, f"SqlAttribute {attr_id!r} not found")
     try:
         row = dal.update_sql_attribute(
             attr_id=attr_id,
@@ -214,9 +210,7 @@ def patch_sql_attribute(
             status_code=422, detail="SQL attribute name cannot be blank"
         )
 
-    subject = edit_subject(attr_id)
-    if subject is not None:
-        enforce_edit(request, subject)
+    enforce_edit_of(request, attr_id, f"SqlAttribute {attr_id!r} not found")
     set_owner = "owner_id" in patch
     owner_id = owner_from_body(body.owner_id, CATALOG_EDIT) if set_owner else None
 
@@ -256,9 +250,7 @@ def patch_sql_attribute(
 @router.delete("/sql-attributes/{attr_id}", response_model=IdResponse)
 def delete_sql_attribute(request: Request, attr_id: str) -> dict:
     """Delete a SqlAttribute and its edges."""
-    subject = edit_subject(attr_id)
-    if subject is not None:
-        enforce_edit(request, subject)
+    enforce_edit_of(request, attr_id, f"SqlAttribute {attr_id!r} not found")
     row = dal.delete_sql_attribute(attr_id)
     if row is None:
         raise HTTPException(

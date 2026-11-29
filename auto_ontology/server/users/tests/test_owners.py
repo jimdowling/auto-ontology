@@ -42,6 +42,32 @@ def test_a_reader_may_edit_a_row_they_own() -> None:
     )
 
 
+def test_an_id_the_edit_check_does_not_know_is_refused_even_for_an_admin(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(owners, "edit_subject", lambda _entity_id: None)
+
+    for caller in (Caller("observer", "reader"), Caller("owner", "admin")):
+        with pytest.raises(HTTPException) as exc_info:
+            owners.enforce_edit_of(_request(caller), "z-1", "Zone 'z-1' not found")
+        assert exc_info.value.status_code == 404
+        assert exc_info.value.detail == "Zone 'z-1' not found"
+
+
+def test_a_known_id_is_checked_as_enforce_edit_does(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(owners, "edit_subject", lambda _entity_id: _subject())
+
+    subject = owners.enforce_edit_of(
+        _request(Caller("scientist", "editor")), "t-1", "missing"
+    )
+    assert subject == _subject()
+    with pytest.raises(HTTPException) as exc_info:
+        owners.enforce_edit_of(_request(Caller("observer", "reader")), "t-1", "missing")
+    assert exc_info.value.status_code == 403
+
+
 def test_an_owner_must_be_a_member_whose_role_grants_the_edit(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

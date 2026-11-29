@@ -10,13 +10,12 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel
 
 from auto_ontology.dal import tags as dal
-from auto_ontology.dal.owners import edit_subject
 from auto_ontology.dal.pii import untag_attributes_of_column
 from auto_ontology.dal.session import write_transaction
 from auto_ontology.ingestion_service.pii import run_pii_withholding
 from auto_ontology.server.identity import resolve_internal_user
 from auto_ontology.server.models import TagTargetType
-from auto_ontology.server.owners import enforce_edit
+from auto_ontology.server.owners import enforce_edit_of
 from auto_ontology.server.pagination import LIMIT_QUERY, SKIP_QUERY
 from auto_ontology.server.responses import (
     IdResponse,
@@ -291,9 +290,7 @@ def attach_tag(request: Request, tag_id: str, body: TagTarget) -> dict:
     attributes goes through the term that owns them — and a tag on it could
     never be seen or taken off again.
     """
-    subject = edit_subject(body.id)
-    if subject is not None:
-        enforce_edit(request, subject)
+    enforce_edit_of(request, body.id, f"{body.type.value} {body.id!r} not found")
     try:
         tags = dal.attach_tag(
             tag_id=tag_id,
@@ -334,9 +331,7 @@ def detach_tag(
     mean its view is stale, and answering "done" would leave the chip gone from
     the screen and still on the object.
     """
-    subject = edit_subject(item_id)
-    if subject is not None:
-        enforce_edit(request, subject)
+    enforce_edit_of(request, item_id, f"{target_type.value} {item_id!r} not found")
     cascade = False
     if target_type is TagTargetType.COLUMN:
         tag = dal.get_tag(tag_id)

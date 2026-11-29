@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from fastapi import HTTPException, Request
 
-from auto_ontology.dal.owners import EditSubject
+from auto_ontology.dal.owners import EditSubject, edit_subject
 from auto_ontology.hopsworks.identity import member_roles
 from auto_ontology.server.users.permissions import permissions_for_role
 
@@ -62,6 +62,21 @@ def enforce_edit(request: Request, subject: EditSubject) -> None:
     raise HTTPException(
         status_code=403, detail="You do not have permission to edit this"
     )
+
+
+def enforce_edit_of(request: Request, entity_id: str, missing: str) -> EditSubject:
+    """The row *entity_id* names, once the caller may edit it.
+
+    Fails closed: an id the edit check does not know is refused with 404 and
+    *missing* instead of written unchecked, so a kind a route can write and
+    :func:`~auto_ontology.dal.owners.edit_subject` does not list stays
+    unwritable. Then as :func:`enforce_edit`.
+    """
+    subject = edit_subject(entity_id)
+    if subject is None:
+        raise HTTPException(status_code=404, detail=missing)
+    enforce_edit(request, subject)
+    return subject
 
 
 def owner_from_body(value: str | None, permission: str) -> str | None:

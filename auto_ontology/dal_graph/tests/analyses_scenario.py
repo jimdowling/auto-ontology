@@ -356,13 +356,14 @@ def relate_graph(statements: set[str]) -> Graph:
 
 def clean_rondb(statements: set[str], tags: list[str]) -> None:
     """Delete what a run of the scenario leaves on RonDB: the catalog
-    overlay's, the statements, and this group's nodes by name."""
+    overlay's, the statements, a ``PII`` tag another test left, and this
+    group's nodes by name."""
     from sqlalchemy import delete
 
     from auto_ontology.dal import schema as s
     from auto_ontology.dal.session import store
 
-    differential.clean_rondb(statements, tags)
+    differential.clean_rondb(statements, tags, pii=True)
     for table in (s.sql_attribute, s.custom_analysis, s.pql_analysis):
         store().query_write(delete(table).where(table.c.name.like(f"{PREFIX}%")))
     store().query_write(

@@ -21,7 +21,14 @@ from typing import Any
 import pytest
 import yaml
 
-from auto_ontology.hopsworks.semantic_bridge import Binding, finish, prepare
+from auto_ontology.hopsworks.semantic_bridge import (
+    MANIFEST_NAME,
+    Binding,
+    finish,
+    prepare,
+    project_name,
+    publish,
+)
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -343,3 +350,82 @@ def test_saved_queries_are_added_as_they_are(
 
     assert converted["saved_queries"] == [given]
     assert converted["saved_queries"][0] is not query
+
+
+class FakeDatasets:
+    def __init__(self, existing: set[str]) -> None:
+        self.directories = set(existing)
+        self.uploads: list[tuple[str, str, dict[str, Any]]] = []
+
+    def exists(self, path: str) -> bool:
+        return path in self.directories
+
+    def mkdir(self, path: str) -> str:
+        self.directories.add(path)
+        return path
+
+    def upload(self, local: str, target: str, overwrite: bool = False) -> str:
+        assert overwrite and target in self.directories
+        self.uploads.append(
+            (Path(local).name, target, json.loads(Path(local).read_text()))
+        )
+        return f"{target}/{Path(local).name}"
+
+
+class FakeSemanticProject:
+    def __init__(self, refuse: Exception | None) -> None:
+        self._refuse = refuse
+        self.compiled = 0
+
+    def compile(self, wait: bool = False) -> str:
+        assert wait
+        self.compiled += 1
+        if self._refuse is not None:
+            raise self._refuse
+        return f"build-{self.compiled}"
+
+
+class FakeSemanticLayer:
+    def __init__(self, refuse: Exception | None = None) -> None:
+        self._refuse = refuse
+        self.projects: dict[str, FakeSemanticProject] = {}
+        self.created: list[tuple[str, str, str]] = []
+
+    def get_project(self, name: str) -> FakeSemanticProject | None:
+        return self.projects.get(name)
+
+    def create_project(self, name: str, root: str, format: str) -> FakeSemanticProject:
+        self.created.append((name, root, format))
+        self.projects[name] = FakeSemanticProject(self._refuse)
+        return self.projects[name]
+
+
+def test_a_manifest_is_published_as_the_semantic_projects_only_file(
+    tmp_path: Path,
+) -> None:
+    layer, datasets = FakeSemanticLayer(), FakeDatasets(set())
+    root = "Resources/ontology/sales-ontology/semantic"
+    name = project_name("sales-ontology")
+    assert name == "sales_ontology"
+
+    first = publish(layer, datasets, name, root, {"metrics": [1]}, tmp_path / "s")
+    second = publish(layer, datasets, name, root, {"metrics": [2]}, tmp_path / "s")
+
+    assert (first, second) == ("build-1", "build-2")
+    assert layer.created == [("sales_ontology", root, "MANIFEST_JSON")]
+    assert datasets.uploads == [
+        (MANIFEST_NAME, root, {"metrics": [1]}),
+        (MANIFEST_NAME, root, {"metrics": [2]}),
+    ]
+
+
+def test_a_manifest_the_semantic_layer_refuses_raises_its_issues(
+    tmp_path: Path,
+) -> None:
+    refused = RuntimeError("INVALID: 2 errors")
+    layer, datasets = FakeSemanticLayer(refused), FakeDatasets({"semantic"})
+
+    with pytest.raises(RuntimeError, match="2 errors"):
+        publish(layer, datasets, "sales", "semantic", {"metrics": []}, tmp_path)
+
+    assert len(datasets.uploads) == 1

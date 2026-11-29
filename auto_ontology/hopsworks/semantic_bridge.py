@@ -14,7 +14,8 @@ not compile. Two steps of our own make it compile:
 
 Both change their argument in place and return a report, one line for each
 thing they changed or left out. Nothing is lost silently: what the semantic
-layer cannot hold is in the report.
+layer cannot hold is in the report. :func:`publish` then makes the manifest
+the definitions of a semantic project and compiles it.
 
 The semantic layer reads a mounted table through a Trino catalog of its data
 source and addresses a column by the name of its feature, so a column whose
@@ -23,13 +24,18 @@ feature is not named after it cannot be carried and is left out.
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 import sqlglot
 import sqlglot.expressions as exp
+
+#: The one file name the semantic layer reads a manifest from.
+MANIFEST_NAME = "semantic_manifest.json"
 
 #: Ossie datatypes that make a field a time dimension.
 _TEMPORAL = {"Date", "DateTime", "Timestamp", "TimestampTz", "Time"}
@@ -486,3 +492,44 @@ def finish(
         *(dict(query) for query in saved_queries),
     ]
     return state.report
+
+
+def project_name(slug: str) -> str:
+    """The semantic project of the ontology system ``slug``: its name as the
+    semantic layer accepts one."""
+    return _valid(slug, ())
+
+
+def publish(
+    semantic_layer: Any,
+    datasets: Any,
+    name: str,
+    root: str,
+    manifest: Mapping[str, Any],
+    scratch: Path,
+) -> Any:
+    """Make ``manifest`` the definitions of the semantic project ``name`` and
+    compile it; returns the client's build, which is valid.
+
+    ``semantic_layer`` and ``datasets`` are the semantic layer API and the
+    dataset API of the ``hopsworks`` client, ``root`` the project's folder,
+    relative to the Hopsworks project, and ``scratch`` a local directory. The
+    semantic project is created on first use. The file goes up through the
+    dataset API: the semantic layer's own files API refuses a project of this
+    format.
+
+    Raises the client's ``SemanticBuildException``, which carries the issues,
+    when the manifest does not compile. The semantic project then keeps
+    answering from its last valid build, and the folder holds the manifest
+    that was refused until the next publication.
+    """
+    scratch.mkdir(parents=True, exist_ok=True)
+    local = scratch / MANIFEST_NAME
+    local.write_text(json.dumps(manifest, indent=1, sort_keys=True))
+    if not datasets.exists(root):
+        datasets.mkdir(root)
+    datasets.upload(str(local), root, overwrite=True)
+    project = semantic_layer.get_project(name)
+    if project is None:
+        project = semantic_layer.create_project(name, root, format="MANIFEST_JSON")
+    return project.compile(wait=True)

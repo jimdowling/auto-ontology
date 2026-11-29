@@ -236,9 +236,10 @@ def test_reordered_columns_are_updated_in_place(source_db: str) -> None:
 
     _mutate(
         source_db,
-        "DROP TABLE shop.orders",
-        "CREATE TABLE shop.orders (order_id integer PRIMARY KEY, "
-        "total numeric(10,2), customer_id integer REFERENCES shop.customer(customer_id))",
+        "DROP TABLE orders",
+        "CREATE TABLE orders (order_id integer PRIMARY KEY, "
+        "total numeric(10,2), customer_id integer, "
+        "FOREIGN KEY (customer_id) REFERENCES customer(customer_id))",
     )
     _ingest(source_db)
     after = column_positions()
@@ -251,16 +252,16 @@ def test_reordered_columns_are_updated_in_place(source_db: str) -> None:
 def test_unknown_column_position_preserves_stored_position(
     source_db: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from auto_ontology.connectors.postgres import PostgresDatabase
+    from auto_ontology.connectors.mysql import MySQLDatabase
 
     _ingest(source_db)
-    get_columns = PostgresDatabase.get_columns
+    get_columns = MySQLDatabase.get_columns
     monkeypatch.setattr(
-        PostgresDatabase,
+        MySQLDatabase,
         "get_columns",
         lambda self: get_columns(self).drop(columns="ordinal_position"),
     )
-    _mutate(source_db, "ALTER TABLE shop.customer ALTER COLUMN email TYPE text")
+    _mutate(source_db, "ALTER TABLE customer MODIFY email text")
     _ingest(source_db)
     assert (
         catalog.column_property(source_db, "customer", "email", "data_type") == "text"

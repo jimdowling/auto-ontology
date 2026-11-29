@@ -61,8 +61,11 @@ class Jobs:
 
 
 class Project:
-    def __init__(self, rows: list[dict[str, Any]] | Exception) -> None:
+    def __init__(
+        self, rows: list[dict[str, Any]] | Exception, build: int | None = 7
+    ) -> None:
         self.rows = rows
+        self.build = build
         self.asked: list[dict[str, Any]] = []
 
     def query(self, **request: Any) -> list[dict[str, Any]]:
@@ -70,6 +73,11 @@ class Project:
         if isinstance(self.rows, Exception):
             raise self.rows
         return self.rows
+
+    def serving(self) -> SimpleNamespace:
+        if self.build is None:
+            raise RuntimeError("no valid build")
+        return SimpleNamespace(build_id=self.build, stale=False)
 
 
 @pytest.fixture(autouse=True)
@@ -277,7 +285,9 @@ def test_running_one_returns_its_saved_querys_rows(
     )
 
     assert response.status_code == 200
-    assert response.json()["data"] == {
+    data = response.json()["data"]
+    sources = data.pop("sources")
+    assert data == {
         "semantic_project": name,
         "saved_query": "by_country",
         "columns": ["country", "total_revenue"],
@@ -288,6 +298,36 @@ def test_running_one_returns_its_saved_querys_rows(
         "truncated": True,
     }
     assert project.asked == [{"saved_query": "by_country", "dataframe_type": "python"}]
+    assert sources["question"] == "Revenue by country?"
+    assert sources["semantic_query"] == {
+        "project": name,
+        "saved_query": "by_country",
+        "build": 7,
+    }
+    assert (sources["statements"], sources["analyses_used"]) == ([], [])
+    assert set(sources["models"].values()) == {None}
+    assert sources["started_at"] <= sources["finished_at"]
+
+
+def test_a_run_whose_build_cannot_be_read_still_names_its_project(
+    client: TestClient, database: str, projects: dict[str, Project]
+) -> None:
+    from auto_ontology.hopsworks.semantic_bridge import project_name
+
+    row = _suggest(database)
+    name = project_name(f"{SYSTEM}_{database}")
+    projects[name] = Project([{"country": "SE", "total_revenue": 3}], build=None)
+
+    response = client.post(
+        f"/api/custom-analyses/{row['id']}/run", headers=_signed(SCIENTIST)
+    )
+
+    assert response.status_code == 200
+    assert response.json()["data"]["sources"]["semantic_query"] == {
+        "project": name,
+        "saved_query": "by_country",
+        "build": None,
+    }
 
 
 def test_running_one_fails_plainly(

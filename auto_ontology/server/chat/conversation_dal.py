@@ -47,6 +47,7 @@ _MESSAGE_COLUMNS = (
     s.messages.c.sql_code,
     s.messages.c.sql_response,
     s.messages.c.created_at,
+    s.messages.c.sources,
 )
 
 
@@ -200,8 +201,14 @@ def persist_assistant_result(
     analytics_id: str,
     response: str,
     sql_code: str | None,
+    sources: dict[str, Any] | None = None,
 ) -> None:
-    """Persist one final assistant turn and complete its analytics row."""
+    """Persist one final assistant turn and complete its analytics row.
+
+    ``sources`` is the answer's
+    :class:`~auto_ontology.server.models.AnswerSources` as JSON-ready values,
+    stored with the turn and read back by :func:`get_conversation`.
+    """
     conversation_str = str(conversation_id)
     with write_transaction():
         if not _owned(conversation_str, user_id):
@@ -212,6 +219,7 @@ def persist_assistant_result(
                 role="assistant",
                 content=response,
                 sql_code=sql_code,
+                sources=sources,
             )
         )
         _complete_analytics(analytics_id, user_id, response, sql_code)
@@ -309,7 +317,8 @@ def create_conversation(user_id: str, title: str = "") -> dict[str, Any]:
 
 def get_conversation(conversation_id: str, user_id: str) -> dict[str, Any] | None:
     """The conversation with its messages oldest first, or ``None`` when the
-    user owns no conversation with that id."""
+    user owns no conversation with that id. An answer's message carries its
+    ``sources``; every other message carries ``None`` there."""
     rows = store().query_read(
         select(*_CONVERSATION_COLUMNS).where(
             s.conversations.c.id == conversation_id,

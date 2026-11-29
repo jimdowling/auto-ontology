@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import type { AnalysisOrigin, AnalysisState, SuggestionPublication } from '@/enums/analysis';
+import type { AnswerSources } from '@/types/answerSources';
 
 /** The semantic-layer query a suggested analysis holds instead of SQL. */
 export type StructuredQuery = {
@@ -46,6 +47,7 @@ export type SavedQueryRows = {
 	rows: Record<string, unknown>[];
 	/** More rows came back than the response carries. */
 	truncated: boolean;
+	sources?: AnswerSources;
 };
 
 export type PqlAnalysis = {

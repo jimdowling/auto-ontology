@@ -27,17 +27,24 @@ from __future__ import annotations
 
 from datetime import datetime
 from enum import StrEnum
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
 __all__ = [
+    "AnswerSources",
     "ApiModel",
     "ColumnAttribute",
     "ColumnRef",
     "ColumnSummary",
     "CustomAnalysis",
     "SavedQueryRows",
+    "SourceAnalysis",
+    "SourceFeatureGroup",
+    "SourceModels",
+    "SourceSemanticQuery",
+    "SourceStatement",
+    "SourceTable",
     "SuggestionDecision",
     "DataExplorationGraph",
     "DataGraphNode",
@@ -710,8 +717,107 @@ class SuggestionDecision(ApiModel):
     publication: str
 
 
+# ---------------------------------------------------------------------------
+# Where an answer came from
+# ---------------------------------------------------------------------------
+
+
+class SourceFeatureGroup(ApiModel):
+    """The feature group a source table is mounted as."""
+
+    name: str
+    version: int
+
+
+class SourceTable(ApiModel):
+    """A table a statement read.
+
+    ``read`` is ``live``: the rows are the source's as they were at
+    ``read_at``, a time no commit names, whether or not the table is mounted
+    as a feature group. ``mount`` is ``mounted`` with ``feature_group`` set,
+    ``not_mounted``, or ``unknown`` when it could not be looked up.
+    """
+
+    database: str | None = None
+    schema_name: str | None = None
+    name: str
+    read: Literal["live"] = "live"
+    read_at: datetime
+    mount: Literal["mounted", "not_mounted", "unknown"] = "unknown"
+    feature_group: SourceFeatureGroup | None = None
+
+
+class SourceStatement(ApiModel):
+    """One SQL statement the answer sent to a database, as it ran.
+
+    ``role`` is ``answer`` for the query whose rows are the answer and
+    ``exploration`` for any other: a draft, a look at stored values, a row
+    count, a check of an empty result's filters. ``connection`` is the
+    Hopsworks data source ``database`` is read through, and ``engine`` its SQL
+    dialect. ``rows`` is null and ``error`` set when the statement failed.
+    """
+
+    sql: str
+    role: Literal["answer", "exploration"]
+    database: str | None = None
+    connection: str | None = None
+    engine: str | None = None
+    started_at: datetime
+    finished_at: datetime | None = None
+    rows: int | None = None
+    error: str | None = None
+    tables: list[SourceTable] = Field(default_factory=list)
+
+
+class SourceSemanticQuery(ApiModel):
+    """A saved query the semantic layer ran; ``build`` is the build that was
+    serving the project, null when it could not be read."""
+
+    project: str
+    saved_query: str
+    build: int | None = None
+
+
+class SourceAnalysis(ApiModel):
+    """A saved custom analysis the answer was shown, with how far it can be
+    shown to have been used: ``retrieved``, ``reference`` or ``executed``
+    (``auto_ontology.retrieval.text_to_sql.react.provenance``)."""
+
+    id: str
+    name: str = ""
+    fingerprint: str
+    stage: str
+
+
+class SourceModels(ApiModel):
+    """The models of the runtime configuration, by role; null when unset."""
+
+    reasoning_llm: str | None = None
+    non_reasoning_llm: str | None = None
+    embedding: str | None = None
+
+
+class AnswerSources(ApiModel):
+    """Where one answer came from and when.
+
+    ``ontology_generation`` names the published ontology the app read when the
+    question was asked, null when none is published. ``entity_resolutions``
+    stays empty until names in a question are resolved to entities.
+    """
+
+    question: str
+    ontology_generation: str | None = None
+    statements: list[SourceStatement] = Field(default_factory=list)
+    semantic_query: SourceSemanticQuery | None = None
+    analyses_used: list[SourceAnalysis] = Field(default_factory=list)
+    models: SourceModels = Field(default_factory=SourceModels)
+    entity_resolutions: list[dict[str, Any]] = Field(default_factory=list)
+    started_at: datetime
+    finished_at: datetime
+
+
 class SavedQueryRows(ApiModel):
-    """The rows a suggestion's saved query returned."""
+    """The rows a suggestion's saved query returned, and where they came from."""
 
     semantic_project: str
     saved_query: str
@@ -719,6 +825,7 @@ class SavedQueryRows(ApiModel):
     rows: list[dict[str, Any]]
     #: More rows came back than the response carries.
     truncated: bool
+    sources: AnswerSources
 
 
 class SqlValidationResult(ApiModel):

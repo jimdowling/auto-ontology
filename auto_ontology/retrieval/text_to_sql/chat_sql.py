@@ -11,12 +11,17 @@ wanted: logging there buries a question's few statements under hundreds of
 housekeeping queries, and a short timeout would break metadata scans over a
 large ``information_schema``, which legitimately take minutes.
 
-Only agent-issued SQL reaches the calls here.
+Only agent-issued SQL reaches the calls here, which is also why every statement
+an answer ran is recorded here (:func:`recording_runs`).
 """
 
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from datetime import UTC, datetime
 from typing import Any
 
 import pandas as pd
@@ -31,6 +36,37 @@ logger = logging.getLogger(__name__)
 # Generated SQL is normally short, but a pathological statement shouldn't flood
 # the log; keep enough to be recognisable and say how much was cut.
 _MAX_LOGGED_SQL_CHARS = 4000
+
+# A driver's error can echo the whole statement and a stack of context; the
+# record keeps enough to say why it failed.
+_MAX_RECORDED_ERROR_CHARS = 500
+
+_runs: ContextVar[list[dict[str, Any]] | None] = ContextVar(
+    "chat_sql_runs", default=None
+)
+
+
+@contextmanager
+def recording_runs() -> Iterator[list[dict[str, Any]]]:
+    """Record every statement :func:`execute_chat_sql` runs in this context.
+
+    Yields the list the records are appended to, one per statement that
+    reached the database, in order: ``sql`` as it ran, ``database`` and
+    ``engine`` of the connector, ``kind``, ``started_at`` and ``finished_at``
+    as ISO 8601 UTC strings, ``rows`` (``None`` after a failure) and
+    ``error``. Plain values only, so the list crosses a process queue and
+    JSON as it is. A statement refused before it ran is not recorded.
+    """
+    runs: list[dict[str, Any]] = []
+    token = _runs.set(runs)
+    try:
+        yield runs
+    finally:
+        _runs.reset(token)
+
+
+def _now() -> str:
+    return datetime.now(UTC).isoformat()
 
 
 # Nodes that write or change state wherever they sit in the tree: a CTE may
@@ -120,4 +156,26 @@ def execute_chat_sql(
         kwargs["timeout_s"] = (
             get_sql_query_timeout_seconds() if timeout_s is None else timeout_s
         )
-    return connector.execute(sql, **kwargs)
+    runs = _runs.get()
+    if runs is None:
+        return connector.execute(sql, **kwargs)
+    run: dict[str, Any] = {
+        "sql": sql,
+        "database": getattr(connector, "database_name", None),
+        "engine": getattr(connector, "dialect", None),
+        "kind": kind,
+        "started_at": _now(),
+        "finished_at": None,
+        "rows": None,
+        "error": None,
+    }
+    runs.append(run)
+    try:
+        frame = connector.execute(sql, **kwargs)
+    except Exception as exc:
+        run["error"] = " ".join(str(exc).split())[:_MAX_RECORDED_ERROR_CHARS]
+        raise
+    finally:
+        run["finished_at"] = _now()
+    run["rows"] = len(frame)
+    return frame

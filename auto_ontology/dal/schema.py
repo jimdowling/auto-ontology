@@ -1716,6 +1716,15 @@ messages = _table(
     Column("sql_code", Text, nullable=True),
     Column("sql_response", MEDIUMTEXT, nullable=True),
     Column("created_at", UTCDateTime, nullable=False, server_default=_NOW),
+    # Where an assistant answer came from and when, an
+    # `auto_ontology.server.models.AnswerSources` as JSON. Null on every other
+    # message and on an answer stored before the column existed.
+    Column(
+        "sources",
+        JSONValue(medium=True),
+        nullable=True,
+        info={ADDED_BY: "alter:messages:sources"},
+    ),
 )
 
 prompts = _table(

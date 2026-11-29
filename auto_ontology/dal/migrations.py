@@ -145,6 +145,15 @@ ALTERATIONS: list[Step] = [
             "CHECK (`state` IN ('suggested', 'certified', 'rejected'))"
         ),
     ),
+    Step(
+        id="alter:messages:sources",
+        table=s.messages.name,
+        kind="alter",
+        sql=(
+            "ADD COLUMN `sources` MEDIUMTEXT CHARACTER SET utf8mb4 "
+            "COLLATE utf8mb4_bin NULL"
+        ),
+    ),
 ]
 
 

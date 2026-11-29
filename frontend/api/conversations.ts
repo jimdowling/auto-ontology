@@ -2,6 +2,7 @@
 // All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+import type { AnswerSources } from '@/types/answerSources';
 import type { Conversation, ChatMessage } from '@/types/chat';
 
 export type ConversationSummary = {
@@ -20,6 +21,8 @@ export type ConversationDetail = ConversationSummary & {
 		sql_code: string | null;
 		sql_response: string | null;
 		created_at: string;
+		/** Set on an answer; absent from a backend that does not store it. */
+		sources?: AnswerSources | null;
 	}>;
 };
 
@@ -90,6 +93,7 @@ export function toMessage(msg: ConversationDetail['messages'][number]): ChatMess
 		content: msg.content,
 		sql: msg.sql_code ?? undefined,
 		sqlResponse: msg.sql_response ?? undefined,
+		sources: msg.sources ?? undefined,
 		timestamp: new Date(msg.created_at).getTime(),
 	};
 }

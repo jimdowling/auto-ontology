@@ -48,6 +48,79 @@
         "title": "AcronymUpdate",
         "type": "object"
       },
+      "AnswerSources": {
+        "additionalProperties": true,
+        "description": "Where one answer came from and when.\n\n``ontology_generation`` names the published ontology the app read when the\nquestion was asked, null when none is published. ``entity_resolutions``\nstays empty until names in a question are resolved to entities.",
+        "properties": {
+          "analyses_used": {
+            "items": {
+              "$ref": "#/components/schemas/SourceAnalysis"
+            },
+            "title": "Analyses Used",
+            "type": "array"
+          },
+          "entity_resolutions": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Entity Resolutions",
+            "type": "array"
+          },
+          "finished_at": {
+            "format": "date-time",
+            "title": "Finished At",
+            "type": "string"
+          },
+          "models": {
+            "$ref": "#/components/schemas/SourceModels"
+          },
+          "ontology_generation": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ontology Generation"
+          },
+          "question": {
+            "title": "Question",
+            "type": "string"
+          },
+          "semantic_query": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SourceSemanticQuery"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "started_at": {
+            "format": "date-time",
+            "title": "Started At",
+            "type": "string"
+          },
+          "statements": {
+            "items": {
+              "$ref": "#/components/schemas/SourceStatement"
+            },
+            "title": "Statements",
+            "type": "array"
+          }
+        },
+        "required": [
+          "question",
+          "started_at",
+          "finished_at"
+        ],
+        "title": "AnswerSources",
+        "type": "object"
+      },
       "Body_import_model_api_model_import_post": {
         "properties": {
           "file": {
@@ -3290,7 +3363,7 @@
       },
       "SavedQueryRows": {
         "additionalProperties": true,
-        "description": "The rows a suggestion's saved query returned.",
+        "description": "The rows a suggestion's saved query returned, and where they came from.",
         "properties": {
           "columns": {
             "items": {
@@ -3315,6 +3388,9 @@
             "title": "Semantic Project",
             "type": "string"
           },
+          "sources": {
+            "$ref": "#/components/schemas/AnswerSources"
+          },
           "truncated": {
             "title": "Truncated",
             "type": "boolean"
@@ -3325,7 +3401,8 @@
           "saved_query",
           "columns",
           "rows",
-          "truncated"
+          "truncated",
+          "sources"
         ],
         "title": "SavedQueryRows",
         "type": "object"
@@ -3561,6 +3638,36 @@
         "title": "SemanticStatusResponse",
         "type": "object"
       },
+      "SourceAnalysis": {
+        "additionalProperties": true,
+        "description": "A saved custom analysis the answer was shown, with how far it can be\nshown to have been used: ``retrieved``, ``reference`` or ``executed``\n(``auto_ontology.retrieval.text_to_sql.react.provenance``).",
+        "properties": {
+          "fingerprint": {
+            "title": "Fingerprint",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "name": {
+            "default": "",
+            "title": "Name",
+            "type": "string"
+          },
+          "stage": {
+            "title": "Stage",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "fingerprint",
+          "stage"
+        ],
+        "title": "SourceAnalysis",
+        "type": "object"
+      },
       "SourceBody": {
         "properties": {
           "name": {
@@ -3599,6 +3706,271 @@
           "name"
         ],
         "title": "SourceBody",
+        "type": "object"
+      },
+      "SourceFeatureGroup": {
+        "additionalProperties": true,
+        "description": "The feature group a source table is mounted as.",
+        "properties": {
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "version": {
+            "title": "Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "name",
+          "version"
+        ],
+        "title": "SourceFeatureGroup",
+        "type": "object"
+      },
+      "SourceModels": {
+        "additionalProperties": true,
+        "description": "The models of the runtime configuration, by role; null when unset.",
+        "properties": {
+          "embedding": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Embedding"
+          },
+          "non_reasoning_llm": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Non Reasoning Llm"
+          },
+          "reasoning_llm": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reasoning Llm"
+          }
+        },
+        "title": "SourceModels",
+        "type": "object"
+      },
+      "SourceSemanticQuery": {
+        "additionalProperties": true,
+        "description": "A saved query the semantic layer ran; ``build`` is the build that was\nserving the project, null when it could not be read.",
+        "properties": {
+          "build": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Build"
+          },
+          "project": {
+            "title": "Project",
+            "type": "string"
+          },
+          "saved_query": {
+            "title": "Saved Query",
+            "type": "string"
+          }
+        },
+        "required": [
+          "project",
+          "saved_query"
+        ],
+        "title": "SourceSemanticQuery",
+        "type": "object"
+      },
+      "SourceStatement": {
+        "additionalProperties": true,
+        "description": "One SQL statement the answer sent to a database, as it ran.\n\n``role`` is ``answer`` for the query whose rows are the answer and\n``exploration`` for any other: a draft, a look at stored values, a row\ncount, a check of an empty result's filters. ``connection`` is the\nHopsworks data source ``database`` is read through, and ``engine`` its SQL\ndialect. ``rows`` is null and ``error`` set when the statement failed.",
+        "properties": {
+          "connection": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Connection"
+          },
+          "database": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Database"
+          },
+          "engine": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Engine"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error"
+          },
+          "finished_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Finished At"
+          },
+          "role": {
+            "enum": [
+              "answer",
+              "exploration"
+            ],
+            "title": "Role",
+            "type": "string"
+          },
+          "rows": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rows"
+          },
+          "sql": {
+            "title": "Sql",
+            "type": "string"
+          },
+          "started_at": {
+            "format": "date-time",
+            "title": "Started At",
+            "type": "string"
+          },
+          "tables": {
+            "items": {
+              "$ref": "#/components/schemas/SourceTable"
+            },
+            "title": "Tables",
+            "type": "array"
+          }
+        },
+        "required": [
+          "sql",
+          "role",
+          "started_at"
+        ],
+        "title": "SourceStatement",
+        "type": "object"
+      },
+      "SourceTable": {
+        "additionalProperties": true,
+        "description": "A table a statement read.\n\n``read`` is ``live``: the rows are the source's as they were at\n``read_at``, a time no commit names, whether or not the table is mounted\nas a feature group. ``mount`` is ``mounted`` with ``feature_group`` set,\n``not_mounted``, or ``unknown`` when it could not be looked up.",
+        "properties": {
+          "database": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Database"
+          },
+          "feature_group": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SourceFeatureGroup"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "mount": {
+            "default": "unknown",
+            "enum": [
+              "mounted",
+              "not_mounted",
+              "unknown"
+            ],
+            "title": "Mount",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "read": {
+            "const": "live",
+            "default": "live",
+            "title": "Read",
+            "type": "string"
+          },
+          "read_at": {
+            "format": "date-time",
+            "title": "Read At",
+            "type": "string"
+          },
+          "schema_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Schema Name"
+          }
+        },
+        "required": [
+          "name",
+          "read_at"
+        ],
+        "title": "SourceTable",
         "type": "object"
       },
       "SqlAttribute": {
@@ -6202,7 +6574,7 @@
     },
     "/api/chat/completions": {
       "post": {
-        "description": "Run the agent on one chat message and stream OpenAI-style SSE frames back.\n\nThe agent answers data questions with SQL, and answers greetings and\nquestions about the catalog's tables, attributes and terms from the catalog\nwithout SQL. Emits a ``sql`` event once the agent has a validated query,\njust before it executes, so callers can show the SQL while it runs. Emits\nthe final answer (with its SQL, when there is one) as a ``result`` event,\nthen \u2014 if that\nanswer has an executed result \u2014 generates and persists the chart/table\nbubble itself and streams it back as a ``charts`` event before the stream\ncloses with ``[DONE]``. Callers that only care about the text/SQL answer\ncan still stop reading after ``result``; the chart step and its\npersistence happen server-side regardless of whether anyone keeps\nlistening (see ``_build_charts_event``).\n\nRequires a compiled semantic layer; without one the request is rejected with\n409 rather than run against a bare schema. ``conversation_id`` persists the\nturn and claims that conversation's single run slot \u2014 a second concurrent\nrequest for the same conversation gets 409 too. Omitting ``conversation_id``\nruns the question statelessly: no history, no persisted turn, and no chart\nstep (``_build_charts_event`` needs a conversation to save into).",
+        "description": "Run the agent on one chat message and stream OpenAI-style SSE frames back.\n\nThe agent answers data questions with SQL, and answers greetings and\nquestions about the catalog's tables, attributes and terms from the catalog\nwithout SQL. Emits a ``sql`` event once the agent has a validated query,\njust before it executes, so callers can show the SQL while it runs. Emits\nthe final answer (with its SQL, when there is one) as a ``result`` event,\nthen \u2014 if that\nanswer has an executed result \u2014 generates and persists the chart/table\nbubble itself and streams it back as a ``charts`` event before the stream\ncloses with ``[DONE]``. Callers that only care about the text/SQL answer\ncan still stop reading after ``result``; the chart step and its\npersistence happen server-side regardless of whether anyone keeps\nlistening (see ``_build_charts_event``).\n\nThe ``result`` event, or the ``error`` event of a run that failed, carries\n``sources``: where the answer came from and when, an ``AnswerSources``\n(the question, the ontology generation, each SQL statement that ran with\nits database, data source and the tables it read, the saved analyses used,\nthe models, the start and end time). It is stored with the turn, so the\nconversation's history returns it too.\n\nRequires a compiled semantic layer; without one the request is rejected with\n409 rather than run against a bare schema. ``conversation_id`` persists the\nturn and claims that conversation's single run slot \u2014 a second concurrent\nrequest for the same conversation gets 409 too. Omitting ``conversation_id``\nruns the question statelessly: no history, no persisted turn, and no chart\nstep (``_build_charts_event`` needs a conversation to save into).",
         "operationId": "chat_completions_api_chat_completions_post",
         "requestBody": {
           "content": {
@@ -7386,7 +7758,7 @@
     },
     "/api/custom-analyses/{analysis_id}/run": {
       "post": {
-        "description": "Run a suggested or certified question's saved query in the semantic\nlayer and return its rows, :data:`MAX_ROWS` at most.\n\n404 when the analysis is not a suggestion or its database has no\nsemantic project, 409 when it was rejected, 502 when the semantic layer\nrefuses or fails the query.",
+        "description": "Run a suggested or certified question's saved query in the semantic\nlayer and return its rows, :data:`MAX_ROWS` at most, with ``sources``:\nthe question, the semantic project, saved query and serving build, the\nontology generation, and when it ran. The app runs no SQL of its own and\nasks no model for these rows, so the record lists neither.\n\n404 when the analysis is not a suggestion or its database has no\nsemantic project, 409 when it was rejected, 502 when the semantic layer\nrefuses or fails the query.",
         "operationId": "run_suggestion_api_custom_analyses__analysis_id__run_post",
         "parameters": [
           {

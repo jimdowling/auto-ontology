@@ -30,7 +30,10 @@ from auto_ontology.dal.custom_analyses import (
     list_suggestions,
     set_suggestion_state,
 )
+from auto_ontology.dal.types import utcnow
 from auto_ontology.server.authz import current_caller
+from auto_ontology.server.chat.sources import build_sources, current_generation
+from auto_ontology.server.models import SourceSemanticQuery
 from auto_ontology.server.responses import (
     CustomAnalysisListResponse,
     SavedQueryRowsResponse,
@@ -175,7 +178,10 @@ def reject_suggestion(analysis_id: str, request: Request) -> dict:
 )
 def run_suggestion(analysis_id: str) -> dict:
     """Run a suggested or certified question's saved query in the semantic
-    layer and return its rows, :data:`MAX_ROWS` at most.
+    layer and return its rows, :data:`MAX_ROWS` at most, with ``sources``:
+    the question, the semantic project, saved query and serving build, the
+    ontology generation, and when it ran. The app runs no SQL of its own and
+    asks no model for these rows, so the record lists neither.
 
     404 when the analysis is not a suggestion or its database has no
     semantic project, 409 when it was rejected, 502 when the semantic layer
@@ -194,6 +200,7 @@ def run_suggestion(analysis_id: str) -> dict:
         raise HTTPException(status_code=409, detail="This question was rejected")
     query = row["structured_query"]
     name = project_name(f"{load().name}_{query['database']}")
+    started_at = utcnow()
     try:
         project = login().get_semantic_layer_api().get_project(name)
         if project is None:
@@ -208,7 +215,17 @@ def run_suggestion(analysis_id: str) -> dict:
         raise HTTPException(
             status_code=502, detail=f"The semantic layer did not answer: {error}"
         ) from error
+    finished_at = utcnow()
     columns = list(rows[0]) if rows else []
+    record = build_sources(
+        question=query.get("question") or row["name"],
+        started_at=started_at,
+        finished_at=finished_at,
+        semantic_query=SourceSemanticQuery(
+            project=name, saved_query=query["name"], build=_serving_build(project)
+        ),
+        ontology_generation=current_generation(),
+    )
     return {
         "data": {
             "semantic_project": name,
@@ -216,5 +233,15 @@ def run_suggestion(analysis_id: str) -> dict:
             "columns": columns,
             "rows": jsonable_encoder(rows[:MAX_ROWS]),
             "truncated": len(rows) > MAX_ROWS,
+            "sources": record.model_dump(mode="json"),
         }
     }
+
+
+def _serving_build(project: Any) -> int | None:
+    """The build ``project`` answers from, or ``None`` when that cannot be read."""
+    try:
+        return project.serving().build_id
+    except Exception:  # noqa: BLE001 — the rows are the answer, the build a detail
+        logger.warning("Could not read the serving build of %s", project, exc_info=True)
+        return None

@@ -78,6 +78,7 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any, Generator
 from uuid import UUID
 
@@ -86,6 +87,7 @@ from fastapi.responses import StreamingResponse
 
 from auto_ontology.dal import datasources as datasources_dal
 from auto_ontology.dal.terms import semantic_layer_calculated
+from auto_ontology.dal.types import utcnow
 from auto_ontology.retrieval.text_to_sql.visualization import analyze_and_visualize
 from auto_ontology.server import capacity
 from auto_ontology.server.authz import current_caller, has_permission
@@ -102,6 +104,7 @@ from auto_ontology.server.chat.conversation_dal import (
     persist_result_message,
     prepare_conversation,
 )
+from auto_ontology.server.chat import sources
 from auto_ontology.server.chat.settings_dal import is_visualization_enabled
 from auto_ontology.server.chat.worker import PrewarmedWorker, get_pool
 from auto_ontology.server.identity import resolve_internal_user
@@ -239,6 +242,8 @@ class _Slot:
     # never got a query past validation has no ``sql`` event and so persists
     # none. See ``_pump``.
     last_sql: str | None = None
+    # When the question was accepted: where the answer's sources record starts.
+    started_at: datetime = field(default_factory=utcnow)
 
 
 # Keyed by authenticated user + conversation_id (or a per-request unique key
@@ -383,6 +388,35 @@ def _build_charts_event(slot: _Slot, answer: dict[str, Any]) -> dict[str, Any] |
     return {"type": "charts", "content": content, "sql_response": sql_response}
 
 
+def _with_sources(
+    slot: _Slot, event: dict[str, Any], generation: str | None
+) -> dict[str, Any]:
+    """``event``, a ``result`` or ``error``, with the answer's ``sources``
+    record in place of the ``sql_runs`` the worker reported.
+
+    Never raises: an event whose record cannot be built goes out without one.
+    """
+    event = dict(event)
+    runs = event.pop("sql_runs", None) or []
+    try:
+        record = sources.build_sources(
+            question=slot.question,
+            started_at=slot.started_at,
+            finished_at=utcnow(),
+            runs=runs,
+            analyses_used=(event.get("answer") or {}).get("custom_analyses_used") or [],
+            ontology_generation=generation,
+            models=sources.configured_models(),
+            connections=sources.data_sources_by_database(),
+            find_mount=sources.mounts,
+        )
+    except Exception:  # noqa: BLE001 — the answer matters more than its record
+        logger.exception("Could not record where the answer came from")
+        return event
+    event["sources"] = record.model_dump(mode="json")
+    return event
+
+
 def _pump(slot: _Slot) -> None:
     """Drain ``slot.worker``'s event queue into ``slot.buffer``.
 
@@ -392,9 +426,13 @@ def _pump(slot: _Slot) -> None:
     whatever happens to arrive after it joins. Releases the slot back to
     the pool once the run ends, naturally or via error, regardless of
     whether anyone is currently watching.
+
+    The ``result`` or ``error`` event that ends a run goes out, and is
+    persisted, with the answer's ``sources``.
     """
 
     persisted = False
+    generation = sources.current_generation()
 
     def persist_event(event: dict) -> None:
         nonlocal persisted
@@ -426,6 +464,7 @@ def _pump(slot: _Slot) -> None:
                     analytics_id=slot.analytics_id,
                     response=response,
                     sql_code=sql_code,
+                    sources=event.get("sources"),
                 )
             else:
                 persist_analytics_result(
@@ -453,6 +492,8 @@ def _pump(slot: _Slot) -> None:
                 # Streamed straight through for the live view; remembered so
                 # the failure paths above have something to persist.
                 slot.last_sql = str(event.get("sql") or "") or None
+            elif event.get("type") in ("result", "error"):
+                event = _with_sources(slot, event, generation)
             persist_event(event)
             with slot.buffer_lock:
                 slot.buffer.append(event)
@@ -467,7 +508,11 @@ def _pump(slot: _Slot) -> None:
                         slot.buffer.append(charts_event)
     except RuntimeError as exc:
         logger.exception("Agent stream failed")
-        error_event = {"type": "error", "message": f"Agent stream failed: {exc}"}
+        error_event = _with_sources(
+            slot,
+            {"type": "error", "message": f"Agent stream failed: {exc}"},
+            generation,
+        )
         persist_event(error_event)
         with slot.buffer_lock:
             slot.buffer.append(error_event)
@@ -527,6 +572,13 @@ async def chat_completions(
     can still stop reading after ``result``; the chart step and its
     persistence happen server-side regardless of whether anyone keeps
     listening (see ``_build_charts_event``).
+
+    The ``result`` event, or the ``error`` event of a run that failed, carries
+    ``sources``: where the answer came from and when, an ``AnswerSources``
+    (the question, the ontology generation, each SQL statement that ran with
+    its database, data source and the tables it read, the saved analyses used,
+    the models, the start and end time). It is stored with the turn, so the
+    conversation's history returns it too.
 
     Requires a compiled semantic layer; without one the request is rejected with
     409 rather than run against a bare schema. ``conversation_id`` persists the

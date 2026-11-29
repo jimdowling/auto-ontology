@@ -563,3 +563,64 @@ def test_a_table_without_a_preview_is_mounted_from_its_comments(
 
     assert mounted.created
     assert source.described == []
+
+
+def _reading(
+    store: FakeStore, name: str, version: int, schema: str, table: str
+) -> None:
+    store.create_external_feature_group(
+        name=name,
+        version=version,
+        description="",
+        primary_key=[],
+        event_time=None,
+        data_source=SimpleNamespace(group=schema, table=table),
+        features=[],
+        statistics_config=False,
+    ).save()
+
+
+class CountingSource(FakeSource):
+    def __init__(self, store: FakeStore) -> None:
+        super().__init__(store)
+        self.listed = 0
+
+    def get_feature_groups(self) -> list[Any]:
+        self.listed += 1
+        return super().get_feature_groups()
+
+
+def test_listed_as_names_the_feature_group_a_query_reads_from_one_listing(
+    store: FakeStore,
+) -> None:
+    _reading(store, "orders", 2, "sales", "ORDERS")
+    _reading(store, "film", 1, "public", "film")
+    source = CountingSource(store)
+    mounter = Mounter(store, source, feature, describe=False)
+
+    # As a query names them: without a schema, and in another case.
+    assert mounter.listed_as("sales", "ORDERS") == ("orders", 2)
+    assert mounter.listed_as(None, "orders") == ("orders", 2)
+    assert mounter.listed_as("SALES", "Orders") == ("orders", 2)
+    assert mounter.listed_as("public", "film") == ("film", 1)
+    assert mounter.listed_as("archive", "ORDERS") is None
+    assert mounter.listed_as(None, "customer") is None
+    assert source.listed == 1
+
+
+def test_listed_as_prefers_the_exact_spelling_and_refuses_an_ambiguous_name(
+    store: FakeStore,
+) -> None:
+    _reading(store, "cust_lower", 1, "crm", "cust")
+    _reading(store, "cust_upper", 1, "crm", "CUST")
+    _reading(store, "events_a", 1, "a", "events")
+    _reading(store, "events_b", 1, "b", "events")
+    mounter = Mounter(store, FakeSource(store), feature, describe=False)
+
+    assert mounter.listed_as("crm", "CUST") == ("cust_upper", 1)
+    assert mounter.listed_as("crm", "cust") == ("cust_lower", 1)
+    with pytest.raises(LookupError):
+        mounter.listed_as("crm", "Cust")
+    with pytest.raises(LookupError):
+        mounter.listed_as(None, "events")
+    assert mounter.listed_as("b", "events") == ("events_b", 1)

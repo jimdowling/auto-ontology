@@ -59,6 +59,8 @@ def test_stream_error_preserves_partial_generated_sql(
             "response": "ok",
             "thought": "generated before downstream failure",
         },
+        # No statement reached a database before the failure.
+        "sql_runs": [],
     }
 
 

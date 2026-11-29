@@ -184,6 +184,9 @@ class ReactSQLAgent(BaseAgent):
             response=submission.response or "Here is the result of the query.",
         )
         path_state["sql_response_from_db"] = submission.db_response.result
+        # The text that ran, which a dialect fix-up may have changed; None when
+        # the submission was accepted without running.
+        path_state["answer_statement"] = submission.db_response.statement
         path_state["custom_analyses_used"] = custom_analyses_used(
             ctx, submission.sql, dialect
         )

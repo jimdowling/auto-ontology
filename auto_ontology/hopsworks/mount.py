@@ -180,6 +180,13 @@ def _reads(feature_group: Any, table: Table) -> bool:
     return _schema(source) == (table.schema or None)
 
 
+def _read_table(feature_group: Any) -> tuple[str | None, str] | None:
+    """``(schema, table)`` of the source table ``feature_group`` reads."""
+    source = getattr(feature_group, "data_source", None)
+    name = getattr(source, "table", None)
+    return (_schema(source), name) if name else None
+
+
 class Mounter:
     """Mounts the tables of one data source in one feature store.
 
@@ -231,10 +238,42 @@ class Mounter:
         features = _reading(_features(existing), table.columns)
         return Mount(existing.name, existing.version, False, features)
 
-    def _existing(self, table: Table) -> Any | None:
+    def listed_as(self, schema: str | None, name: str) -> tuple[str, int] | None:
+        """The name and version of the feature group the data source lists as
+        reading table ``name``, or ``None`` when it lists none.
+
+        For a table as a query names it: ``schema`` may be ``None``, and the
+        case may differ from the source's. A table of exactly that name wins
+        over one that matches ignoring case. Raises ``LookupError`` when the
+        name fits more than one table. Lists the data source's feature groups
+        once per Mounter and fetches none; raises what the client raises.
+        """
+        listing = self._listing()
+
+        def matching(fold: Callable[[str], str]) -> list[Any]:
+            return [
+                fg
+                for fg in listing
+                if (read := _read_table(fg)) is not None
+                and fold(read[1]) == fold(name)
+                and (schema is None or fold(read[0] or "") == fold(schema))
+            ]
+
+        found = matching(str) or matching(str.casefold)
+        tables = {_read_table(fg) for fg in found}
+        if len(tables) > 1:
+            raise LookupError(
+                f"{schema}.{name} fits {len(tables)} tables the data source lists"
+            )
+        return (found[0].name, found[0].version) if found else None
+
+    def _listing(self) -> list[Any]:
         if self._reading is None:
             self._reading = list(self._data_source.get_feature_groups())
-        listed = next((fg for fg in self._reading if _reads(fg, table)), None)
+        return self._reading
+
+    def _existing(self, table: Table) -> Any | None:
+        listed = next((fg for fg in self._listing() if _reads(fg, table)), None)
         if listed is None:
             return None
         # What the data source lists is fetched again by name: the client

@@ -17,7 +17,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy import String, Text
-from sqlalchemy.dialects.mysql import DATETIME
+from sqlalchemy.dialects.mysql import DATETIME, MEDIUMTEXT
 from sqlalchemy.types import TypeDecorator
 
 
@@ -167,19 +167,20 @@ class JSONValue(TypeDecorator):
 
     ``length`` makes it a bounded ``VARCHAR`` for NDB cascade children; a value
     that does not fit raises ``ValueError`` rather than being cut into invalid
-    JSON. Without ``length`` it is TEXT.
+    JSON. Without ``length`` it is TEXT, or MEDIUMTEXT (16 MB) with ``medium``.
     """
 
     impl = Text
     cache_ok = True
 
-    def __init__(self, length: int | None = None) -> None:
+    def __init__(self, length: int | None = None, *, medium: bool = False) -> None:
         super().__init__()
         self.max_length = length
+        self.medium = medium
 
     def load_dialect_impl(self, dialect: Any) -> Any:
         if self.max_length is None:
-            return dialect.type_descriptor(Text())
+            return dialect.type_descriptor(MEDIUMTEXT() if self.medium else Text())
         return dialect.type_descriptor(String(self.max_length))
 
     def process_bind_param(self, value: Any, dialect: Any) -> str | None:

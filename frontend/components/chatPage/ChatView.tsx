@@ -34,7 +34,7 @@ const savedQueryAnswer = async (question: CustomAnalysis): Promise<ChatMessage> 
 			timestamp: Date.now(),
 		};
 	}
-	const { saved_query, semantic_project, rows, truncated } = res.data;
+	const { saved_query, semantic_project, rows, truncated, sources } = res.data;
 	return {
 		...base,
 		content:
@@ -43,6 +43,7 @@ const savedQueryAnswer = async (question: CustomAnalysis): Promise<ChatMessage> 
 			(rows.length === 0 ? ', which returned no rows.' : '.') +
 			(truncated ? ` Only the first ${rows.length} rows are shown.` : ''),
 		sqlResponse: rows.length > 0 ? JSON.stringify(rows) : undefined,
+		sources,
 		timestamp: Date.now(),
 	};
 };

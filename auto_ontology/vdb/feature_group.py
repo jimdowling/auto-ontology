@@ -36,6 +36,7 @@ import hashlib
 import json
 import logging
 import math
+import threading
 import uuid
 from collections.abc import Iterable, Sequence
 from typing import Any
@@ -65,6 +66,20 @@ PROMOTED = (
 
 #: Seconds to wait for one batch's online ingestion before treating it as failed.
 INGESTION_TIMEOUT_S = 600
+
+_insert_locks: dict[tuple[str | None, str, int], threading.Lock] = {}
+_insert_locks_guard = threading.Lock()
+
+
+def _insert_lock(key: tuple[str | None, str, int]) -> threading.Lock:
+    """One insert at a time into a feature group, per process.
+
+    Compile describes tables on several threads, and the offline table
+    refuses the second of two concurrent commits ("a concurrent transaction
+    added new data"), which lost a table's vectors on jim-ontology.
+    """
+    with _insert_locks_guard:
+        return _insert_locks.setdefault(key, threading.Lock())
 
 
 class VectorIngestionError(RuntimeError):
@@ -283,15 +298,17 @@ class FeatureGroupVDB:
                 }
                 for row in batch
             ]
-            fg.insert(
-                pd.DataFrame(keyed),
-                write_options={
-                    "wait_for_online_ingestion": True,
-                    "online_ingestion_options": {"timeout": INGESTION_TIMEOUT_S},
-                    "start_offline_materialization": False,
-                },
-            )
-            self._check_ingestion(fg)
+            key = (self.feature_store_name, self.feature_group_name, self.version)
+            with _insert_lock(key):
+                fg.insert(
+                    pd.DataFrame(keyed),
+                    write_options={
+                        "wait_for_online_ingestion": True,
+                        "online_ingestion_options": {"timeout": INGESTION_TIMEOUT_S},
+                        "start_offline_materialization": False,
+                    },
+                )
+                self._check_ingestion(fg)
             ops.upsert(
                 s.vector_row,
                 [

@@ -34,6 +34,7 @@ def _verify_upload(
     document: manifest.Manifest,
     digest: str,
     scratch: Path | None,
+    opened: bool,
 ) -> None:
     if scratch is not None:
         scratch.mkdir(parents=True, exist_ok=True)
@@ -43,6 +44,8 @@ def _verify_upload(
         expected = [manifest.MANIFEST_NAME, *(entry.name for entry in document.files)]
         lineage.files.fetch_independent(checkpoint_id, download, expected)
         manifest.verify(download, digest)
+        if opened:
+            return
         try:
             found = manifest.count(download)
         except relate.Error as exc:
@@ -98,6 +101,7 @@ def publish(
     new_epoch: bool = False,
     origin: str | None = None,
     scratch: Path | None = None,
+    opened: bool = False,
 ) -> Head:
     """Publish the store in ``candidate`` as the generation after ``base``.
 
@@ -108,6 +112,12 @@ def publish(
     counted here through a read-only open when omitted. The publication
     manifest is written into ``candidate``. ``scratch`` is where the upload is
     downloaded for verification, by default the system's temporary directory.
+
+    The download is compared with the manifest file by file, and then opened
+    read-only and counted, which is what shows that the checkpoint opens.
+    ``opened`` says that the caller has done that already: ``counts`` come
+    from a read-only open of the closed ``candidate``, whose bytes the
+    comparison shows the download to be, so the download is not opened again.
 
     Raises :class:`~auto_ontology.store.errors.LeaseLostError`,
     :class:`~auto_ontology.store.errors.CheckpointError` when what the store
@@ -154,7 +164,7 @@ def publish(
         )
         digest = manifest.write(candidate, document)
         lineage.files.upload(candidate, checkpoint_id)
-        _verify_upload(lineage, checkpoint_id, document, digest, scratch)
+        _verify_upload(lineage, checkpoint_id, document, digest, scratch, opened)
     except BaseException:
         _withdraw(lineage, lease, checkpoint_id)
         raise

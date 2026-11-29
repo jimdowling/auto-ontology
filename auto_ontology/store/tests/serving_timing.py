@@ -57,6 +57,7 @@ STEPS = {
     "open": "open",
     "transaction": "transaction",
     "commit_close": "commit and close",
+    "open_closed": "open closed and count",
     "install": "install",
     "swap": "reader swap",
     "release": "lease release",

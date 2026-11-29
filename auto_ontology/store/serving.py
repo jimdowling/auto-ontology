@@ -23,8 +23,13 @@ released.
 What a read does wait for, with relate 1.4.0, is every open and close of a
 handle anywhere in the process: ``relate.connect`` and ``Connection.close``
 keep the interpreter lock for their whole length, which grows with the store,
-where ``execute`` gives it up. A write opens and closes its candidate, its
-publish opens the upload to count it, and the swap opens a handle per reader.
+where ``execute`` gives it up. So a write makes as few of them as it can: it
+opens its candidate, closes it, and opens the closed candidate once
+read-only. That one handle is the count for the manifest, the proof that the
+checkpoint opens, and, once the history has accepted the write and the
+directory is renamed into ``accepted/``, the first reader of the new
+generation. A generation's other readers are opened when two requests first
+read it at once.
 
 **A write** (:meth:`GraphService.writing`) holds the service's write mutex and
 the lease, works on a fresh copy of the accepted generation in one relate
@@ -79,7 +84,7 @@ from auto_ontology.store.lease import (
     RENEW_SECONDS,
     Lease,
 )
-from auto_ontology.store.lineage import Counts, Lineage, new_checkpoint_id
+from auto_ontology.store.lineage import Lineage, new_checkpoint_id
 from auto_ontology.store.publish import publish
 from auto_ontology.store.writer import OwnerThread
 
@@ -148,22 +153,31 @@ class _Steps(dict[str, float]):
 
 
 class _Reader:
-    """A reader thread and its read-only handle on one generation."""
+    """A reader thread and its read-only handle on the store at ``path``.
 
-    def __init__(self, name: str) -> None:
+    The open is the thread's first item of work, so work submitted to
+    ``owner`` afterwards finds the handle there, or raises what the open
+    raised from :meth:`connection`.
+    """
+
+    def __init__(self, name: str, path: Path) -> None:
         self.owner = OwnerThread(name, _stopped)
         #: Calls given to this reader and not finished. Guarded by the
         #: snapshot's lock.
         self.pending = 0
         # Read and written on the owner thread only.
         self._connection: relate.Connection | None = None
+        self.opening = self.owner.submit(lambda: self._open(path))
 
-    def open(self, path: Path) -> None:
+    def _open(self, path: Path) -> None:
         self._connection = relate.connect(str(path), read_only=True)
+
+    def failed(self) -> bool:
+        return self.opening.done() and self.opening.exception() is not None
 
     def connection(self) -> relate.Connection:
         if self._connection is None:
-            raise _stopped()
+            raise self.opening.exception() or _stopped()
         return self._connection
 
     def close(self) -> None:
@@ -173,25 +187,37 @@ class _Reader:
 
 
 class _Snapshot:
-    """An installed generation, open read-only on reader threads of its own."""
+    """A closed store, open read-only on reader threads of its own: an
+    installed generation, or a write's closed candidate until it is one.
 
-    def __init__(self, installed: Installed, readers: int, name: str) -> None:
-        self.installed = installed
-        self.head = _head_of(installed)
+    One reader is opened with the snapshot. The others, up to ``readers`` in
+    all, are opened when a call finds every open one busy.
+    """
+
+    def __init__(self, path: Path, readers: int, name: str) -> None:
+        self.path = path
+        #: ``None`` until the store is an installed generation.
+        self.head: Head | None = None
         #: The requests reading it. Guarded by the service's lock.
         self.pins = 0
         self._lock = threading.Lock()
-        self._readers = [_Reader(f"{name}-reader-{n}") for n in range(readers)]
-        opening = [
-            reader.owner.submit(lambda reader=reader: reader.open(installed.path))
-            for reader in self._readers
-        ]
+        self._limit = readers
+        self._name = name
+        self._opened = 0
+        self._readers: list[_Reader] = []
+        first = self._grow()
         try:
-            for opened in opening:
-                opened.result()
+            first.opening.result()
         except BaseException:
-            self.close()
+            first.owner.stop()
             raise
+
+    def installed_as(self, installed: Installed) -> None:
+        """The store is the generation ``installed`` from now on, at the path
+        its directory was renamed to under the open handles."""
+        head = _head_of(installed)
+        self.path = installed.path
+        self.head = head
 
     def call(self, work: Callable[[relate.Connection], T]) -> T:
         reader = self._take()
@@ -207,20 +233,32 @@ class _Snapshot:
         closing = [reader.owner.submit(reader.close) for reader in self._readers]
         for reader, closed in zip(self._readers, closing):
             if (problem := closed.exception()) is not None:
-                logger.warning(
-                    "Closing a reader of generation %s failed: %s",
-                    self.head.generation,
-                    problem,
-                )
+                logger.warning("Closing a reader of %s failed: %s", self.path, problem)
             reader.owner.stop()
+
+    def _grow(self) -> _Reader:
+        """Add a reader. The caller holds the lock, or is the constructor."""
+        reader = _Reader(f"{self._name}-reader-{self._opened}", self.path)
+        self._opened += 1
+        self._readers.append(reader)
+        return reader
 
     def _take(self) -> _Reader:
         with self._lock:
+            # A later reader whose open failed: its calls raised what the
+            # open raised, and the next busy moment opens another.
+            for reader in [found for found in self._readers[1:] if found.failed()]:
+                self._readers.remove(reader)
+                reader.owner.stop()
             # Work that reads again from a reader thread stays on that thread:
             # given to another reader, two such calls could wait on each other.
             reader = next(
                 (found for found in self._readers if found.owner.is_current()), None
-            ) or min(self._readers, key=lambda found: found.pending)
+            )
+            if reader is None:
+                reader = min(self._readers, key=lambda found: found.pending)
+                if reader.pending and len(self._readers) < self._limit:
+                    reader = self._grow()
             reader.pending += 1
             return reader
 
@@ -240,7 +278,7 @@ class Reading:
 
     def __init__(self, snapshot: _Snapshot) -> None:
         self.head = snapshot.head
-        self.path = snapshot.installed.path
+        self.path = snapshot.path
         #: ``None`` once the request's block has ended.
         self._snapshot: _Snapshot | None = snapshot
 
@@ -276,8 +314,9 @@ class Write:
     write: a new one, or ``base`` again when the body changed nothing.
     ``steps`` are the seconds each step of the write took, complete once the
     block has ended: ``mutex``, ``lease``, ``bring_up``, ``copy``, ``open``,
-    ``transaction``, ``commit_close``, ``publish``, ``install``, ``swap``,
-    ``release`` and ``total``, without those a write did not reach.
+    ``transaction``, ``commit_close``, ``open_closed``, ``publish``,
+    ``install``, ``swap``, ``release`` and ``total``, without those a write
+    did not reach.
     """
 
     def __init__(
@@ -329,20 +368,18 @@ class Write:
         self._connection = relate.connect(str(self._candidate))
         self._connection.autocommit = False
 
-    def _commit_and_close(self) -> Counts | None:
-        """Commit and close the candidate. Returns what the closed store
-        holds, or ``None`` when the transaction wrote nothing, in which case
-        the candidate is left open for :meth:`_close`."""
+    def _commit_and_close(self) -> bool:
+        """Commit, and close the candidate if the transaction wrote anything;
+        returns whether it did. A candidate nothing was written to is left
+        open for :meth:`_close`."""
         db = self._open_connection()
         # No bookmark: nothing was committed. That covers a body of reads and
         # one whose writing statements matched nothing.
         if db.commit() is None:
-            return None
-        db.autocommit = True
-        counts = manifest.count_open(db)
+            return False
         self._connection = None
         db.close()
-        return counts
+        return True
 
     def _close(self) -> None:
         db, self._connection = self._connection, None
@@ -452,7 +489,7 @@ class GraphService:
             self._installer = Installer(self._lineage, self._base)
             installed = self._installer.install()
             self._installer.prune([])
-            snapshot = _Snapshot(installed, self._reader_count, self._name)
+            snapshot = self._open_installed(installed)
             self._writer = OwnerThread(f"{self._name}-writer", _stopped)
             with self._lock:
                 self._current = snapshot
@@ -629,10 +666,27 @@ class GraphService:
                 return current
             return self._serve(self._installer.install(head))
 
-    def _serve(self, installed: Installed) -> _Snapshot:
-        """Open ``installed``, which is newer than what is served, and make it
-        the generation new requests read. The caller holds ``_advancing``."""
-        snapshot = _Snapshot(installed, self._reader_count, self._name)
+    def _open_installed(self, installed: Installed) -> _Snapshot:
+        snapshot = _Snapshot(installed.path, self._reader_count, self._name)
+        try:
+            snapshot.installed_as(installed)
+        except BaseException:
+            snapshot.close()
+            raise
+        return snapshot
+
+    def _serve(
+        self, installed: Installed, opened: _Snapshot | None = None
+    ) -> _Snapshot:
+        """Make ``installed``, which is newer than what is served, the
+        generation new requests read. ``opened`` is a snapshot open on its
+        directory already, under the name it had before the install; without
+        one the generation is opened here. The caller holds ``_advancing``."""
+        if opened is None:
+            snapshot = self._open_installed(installed)
+        else:
+            snapshot = opened
+            snapshot.installed_as(installed)
         with self._lock:
             previous, self._current = self._current, snapshot
             self._snapshots[snapshot.head.id] = snapshot
@@ -692,7 +746,7 @@ class GraphService:
         write = Write(self._writer, head, candidate, lease, operation_id, steps)
         try:
             with steps.time("copy"):
-                copy_tree(served.installed.path, candidate)
+                copy_tree(served.path, candidate)
                 verify_copy(self._lineage, head, candidate)
             with steps.time("open"):
                 self._writer.submit(write._open).result()
@@ -702,13 +756,17 @@ class GraphService:
         return write
 
     def _finish(self, write: Write, steps: _Steps) -> None:
+        closed: _Snapshot | None = None
         try:
             with steps.time("commit_close"):
-                counts = self._writer.submit(write._commit_and_close).result()
-            if counts is None:
+                wrote = self._writer.submit(write._commit_and_close).result()
+            if not wrote:
                 return
-            # Before the publish opens the upload it verifies.
+            # The writing handle's memory, before the reading one is opened.
             _trim()
+            with steps.time("open_closed"):
+                closed = _Snapshot(write._candidate, self._reader_count, self._name)
+                counts = closed.call(manifest.count_open)
             with self._advancing:
                 with steps.time("publish"):
                     write.head = publish(
@@ -719,17 +777,23 @@ class GraphService:
                         operation_id=write.operation_id,
                         counts=counts,
                         scratch=self._candidates,
+                        opened=True,
                     )
-                self._serve_published(write, steps)
+                if self._serve_published(write, closed, steps):
+                    closed = None
         finally:
+            if closed is not None:
+                closed.close()
             self._discard(write)
 
-    def _serve_published(self, write: Write, steps: _Steps) -> None:
+    def _serve_published(self, write: Write, closed: _Snapshot, steps: _Steps) -> bool:
+        """Install the accepted candidate and serve it through ``closed``, the
+        snapshot open on it; returns whether ``closed`` is served now."""
         try:
             with steps.time("install"):
                 installed = self._installer.install_local(write.head, write._candidate)
             with steps.time("swap"):
-                self._serve(installed)
+                self._serve(installed, closed)
         except Exception:
             logger.exception(
                 "Generation %s of the %s store is accepted and not served "
@@ -737,11 +801,12 @@ class GraphService:
                 write.head.generation,
                 self._lineage.store,
             )
+            return False
+        return True
 
     def _discard(self, write: Write) -> None:
         """Close the write's candidate if it is open, and delete it if it is
         still there."""
         self._writer.submit(write._close).exception()
         shutil.rmtree(write._candidate, ignore_errors=True)
-        # Also for the handle a publish verified its upload with.
         _trim()

@@ -114,9 +114,9 @@ def test_a_request_keeps_its_generation_across_a_swap_and_the_old_one_goes_after
         assert _tables(view) == []
         assert view.path == accepted / first.id
         assert _entries(accepted) == sorted([first.id, tx.head.id])
-        assert len(_threads("graph-serving-reader")) == 4
+        assert len(_threads("graph-serving-reader")) == 2
         on_the_first = [db for name, _, db in opened if name == first.id]
-        assert len(on_the_first) == 2 and not any(db.closed for db in on_the_first)
+        assert len(on_the_first) == 1 and not any(db.closed for db in on_the_first)
 
         with service.reading() as later:
             assert later.head == tx.head
@@ -124,7 +124,7 @@ def test_a_request_keeps_its_generation_across_a_swap_and_the_old_one_goes_after
 
     assert all(db.closed for db in on_the_first)
     assert _entries(accepted) == [tx.head.id]
-    assert len(_threads("graph-serving-reader")) == 2
+    assert len(_threads("graph-serving-reader")) == 1
     with pytest.raises(ServiceStoppedError):
         view.read("RETURN 1")
     assert _served(service) == ["orders"]
@@ -139,7 +139,81 @@ def test_a_generation_nobody_reads_goes_at_the_swap(
 
     assert _entries(tmp_path / "app" / "accepted") == [tx.head.id]
     assert all(db.closed for name, _, db in opened if name == first.id)
-    assert len(_threads("graph-serving-reader")) == 2
+    assert len(_threads("graph-serving-reader")) == 1
+
+
+def test_a_write_opens_its_candidate_twice_and_serves_the_second_handle(
+    service: GraphService, opened: Opened
+) -> None:
+    before = len(opened)
+    with service.writing("add-orders") as tx:
+        _add(tx, "orders")
+    assert _served(service) == ["orders"]
+
+    # To write, and read-only once closed. The upload's download is compared
+    # with the manifest and not opened.
+    (candidate, _, writing), (closed, read_only, reading) = opened[before:]
+    assert closed == candidate and read_only
+    assert writing.closed and not reading.closed
+    assert history.row(tx.head.id)["counts"]["nodes"] == {"Table": 1}
+
+
+def test_a_generation_opens_its_second_reader_when_two_requests_overlap(
+    service: GraphService, opened: Opened
+) -> None:
+    head = service.head
+    busy = threading.Semaphore(0)
+    release = threading.Event()
+
+    def handles() -> int:
+        return len([db for name, read_only, db in opened if name == head.id])
+
+    def slow(db: relate.Connection) -> None:
+        busy.release()
+        assert release.wait(30)
+
+    with service.reading() as view, ThreadPoolExecutor(3) as pool:
+        assert _tables(view) == [] and handles() == 1
+        first = pool.submit(view.call, slow)
+        assert busy.acquire(timeout=30)
+        assert _tables(view) == [] and handles() == 2
+        # Never more than the service's readers: a third request waits.
+        second = pool.submit(view.call, slow)
+        assert busy.acquire(timeout=30)
+        third = pool.submit(_tables, view)
+        release.set()
+        first.result()
+        second.result()
+        assert third.result() == []
+    assert handles() == 2
+
+
+def test_a_corrupted_upload_refuses_the_write_and_leaves_nothing_open(
+    started: Lineage, tmp_path: Path, opened: Opened
+) -> None:
+    def flip_a_byte(checkpoint_id: str) -> None:
+        directory = _root(started) / f"{CHECKPOINT_PREFIX}{checkpoint_id}"
+        [shard] = (directory / "nodes").iterdir()
+        content = bytearray(shard.read_bytes())
+        content[len(content) // 2] ^= 0xFF
+        shard.write_bytes(content)
+
+    files = support.Hooked(LocalFileStore(_root(started)), "upload", after=flip_a_byte)
+    corrupting = support.lineage_at(_root(started), files)
+    with _service(corrupting, tmp_path / "app") as service:
+        first = service.head
+        with pytest.raises(CheckpointCorruptError, match="sha256"):
+            with service.writing("add-orders") as tx:
+                _add(tx, "orders")
+
+        [refused] = files.calls
+        assert history.state(refused) == history.ABANDONED
+        assert history.head("graph") == service.head == first
+        assert _served(service) == []
+        assert _entries(tmp_path / "app" / "accepted") == [first.id]
+        assert _entries(tmp_path / "app" / "candidate") == []
+        assert all(db.closed for name, _, db in opened if name != first.id)
+        assert len(_threads("graph-serving-reader")) == 1
 
 
 def test_a_read_does_not_wait_behind_a_long_write(service: GraphService) -> None:

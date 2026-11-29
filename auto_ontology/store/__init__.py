@@ -19,6 +19,8 @@ anything in the store root:
   garbage    retention, and deletion in two steps
   installer  accepted generations on a reader's disk
   restore    an old checkpoint published again, as a new epoch
+  faults     the fault scenarios of all of the above, run as cooperating
+             processes or pods (``python -m auto_ontology.store.faults``)
 
 Nothing here depends on the app or on the jobs; both call it.
 """

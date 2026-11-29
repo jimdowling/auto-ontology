@@ -8,7 +8,9 @@
 Nothing writes it once it is there, so any number of threads and processes of
 the pod open it read-only. A generation gets there one way only, whoever asks:
 copied and verified under ``<base>/staging``, then renamed into place, once
-per id.
+per id. Every staged copy has a name of its own, and an installer that starts
+removes only what a killed process left there long ago, so several processes
+of the pod can install side by side.
 """
 
 from __future__ import annotations
@@ -17,6 +19,7 @@ import logging
 import os
 import shutil
 import threading
+import time
 from collections.abc import Collection
 from dataclasses import dataclass
 from pathlib import Path
@@ -28,6 +31,9 @@ from auto_ontology.store.history import Head
 from auto_ontology.store.lineage import Lineage, new_checkpoint_id
 
 logger = logging.getLogger(__name__)
+
+#: What a killed installer left in staging is removed once it is this old.
+STALE_STAGING_SECONDS = 3600.0
 
 
 @dataclass(frozen=True)
@@ -45,18 +51,18 @@ class Installed:
 class Installer:
     """The accepted generations under one local ``base``, for one process.
 
-    Safe to call from several threads. One installer per ``base``: creating
-    one empties ``<base>/staging``.
+    Safe to call from several threads, and several installers may share one
+    ``base``.
     """
 
     def __init__(self, lineage: Lineage, base: Path) -> None:
         self._lineage = lineage
         self._accepted = base / "accepted"
-        self._staging = base / "staging"
         self._lock = threading.Lock()
-        shutil.rmtree(self._staging, ignore_errors=True)
         self._accepted.mkdir(parents=True, exist_ok=True)
-        self._staging.mkdir(parents=True)
+        self._staging = base / "staging"
+        self._staging.mkdir(parents=True, exist_ok=True)
+        _remove_stale(self._staging)
 
     def current(self) -> Installed | None:
         """The installed generation with the highest (epoch, generation)."""
@@ -131,3 +137,13 @@ class Installer:
                 Installed(entry, entry.name, document.epoch, document.generation)
             )
         return found
+
+
+def _remove_stale(staging: Path) -> None:
+    oldest = time.time() - STALE_STAGING_SECONDS
+    for entry in staging.iterdir():
+        try:
+            if entry.stat().st_mtime < oldest:
+                shutil.rmtree(entry, ignore_errors=True)
+        except FileNotFoundError:
+            continue

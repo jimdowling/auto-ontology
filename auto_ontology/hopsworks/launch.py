@@ -57,7 +57,12 @@ def _arguments(value: Any) -> dict[str, str]:
     return {}
 
 
-def _job_database_env(feature_store: Any) -> None:
+def job_database_env(feature_store: Any) -> None:
+    """Set ``MYSQL_*`` to the member's own user of the project's online
+    database, from ``feature_store``'s online storage connector.
+
+    Raises ``KeyError`` when the connector carries no user or no password.
+    """
     connector = feature_store.get_online_storage_connector()
     parsed = urlparse(connector.connection_string.removeprefix("jdbc:"))
     arguments = _arguments(connector.arguments)
@@ -91,7 +96,7 @@ def bootstrap(argv: list[str], *, job: bool) -> list[str]:
         raise RuntimeError(f"app {config.app!r} does not exist in this project")
     os.environ["ONTOLOGY_TABLE_PREFIX"] = _app_handle.table_prefix or ""
     if job:
-        _job_database_env(feature_store(config.feature_store))
+        job_database_env(feature_store(config.feature_store))
     chosen = models.configure(config)
     logger.info("Ontology %s: models %s", config.name, chosen)
     return rest

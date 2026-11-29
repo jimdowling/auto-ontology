@@ -6,7 +6,9 @@
 
 from __future__ import annotations
 
+import os
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -16,7 +18,7 @@ from auto_ontology.store import history, manifest
 from auto_ontology.store.errors import CheckpointCorruptError, NotInitialisedError
 from auto_ontology.store.files import CHECKPOINT_PREFIX, LocalFileStore
 from auto_ontology.store.history import Head
-from auto_ontology.store.installer import Installer
+from auto_ontology.store.installer import STALE_STAGING_SECONDS, Installer
 from auto_ontology.store.lineage import Lineage
 from auto_ontology.store.restore import restore
 from auto_ontology.store.tests import support
@@ -159,19 +161,26 @@ def test_old_directories_go_only_when_nothing_refers_to_them(
     assert _accepted(tmp_path / "app") == [third]
 
 
-def test_a_new_process_finds_what_is_installed_and_clears_the_staging(
+def test_a_new_process_finds_what_is_installed_and_clears_stale_staging(
     started: Lineage, tmp_path: Path
 ) -> None:
     head = _publish(started, tmp_path / "w", "orders")
     Installer(started, tmp_path / "app").install(head)
-    (tmp_path / "app" / "staging" / "half-a-copy").mkdir()
+    staging = tmp_path / "app" / "staging"
+    left_by_a_killed_process = staging / "half-a-copy"
+    left_by_a_killed_process.mkdir()
+    long_ago = time.time() - 2 * STALE_STAGING_SECONDS
+    os.utime(left_by_a_killed_process, (long_ago, long_ago))
+    being_staged_now = staging / "another-installer"
+    being_staged_now.mkdir()
     counting = support.Hooked(LocalFileStore(_root(started)), "fetch")
 
     restarted = Installer(
         support.lineage_at(_root(started), counting), tmp_path / "app"
     )
 
-    assert list((tmp_path / "app" / "staging").iterdir()) == []
+    assert not left_by_a_killed_process.exists()
+    assert being_staged_now.is_dir()
     assert restarted.current().checkpoint_id == head.id
     assert restarted.install().checkpoint_id == head.id
     assert counting.calls == []

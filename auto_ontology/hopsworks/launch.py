@@ -43,6 +43,7 @@ JOB_MODULES = {
     "reset": "reset",
     "import": "import_model",
     "graph": "graph",
+    "resolve": "resolve",
 }
 
 
@@ -80,7 +81,8 @@ def job_database_env(feature_store: Any) -> None:
 def own_tables(config: OntologyConfig, table_prefix: str) -> str:
     """A pattern for the tables the system keeps in the project's online
     database: the app's, under ``table_prefix``, and the online tables of its
-    vector feature groups, ``<name>_<version>``.
+    vector feature groups, ``<name>_<version>``, and of the entity alias
+    feature groups, ``<stem>_<term>_entity_alias_<version>``, any system's.
 
     A source over that database ingests them as data otherwise, as the
     example's ``^sales_`` did with ``sales_ontology_semantic_1``.
@@ -92,7 +94,10 @@ def own_tables(config: OntologyConfig, table_prefix: str) -> str:
         config.conversation_semantic_fg,
         config.one_hop_paths_fg,
     )
+    from auto_ontology.entities.aliases import VERSION as ALIAS_VERSION
+
     alternatives = [f"{re.escape(group)}_{config.fg_version}$" for group in groups]
+    alternatives.append(rf"[a-z0-9_]*_entity_alias_{ALIAS_VERSION}$")
     if table_prefix:
         alternatives.append(re.escape(table_prefix))
     return f"^(?:{'|'.join(alternatives)})"
@@ -157,7 +162,7 @@ def app() -> None:
 
 def job(step: str) -> None:
     """Run one pipeline step (``ingest``, ``compile``, ``embed``, ``reset``,
-    ``import``, ``graph``). Does nothing in a spawned child process."""
+    ``import``, ``graph``, ``resolve``). Does nothing in a spawned child process."""
     if _in_spawned_child():
         return
     logging.basicConfig(

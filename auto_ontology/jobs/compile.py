@@ -6,14 +6,19 @@
 
 One pass compiles each database in turn (a failure in one does not stop the
 others), reconciles the semantic vectors, propagates PII tags to the new
-attributes, and replays the tagging rules. The pass is recorded in
-``semantic_compilation_history`` with its stage as it goes. A pass is skipped
+attributes, replays the tagging rules, and proposes the columns of the
+compiled databases that name entities
+(:func:`auto_ontology.semantic.entity_columns.propose_entity_columns`). The
+pass is recorded in ``semantic_compilation_history`` with its stage as it goes. A pass is skipped
 while semantic compilation is switched off in Settings, unless ``--force``.
 After the pass, every database that compiled is published to the Hopsworks
 semantic layer (:func:`auto_ontology.hopsworks.semantic_publish.publish_compiled`)
 with the questions the ontology suggests for it as saved queries, which logs
-what it did and never changes the job's outcome. A pass that ran starts the
-graph job. The exit code is non-zero when any database failed.
+what it did and never changes the job's outcome. Then the entities of the
+certified entity columns are resolved
+(:func:`auto_ontology.jobs.resolve.run_after_compile`), which never changes the
+outcome either. A pass that ran starts the graph job. The exit code is
+non-zero when any database failed.
 
 ``--publish-only`` compiles nothing and suggests nothing: it publishes every
 database that has suggested questions again, with the ones members have not
@@ -42,8 +47,10 @@ from auto_ontology.ingestion_service.history import (
 from auto_ontology.ingestion_service.pii import run_pii_propagation
 from auto_ontology.ingestion_service.rules import replay_rules
 from auto_ontology.jobs import embed
+from auto_ontology.jobs.resolve import run_after_compile as resolve_entities
 from auto_ontology.jobs.runtime import pipeline_lease
 from auto_ontology.semantic.compile import run_semantic_compilation
+from auto_ontology.semantic.entity_columns import propose_entity_columns
 
 logger = logging.getLogger(__name__)
 
@@ -80,6 +87,10 @@ def compile_pass() -> tuple[bool, list[str]]:
         record_progress(run_id, "tagging", len(databases), len(databases))
         run_pii_propagation("compile")
         replay_rules("compile")
+        record_progress(
+            run_id, "proposing entity columns", len(databases), len(databases)
+        )
+        propose_entity_columns(compiled)
     except Exception:
         outcome = RUN_FAILED
         raise
@@ -126,5 +137,6 @@ def main(argv: list[str]) -> int:
         else:
             succeeded, compiled = compile_pass()
             publish_compiled(compiled, suggester=Suggester())
+            resolve_entities()
     start_graph_job()
     return 0 if succeeded else 1

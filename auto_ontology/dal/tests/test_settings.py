@@ -59,13 +59,18 @@ def test_ontology_yaml_switches_seed_only_unset_keys() -> None:
     store().query_write(s.configurations.delete())
     settings.set_configuration("pii_detection_enabled", "true")
     config = SimpleNamespace(
-        semantic_compilation=True, pii_detection=False, distinct_value_probing=False
+        semantic_compilation=True,
+        pii_detection=False,
+        distinct_value_probing=False,
+        entity_resolution_pii=False,
     )
     assert seed_from_config(config) == [
         "semantic_compilation_enabled",
         "distinct_value_probing_enabled",
+        "entity_resolution_pii_enabled",
     ]
     assert settings.get_configuration("pii_detection_enabled") == "true"
     assert settings.get_configuration("semantic_compilation_enabled") == "true"
     assert settings.get_configuration("distinct_value_probing_enabled") == "false"
+    assert settings.get_configuration("entity_resolution_pii_enabled") == "false"
     assert seed_from_config(config) == []

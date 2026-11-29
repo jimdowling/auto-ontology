@@ -26,6 +26,7 @@ from auto_ontology.semantic.constants import (
     LABEL_SQL_ATTRIBUTE,
     LABEL_TERM,
     REL_HAS_ATTRIBUTE,
+    REL_NAMES,
     REL_PROPERTY_OF,
     REL_REPRESENTS,
     REL_SEMANTIC_FK,
@@ -181,6 +182,24 @@ NODES: tuple[NodeSet, ...] = (
 )
 
 
+def _names() -> EdgeSet:
+    """``NAMES`` from a column to the Term whose entities it names, while the
+    link is proposed or certified; a rejected link only stops the model from
+    proposing it again."""
+    edges = _edges(
+        REL_NAMES,
+        (Labels.COLUMN, s.column__names.c.column_id),
+        (LABEL_TERM, s.column__names.c.term_id),
+        s.column__names.c.state,
+        s.column__names.c.proposed_by,
+        s.column__names.c.proposed_at,
+        s.column__names.c.decided_by,
+        s.column__names.c.decided_at,
+    )
+    query = edges.query.where(s.column__names.c.state != s.NAMES_REJECTED)
+    return EdgeSet(edges.type, edges.source_label, edges.target_label, query)
+
+
 def _tagged(label: str, target: ColumnElement) -> EdgeSet:
     """``TAGGED`` from a tagged object to its tag, naming the rule that applied it."""
     edges = _edges(
@@ -281,6 +300,7 @@ EDGES: tuple[EdgeSet, ...] = (
         (Labels.CUSTOM_ANALYSIS, s.custom_analysis__sql.c.analysis_id),
         (Labels.SQL, s.custom_analysis__sql.c.sql_query_id),
     ),
+    _names(),
     _tagged(LABEL_TERM, s.tag_target.c.term_id),
     _tagged(Labels.TABLE, s.tag_target.c.table_id),
     _tagged(Labels.COLUMN, s.tag_target.c.column_id),

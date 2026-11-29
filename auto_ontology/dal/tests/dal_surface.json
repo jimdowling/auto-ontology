@@ -92,6 +92,17 @@
     "store_column_sample_values": "(table_id: 'str', samples: 'dict[str, list]') -> 'None'",
     "store_column_uniqueness": "(table_id: 'str', uniqueness: 'dict[str, bool]') -> 'None'"
   },
+  "entity_columns": {
+    "certify": "(column_id: 'str', term_id: 'str', *, by: 'str | None') -> 'dict[str, Any]'",
+    "get_link": "(column_id: 'str', term_id: 'str') -> 'dict[str, Any] | None'",
+    "list_by_term": "(term_id: 'str', *, states: 'Iterable[str] | None' = None) -> 'list[dict[str, Any]]'",
+    "list_certified": "() -> 'list[dict[str, Any]]'",
+    "list_for_table": "(table_id: 'str') -> 'list[dict[str, Any]]'",
+    "propose": "(column_id: 'str', term_id: 'str', *, proposed_by: 'str' = 'model', proposer: 'str | None' = None, reason: 'str | None' = None) -> 'bool'",
+    "reject": "(column_id: 'str', term_id: 'str', *, by: 'str | None') -> 'dict[str, Any]'",
+    "tables_with_terms": "(database_name: 'str') -> 'list[dict[str, Any]]'",
+    "withdraw_proposals": "(table_id: 'str', keep: 'Collection[tuple[str, str]]' = ()) -> 'int'"
+  },
   "exploration": {
     "fetch_column_attribute_exploration_details": "(attr_id: 'str', zone_ids: 'list[str] | None' = None, *, skip: 'int' = 0, limit: 'int | None' = None) -> 'dict[str, Any]'",
     "fetch_column_exploration_details": "(column_id: 'str', zone_ids: 'list[str] | None' = None) -> 'dict[str, Any]'",

@@ -11,8 +11,9 @@ Each flag carries its own default for the "row absent or unreadable" case, and
 the defaults genuinely differ: semantic compilation and PII detection are
 opt-in (absent means off), while column profiling is opt-out (absent means on,
 so existing instances keep profiling after an upgrade that adds the toggle).
-On Hopsworks a new system's ``ontology.yaml`` sets all three
-(:func:`seed_from_config`), compilation on unless it says otherwise.
+On Hopsworks a new system's ``ontology.yaml`` sets all three, and whether
+entity resolution may resolve personal data (:func:`seed_from_config`),
+compilation on unless it says otherwise.
 """
 
 from __future__ import annotations
@@ -34,6 +35,12 @@ DISTINCT_VALUE_PROBING_ENABLED_KEY = "distinct_value_probing_enabled"
 # Written by the PII Settings tab. Opt-in: ingest does not classify columns
 # until an admin turns the toggle on.
 PII_DETECTION_ENABLED_KEY = "pii_detection_enabled"
+
+# Opt-in, and seeded from ``ontology.yaml``'s ``entity_resolution_pii``: entity
+# resolution leaves a column tagged PII alone until an administrator turns this
+# on. Its values then go into an alias feature group carrying the ``pii``
+# keyword, and never to a model or an embedding.
+ENTITY_RESOLUTION_PII_KEY = "entity_resolution_pii_enabled"
 
 # Written by the SQL Query Timeout field on Settings > Agent Settings: how long
 # a statement the text-to-SQL agent issues may run before it is cancelled. An
@@ -143,6 +150,12 @@ def is_pii_detection_enabled() -> bool:
     return read_configuration_flag(PII_DETECTION_ENABLED_KEY, default=False)
 
 
+def is_entity_resolution_pii_enabled() -> bool:
+    """Whether entity resolution may resolve the values of columns tagged
+    ``PII``. A missing row or any DB error reads as off."""
+    return read_configuration_flag(ENTITY_RESOLUTION_PII_KEY, default=False)
+
+
 def read_configuration_int(
     key: str, *, default: int, minimum: int, maximum: int
 ) -> int:
@@ -200,6 +213,7 @@ def seed_from_config(config: OntologyConfig) -> list[str]:
         SEMANTIC_COMPILATION_ENABLED_KEY: config.semantic_compilation,
         PII_DETECTION_ENABLED_KEY: config.pii_detection,
         DISTINCT_VALUE_PROBING_ENABLED_KEY: config.distinct_value_probing,
+        ENTITY_RESOLUTION_PII_KEY: config.entity_resolution_pii,
     }
     return [
         key

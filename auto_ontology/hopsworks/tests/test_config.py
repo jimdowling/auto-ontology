@@ -45,6 +45,12 @@ def test_the_contract_example_parses() -> None:
     assert config.distinct_value_probing is True
     # A system built before tables could be mounted mounts none.
     assert (config.mount_tables, config.describe_tables) == (False, False)
+    assert config.entity_resolution_pii is False
+
+
+def test_entity_resolution_of_personal_data_is_switched_on_by_the_build() -> None:
+    config = parse({**copy.deepcopy(DOCUMENT), "entity_resolution_pii": True})
+    assert config.entity_resolution_pii is True
 
 
 def test_tables_are_mounted_and_described_only_when_the_build_said_so() -> None:

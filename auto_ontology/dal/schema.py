@@ -902,6 +902,49 @@ table__term = _table(
     Column("term_id", ID, ForeignKey(term.c.id, ondelete="CASCADE"), primary_key=True),
 )
 
+#: Where a NAMES link stands. Compilation's model proposes one; only a person
+#: certifies or rejects it, and entity resolution reads certified links only.
+NAMES_PROPOSED = "proposed"
+NAMES_CERTIFIED = "certified"
+NAMES_REJECTED = "rejected"
+NAMES_STATES = (NAMES_PROPOSED, NAMES_CERTIFIED, NAMES_REJECTED)
+#: Who proposed a NAMES link.
+NAMES_BY_MODEL = "model"
+NAMES_BY_PERSON = "person"
+
+# NAMES: Column -> Term. The column's values name real-world things of the
+# Term, its entity type, such as a customer's or a supplier's name or code
+# (`auto_ontology.dal.entity_columns`). One row per column and Term, so a
+# rejected link keeps the model from proposing it again.
+column__names = _table(
+    "column__names",
+    Column(
+        "column_id",
+        ID,
+        ForeignKey(catalog_column.c.id, ondelete="CASCADE"),
+        primary_key=True,
+    ),
+    Column("term_id", ID, ForeignKey(term.c.id, ondelete="CASCADE"), primary_key=True),
+    Column("state", SHORT, nullable=False),
+    Column("proposed_by", SHORT, nullable=False),
+    # The model's name when a model proposed the link, the username when a
+    # person did.
+    Column("proposer", Bounded(255), nullable=True),
+    Column("reason", Bounded(500), nullable=True),
+    Column("proposed_at", UTCDateTime, nullable=False, server_default=_NOW),
+    # The person who certified or rejected it; null while it is proposed.
+    Column("decided_by", ID, nullable=True),
+    Column("decided_at", UTCDateTime, nullable=True),
+    CheckConstraint(
+        "state IN ({})".format(", ".join(f"'{state}'" for state in NAMES_STATES)),
+        name="state_value",
+    ),
+    CheckConstraint(
+        f"proposed_by IN ('{NAMES_BY_MODEL}', '{NAMES_BY_PERSON}')",
+        name="proposed_by_value",
+    ),
+)
+
 # A TermFamily is one version of a schema that a database keeps several copies
 # of, told apart by a table-name prefix: `OLD_ROOMS` and `NEW_ROOMS` are twins,
 # `OLD` and `NEW` are two families (`auto_ontology.semantic.term_families`).
@@ -1859,6 +1902,7 @@ Index("ix_sql_query__column_column_id", sql_query__column.c.column_id)
 
 Index("ix_term_name", term.c.name)
 Index("ix_table__term_term_id", table__term.c.term_id)
+Index("ix_column__names_term_id", column__names.c.term_id)
 Index("ix_column_attribute_term_name", column_attribute.c.term_name)
 Index("ix_column_attribute_table_id", column_attribute.c.table_id)
 Index("ix_column_attribute__term_term_id", column_attribute__term.c.term_id)
@@ -1933,6 +1977,7 @@ __all__ = [
     "catalog_table",
     "column_attribute",
     "column__has_attribute",
+    "column__names",
     "column__semantic_fk",
     "column_attribute__term",
     "column__foreign_key",
@@ -1946,6 +1991,12 @@ __all__ = [
     "ANALYSIS_STATE_SUGGESTED",
     "ANALYSIS_STATE_CERTIFIED",
     "ANALYSIS_STATE_REJECTED",
+    "NAMES_BY_MODEL",
+    "NAMES_BY_PERSON",
+    "NAMES_CERTIFIED",
+    "NAMES_PROPOSED",
+    "NAMES_REJECTED",
+    "NAMES_STATES",
     "pql_analysis",
     "sql_attribute",
     "sql_attribute__sql",

@@ -91,6 +91,21 @@ def catalog() -> None:
     )
     insert(s.sql_query, id="q1", sql_full_query="SELECT count(*) FROM orders")
     insert(s.sql_query__table, sql_query_id="q1", table_id="orders")
+    insert(
+        s.column__names,
+        column_id="orders.customer_id",
+        term_id="customer",
+        state="certified",
+        proposed_by="person",
+        decided_by="ada",
+    )
+    insert(
+        s.column__names,
+        column_id="customers.email",
+        term_id="customer",
+        state="rejected",
+        proposed_by="model",
+    )
 
 
 def test_the_published_graph_holds_the_ontology(catalog: None, tmp_path: Path) -> None:
@@ -139,6 +154,19 @@ def test_the_published_graph_holds_the_ontology(catalog: None, tmp_path: Path) -
             "MATCH (c:Column)-[r:TAGGED]->(t:Tag) "
             "RETURN c.name AS column, t.name AS tag, r.rule AS rule",
         ) == [{"column": "email", "tag": "PII", "rule": "emails"}]
+        assert _rows(
+            db,
+            "MATCH (c:Column)-[r:NAMES]->(t:Term) "
+            "RETURN c.name AS column, t.name AS term, r.state AS state, "
+            "r.decided_by AS decided_by",
+        ) == [
+            {
+                "column": "customer_id",
+                "term": "Customer",
+                "state": "certified",
+                "decided_by": "ada",
+            }
+        ]
         assert _rows(db, "MATCH (:Sql)-[:SQL]->(t:Table) RETURN t.name AS table") == [
             {"table": "orders"}
         ]

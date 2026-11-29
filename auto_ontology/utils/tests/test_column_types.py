@@ -9,6 +9,7 @@ from __future__ import annotations
 import pytest
 
 from auto_ontology.utils.column_types import (
+    is_text_type,
     sample_values_edit_error,
     sample_values_editable,
 )
@@ -128,3 +129,22 @@ def test_edit_error_covers_a_column_with_no_declared_type() -> None:
     error = sample_values_edit_error(None)
     assert error is not None
     assert "no declared type" in error
+
+
+@pytest.mark.parametrize(
+    ("data_type", "text"),
+    [
+        ("varchar(255)", True),
+        ("character varying", True),
+        ("NVARCHAR(80)", True),
+        ("jsonb", False),
+        ("xml", False),
+        ("text[]", False),
+        ("integer", False),
+        (None, False),
+    ],
+)
+def test_plain_text_leaves_out_semi_structured_types(
+    data_type: str | None, text: bool
+) -> None:
+    assert is_text_type(data_type) is text

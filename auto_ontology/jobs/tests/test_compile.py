@@ -37,6 +37,12 @@ def calls(monkeypatch: pytest.MonkeyPatch) -> list[object]:
     monkeypatch.setattr(compile_job, "replay_rules", lambda stage: None)
     monkeypatch.setattr(
         compile_job,
+        "propose_entity_columns",
+        lambda names: seen.append(("propose", list(names))),
+    )
+    monkeypatch.setattr(compile_job, "resolve_entities", lambda: seen.append("resolve"))
+    monkeypatch.setattr(
+        compile_job,
         "publish_compiled",
         lambda names, suggester: seen.append(("publish", names, suggester.generate)),
     )
@@ -44,7 +50,7 @@ def calls(monkeypatch: pytest.MonkeyPatch) -> list[object]:
     return seen
 
 
-def test_the_databases_that_compiled_are_published_before_the_graph_job_starts(
+def test_compiled_databases_are_published_and_resolved_before_the_graph_job(
     calls: list[object],
 ) -> None:
     assert compile_job.main([]) == 1
@@ -53,7 +59,9 @@ def test_the_databases_that_compiled_are_published_before_the_graph_job_starts(
         ("compile", "crm"),
         ("compile", "retail"),
         ("compile", "sales"),
+        ("propose", ["retail", "sales"]),
         ("publish", ["retail", "sales"], True),
+        "resolve",
         "graph",
     ]
 
@@ -72,6 +80,7 @@ def test_compile_all_still_answers_whether_every_database_compiled(
 ) -> None:
     assert compile_job.compile_all() is False
     assert not [call for call in calls if call[0] == "publish"]
+    assert "resolve" not in calls
 
 
 def test_publishing_only_compiles_nothing_and_suggests_nothing(

@@ -67,6 +67,7 @@ dependencies = [
     "google-cloud-bigquery>=3.30.0",
     "apache-ossie-dbt @ git+https://github.com/apache/ossie-converters.git@4661b0d93c0ff79d060feeb7c9a79821c3879065#subdirectory=dbt",
     "apache-ossie @ git+https://github.com/apache/ossie-converters.git@4661b0d93c0ff79d060feeb7c9a79821c3879065#subdirectory=ossie/python",
+    "rapidfuzz>=3.14.6",
 ]
 
 [project.optional-dependencies]

@@ -38,14 +38,11 @@ _TEXT_TYPES = frozenset(
         "nclob",
         "citext",
         "enum",
-        # Semi-structured types: a JSONB or VARIANT value may be a bare string,
-        # unlike an OBJECT or ARRAY, which is why those two are absent.
-        "json",
-        "jsonb",
-        "variant",
-        "xml",
     }
 )
+# Semi-structured types: a JSONB or VARIANT value may be a bare string, unlike
+# an OBJECT or ARRAY, which is why those two are absent.
+_SEMI_STRUCTURED_TYPES = frozenset({"json", "jsonb", "variant", "xml"})
 
 # Type names tokenize on word boundaries rather than by substring search: every
 # candidate token is matched whole, so `interval` does not read as `int` and a
@@ -70,15 +67,25 @@ def sample_values_editable(data_type: str | None) -> bool:
     either way — this governs edits alone — so an unknown type name costs a
     column its edit affordance, never its samples.
     """
+    return bool(_base_tokens(data_type) & (_TEXT_TYPES | _SEMI_STRUCTURED_TYPES))
+
+
+def is_text_type(data_type: str | None) -> bool:
+    """Whether a column of *data_type* holds plain text: the text family,
+    without the semi-structured types. ``False`` for a missing type."""
+    return bool(_base_tokens(data_type) & _TEXT_TYPES)
+
+
+def _base_tokens(data_type: str | None) -> set[str]:
     if not data_type:
-        return False
+        return set()
     lowered = data_type.strip().lower()
     # An array or composite column holds no single string a text box could
     # stand for, whatever its element type is.
     if lowered.endswith("[]") or lowered.startswith("_"):
-        return False
+        return set()
     base = _TYPE_PARAMS.split(lowered, maxsplit=1)[0]
-    return bool(set(_TYPE_TOKEN.findall(base)) & _TEXT_TYPES)
+    return set(_TYPE_TOKEN.findall(base))
 
 
 def sample_values_edit_error(data_type: str | None) -> str | None:

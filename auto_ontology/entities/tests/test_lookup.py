@@ -1,0 +1,141 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
+# All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""The entities a mention names, and a person's merge and split."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+
+import pytest
+
+from auto_ontology.entities import decisions
+from auto_ontology.entities.aliases import (
+    ColumnRef,
+    EntityType,
+    MemoryAliasStore,
+    alias_feature_group,
+)
+from auto_ontology.entities.engine import Alias, resolve_type
+from auto_ontology.entities.lookup import resolve
+from auto_ontology.entities.tests.fakes import RecordingEmbedder, trigram_vector
+
+CRM = ColumnRef("crm", "public", "accounts", "name", "accounts", 1)
+BILLING = ColumnRef("billing", "main", "customers", "company", "billing.main.customers")
+CUSTOMER = EntityType("term-1", "Customer")
+NOW = datetime(2026, 11, 29, tzinfo=UTC)
+
+
+@pytest.fixture
+def store() -> MemoryAliasStore:
+    aliases = [
+        Alias(CRM, "IBM", 10),
+        Alias(CRM, "Tailspin Toys"),
+        Alias(BILLING, "International Business Machines Corp."),
+        Alias(BILLING, "Apple Inc"),
+        Alias(BILLING, "Apple Hospitality"),
+    ]
+    resolution = resolve_type(
+        "Customer",
+        aliases,
+        embed=RecordingEmbedder(),
+        decided_at=NOW,
+        decided_by="test",
+    )
+    store = MemoryAliasStore()
+    store.write(CUSTOMER, resolution.rows)
+    return store
+
+
+def test_a_spelling_resolves_to_its_entity_with_every_alias(store) -> None:
+    (entity,) = resolve(store, CUSTOMER, "i.b.m.")
+
+    assert (entity.canonical_name, entity.matched_by) == ("IBM", "normalised")
+    assert [
+        (a.raw_value, a.database_name, a.table_name, a.column_name)
+        for a in entity.aliases
+    ] == [
+        ("International Business Machines Corp.", "billing", "customers", "company"),
+        ("IBM", "crm", "accounts", "name"),
+    ]
+
+
+def test_a_mention_no_spelling_matches_resolves_by_embedding(store) -> None:
+    found = resolve(
+        store,
+        CUSTOMER,
+        "Tailspin Toy Company",
+        embed=trigram_vector,
+        min_similarity=0.7,
+    )
+
+    assert [entity.canonical_name for entity in found] == ["Tailspin Toys"]
+    assert found[0].matched_by == "embedding"
+    assert resolve(store, CUSTOMER, "Tailspin Toy Company") == []
+
+
+def test_a_mention_of_nothing_resolves_to_nothing(store) -> None:
+    assert resolve(store, CUSTOMER, "Litware", embed=trigram_vector) == []
+    assert resolve(store, CUSTOMER, "...") == []
+
+
+def test_merge_joins_entities_and_split_moves_one_spelling(store) -> None:
+    apple = resolve(store, CUSTOMER, "Apple Inc")[0].canonical_id
+    hospitality = resolve(store, CUSTOMER, "Apple Hospitality")[0].canonical_id
+
+    merged = decisions.merge(store, CUSTOMER, apple, [hospitality], by="ada", at=NOW)
+
+    assert {row.raw_value for row in merged} == {"Apple Inc", "Apple Hospitality"}
+    assert {(row.method, row.src, row.decided_by) for row in merged} == {
+        ("person", "person", "ada")
+    }
+    (entity,) = resolve(store, CUSTOMER, "Apple Hospitality")
+    assert entity.canonical_id == apple
+    assert len(entity.aliases) == 2
+
+    ibm = resolve(store, CUSTOMER, "IBM")[0]
+    long = next(a for a in ibm.aliases if a.raw_value.startswith("International"))
+    key = (long.source, long.source_version, long.column_name, long.raw_value)
+    moved = decisions.split(store, CUSTOMER, ibm.canonical_id, key, by="ada", at=NOW)
+
+    assert moved.canonical_id != ibm.canonical_id
+    assert moved.canonical_name == "International Business Machines Corp."
+    assert len(resolve(store, CUSTOMER, "IBM")[0].aliases) == 1
+
+
+def test_split_into_another_entity_and_errors(store) -> None:
+    ibm = resolve(store, CUSTOMER, "IBM")[0]
+    apple = resolve(store, CUSTOMER, "Apple Inc")[0]
+    alias = ibm.aliases[0]
+    key = (alias.source, alias.source_version, alias.column_name, alias.raw_value)
+
+    moved = decisions.split(
+        store, CUSTOMER, ibm.canonical_id, key, by="ada", into=apple.canonical_id
+    )
+
+    assert (moved.canonical_id, moved.canonical_name) == (
+        apple.canonical_id,
+        "Apple Inc",
+    )
+    with pytest.raises(LookupError):
+        decisions.split(store, CUSTOMER, "nobody", key, by="ada")
+    with pytest.raises(LookupError):
+        decisions.merge(store, CUSTOMER, "nobody", [apple.canonical_id], by="ada")
+
+
+def test_alias_feature_group_names() -> None:
+    assert alias_feature_group("Customer") == "customer_entity_alias"
+    assert alias_feature_group("3D Model") == "t_3d_model_entity_alias"
+    long = alias_feature_group("Customer " * 20)
+    assert len(long) == 63 and long.endswith("_entity_alias")
+
+
+def test_two_systems_name_their_alias_feature_groups_apart() -> None:
+    assert alias_feature_group("Customer", "sales") == "sales_customer_entity_alias"
+    assert alias_feature_group("Customer", "crm") != alias_feature_group(
+        "Customer", "sales"
+    )
+    long = alias_feature_group("Customer " * 20, "sales_ontology")
+    assert len(long) == 63
+    assert long.startswith("sales_ontology_") and long.endswith("_entity_alias")

@@ -4,8 +4,8 @@
 
 """Starting the ontology's Hopsworks jobs from the app.
 
-The ingest, compile, embed, reset, import and graph jobs are named in
-``ontology.yaml``. A job the app starts runs as the app's starter, with that
+The ingest, compile, embed, reset, import, graph and resolve jobs are named
+in ``ontology.yaml``. A job the app starts runs as the app's starter, with that
 member's credentials. Starting a job that already has an execution queued or
 running does nothing, so repeated edits collapse into one embed run and a
 second Compile click does not start a second compile.

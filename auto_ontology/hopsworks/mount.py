@@ -6,11 +6,15 @@
 
 Mounting a table creates an external feature group over it in the project's
 feature store: a definition that reads the source, with no copy of its data.
-With ``describe`` the cluster's Platform Intelligence model proposes a readable
-name, a type and a description for every column, a description for the table,
-a key and an event time; without it the feature group takes the source's own
-column names and comments. A feature keeps the source's column name beside its
-own, so SQL against the source still uses the physical names.
+With ``describe`` the cluster's Platform Intelligence model writes a
+description for every column and for the table and proposes types, a key and an
+event time; without it the feature group takes the source's comments.
+
+A feature is named after its column either way, changed only as far as the
+feature store's naming rule forces, and never by the name the model proposes:
+whatever reads the feature group through the source, the semantic layer among
+it, addresses a column by the feature's name. A feature also records the
+source's column name as it is.
 
 A feature group that already reads the table is reused, whoever made it, and
 nothing in it is overwritten: once a table is mounted, its descriptions are
@@ -111,19 +115,14 @@ def cut(text: str | None) -> str | None:
     return f"{kept[: kept.rfind(' ')] if ' ' in kept else kept}..."
 
 
-def _feature_names(
-    wanted: dict[str, str | None], taken: Iterable[str] = ()
-) -> dict[str, str]:
-    """A valid feature name of its own for every source column: the wanted
-    one where it is free, else the column's own, else that with a number.
+def _feature_names(columns: Iterable[str], taken: Iterable[str] = ()) -> dict[str, str]:
+    """A valid feature name of its own for every source column: the column's
+    name made valid, with a number when two columns come to the same.
     ``taken`` are the names the feature group has already."""
     names: dict[str, str] = {}
     used = set(taken)
-    for column, preferred in wanted.items():
-        own = valid_name(column)
-        name = valid_name(preferred) if preferred else own
-        if name in used:
-            name = own
+    for column in columns:
+        own = name = valid_name(column)
         number = 2
         while name in used:
             suffix = f"_{number}"
@@ -200,12 +199,13 @@ class Mounter:
     ) -> tuple[dict[str, dict[str, str | None]], Any]:
         """What to create features from, by source column, and the model's
         answer: the source's own type and comment, and with ``describe`` the
-        model's name, type and description over them."""
+        model's type and description over them. ``suggested`` is the name the
+        model calls the column by, which its key and event time are given in."""
         preview = source_table.get_data()
         types = {found.name: found.type for found in preview.features}
         proposed = {
             column.name: {
-                "name": None,
+                "suggested": None,
                 "type": types.get(column.name),
                 "description": cut(column.comment),
             }
@@ -218,7 +218,7 @@ class Mounter:
                 target = proposed.get(found.original_name)
                 if target is None:
                     continue
-                target["name"] = found.new_name
+                target["suggested"] = found.new_name
                 target["type"] = found.type or target["type"]
                 target["description"] = cut(found.description) or target["description"]
         return proposed, inferred
@@ -226,18 +226,17 @@ class Mounter:
     def _create(self, table: Table) -> Mount:
         source_table = self._source_table(table)
         columns, inferred = self._proposed(source_table, table.columns)
-        names = _feature_names({name: found["name"] for name, found in columns.items()})
+        names = _feature_names(columns)
 
         key = [names[column] for column in table.primary_key if column in names]
         event_time = description = None
         if inferred is not None:
-            # The model names the key by its own suggestions, which only the
-            # columns that got their suggested name still answer to.
-            suggested = {
-                found["name"]: names[column]
-                for column, found in columns.items()
-                if found["name"] and names[column] == valid_name(found["name"])
-            }
+            # Two columns the model gave one name make that name ambiguous:
+            # the first keeps it.
+            suggested: dict[str, str] = {}
+            for column, found in columns.items():
+                if found["suggested"]:
+                    suggested.setdefault(found["suggested"], names[column])
             wanted = list(inferred.suggested_primary_key)
             if not key and all(name in suggested for name in wanted):
                 key = [suggested[name] for name in wanted]
@@ -281,10 +280,7 @@ class Mounter:
         added = [column for column in table.columns if column.name not in features]
         if added:
             proposal, _ = self._proposed(self._source_table(table), added)
-            names = _feature_names(
-                {name: found["name"] for name, found in proposal.items()},
-                features.values(),
-            )
+            names = _feature_names(proposal, features.values())
             feature_group.append_features(
                 [
                     self._feature(

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import pytest
 
+from auto_ontology.catalog.table_filter import from_connection
 from auto_ontology.connectors.connection_string_factory import build_connection_string
 from auto_ontology.connectors.hopsworks import (
     UnsupportedSourceError,
@@ -93,11 +94,26 @@ def test_other_sources_are_refused(source: object, reason: str) -> None:
         connection_for(source)
 
 
-def test_the_table_regex_becomes_an_allow_filter() -> None:
+def test_the_table_regex_becomes_an_allow_filter(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("ONTOLOGY_OWN_TABLES", raising=False)
     assert table_filter_settings({"table_regex": "^fact_"}) == {
         "table_allow_regex": "^fact_"
     }
     assert table_filter_settings({"table_regex": None}) == {}
+
+
+def test_the_systems_own_tables_are_denied_whatever_the_regex_allows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ONTOLOGY_OWN_TABLES", "^(?:sales_ontology_semantic_1$)")
+    settings = table_filter_settings({"table_regex": "^sales_"})
+    kept = from_connection(settings)
+
+    assert settings["table_deny_regex"] == "^(?:sales_ontology_semantic_1$)"
+    assert kept.keep("sales_orders")
+    assert not kept.keep("sales_ontology_semantic_1")
 
 
 def test_a_data_source_the_project_lacks_is_named_in_the_error(

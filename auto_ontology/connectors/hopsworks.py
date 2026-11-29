@@ -18,9 +18,10 @@ source whose ``arguments`` carry the SQL warehouse ``http_path``.
 
 from __future__ import annotations
 
+import os
 from typing import Any
 
-from auto_ontology.catalog.table_filter import ALLOW_KEY
+from auto_ontology.catalog.table_filter import ALLOW_KEY, DENY_KEY
 from auto_ontology.connectors.connection_string_factory import build_connection_string
 
 SQL_TYPES = {"MYSQL": "mysql", "POSTGRESQL": "postgresql", "CLICKHOUSE": "clickhouse"}
@@ -124,6 +125,14 @@ def connection_string(source: dict[str, Any]) -> str:
 
 
 def table_filter_settings(source: dict[str, Any]) -> dict[str, Any]:
-    """The table filter keys :func:`~auto_ontology.catalog.table_filter.from_connection` reads."""
+    """The table filter keys :func:`~auto_ontology.catalog.table_filter.from_connection` reads.
+
+    The system's own tables, which the launcher names in
+    ``ONTOLOGY_OWN_TABLES``, are denied whatever the source's regex allows.
+    """
     regex = source.get("table_regex")
-    return {ALLOW_KEY: regex} if regex else {}
+    settings = {ALLOW_KEY: regex} if regex else {}
+    own = os.environ.get("ONTOLOGY_OWN_TABLES")
+    if own:
+        settings[DENY_KEY] = own
+    return settings

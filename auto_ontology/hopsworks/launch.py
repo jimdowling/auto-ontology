@@ -22,10 +22,14 @@ import argparse
 import logging
 import multiprocessing
 import os
+import re
 import sys
 from importlib import import_module
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
+
+if TYPE_CHECKING:
+    from auto_ontology.hopsworks.config import OntologyConfig
 
 logger = logging.getLogger(__name__)
 
@@ -73,6 +77,27 @@ def job_database_env(feature_store: Any) -> None:
     os.environ["MYSQL_PASSWORD"] = arguments["password"]
 
 
+def own_tables(config: OntologyConfig, table_prefix: str) -> str:
+    """A pattern for the tables the system keeps in the project's online
+    database: the app's, under ``table_prefix``, and the online tables of its
+    vector feature groups, ``<name>_<version>``.
+
+    A source over that database ingests them as data otherwise, as the
+    example's ``^sales_`` did with ``sales_ontology_semantic_1``.
+    """
+    groups = (
+        config.data_objects_fg,
+        config.semantic_fg,
+        config.conversation_fg,
+        config.conversation_semantic_fg,
+        config.one_hop_paths_fg,
+    )
+    alternatives = [f"{re.escape(group)}_{config.fg_version}$" for group in groups]
+    if table_prefix:
+        alternatives.append(re.escape(table_prefix))
+    return f"^(?:{'|'.join(alternatives)})"
+
+
 def bootstrap(argv: list[str], *, job: bool) -> list[str]:
     """Prepare the process environment; returns the arguments left for the step."""
     parser = argparse.ArgumentParser(add_help=False)
@@ -95,6 +120,9 @@ def bootstrap(argv: list[str], *, job: bool) -> list[str]:
     if _app_handle is None:
         raise RuntimeError(f"app {config.app!r} does not exist in this project")
     os.environ["ONTOLOGY_TABLE_PREFIX"] = _app_handle.table_prefix or ""
+    os.environ["ONTOLOGY_OWN_TABLES"] = own_tables(
+        config, _app_handle.table_prefix or ""
+    )
     if job:
         job_database_env(feature_store(config.feature_store))
     chosen = models.configure(config)

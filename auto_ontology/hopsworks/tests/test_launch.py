@@ -7,10 +7,12 @@
 from __future__ import annotations
 
 import multiprocessing
+import re
 
 import pytest
 
 from auto_ontology.hopsworks import launch
+from auto_ontology.hopsworks.config import EmbeddingConfig, ModelConfig, OntologyConfig
 
 
 def test_a_spawned_child_neither_starts_the_app_nor_runs_a_job(
@@ -25,3 +27,33 @@ def test_a_spawned_child_neither_starts_the_app_nor_runs_a_job(
     monkeypatch.setattr(launch, "bootstrap", refuse)
     launch.app()
     launch.job("ingest")
+
+
+def test_the_systems_own_tables_are_its_app_tables_and_vector_tables() -> None:
+    config = OntologyConfig(
+        name="sales-ontology",
+        app="sales-ontology",
+        feature_store=None,
+        data_objects_fg="sales_ontology_data_objects",
+        semantic_fg="sales_ontology_semantic",
+        fg_version=1,
+        embedding=EmbeddingConfig(mode="external", dimension=1024),
+        llm=ModelConfig(mode="external"),
+    )
+    own = re.compile(launch.own_tables(config, "app_sales_ontology__"))
+
+    for table in (
+        "sales_ontology_data_objects_1",
+        "sales_ontology_semantic_1",
+        "sales_ontology_conversation_1",
+        "sales_ontology_conversation_semantic_1",
+        "sales_ontology_one_hop_paths_1",
+        "app_sales_ontology__term",
+    ):
+        assert own.search(table), table
+    for table in (
+        "sales_orders",
+        "sales_ontology_semantic_2",
+        "my_app_sales_ontology__x",
+    ):
+        assert not own.search(table), table

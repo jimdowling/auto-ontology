@@ -65,6 +65,9 @@
   "GET /api/custom-analyses": [
     "analysis:read"
   ],
+  "GET /api/custom-analyses/suggestions": [
+    "chat:use"
+  ],
   "GET /api/custom-prompts": [
     "prompt:read"
   ],
@@ -213,6 +216,15 @@
   ],
   "POST /api/custom-analyses/validate": [
     "analysis:manage"
+  ],
+  "POST /api/custom-analyses/{}/certify": [
+    "analysis:manage"
+  ],
+  "POST /api/custom-analyses/{}/reject": [
+    "analysis:manage"
+  ],
+  "POST /api/custom-analyses/{}/run": [
+    "chat:use"
   ],
   "POST /api/custom-prompts": [
     "prompt:create"

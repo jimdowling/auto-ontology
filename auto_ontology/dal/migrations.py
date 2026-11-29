@@ -66,12 +66,20 @@ def _added_name(constraint: Constraint) -> str:
     return _DIALECT.identifier_preparer.format_constraint(constraint)
 
 
-def _added_constraint(table: Table, step_id: str) -> str:
-    """The name of the constraint the schema says step ``step_id`` adds to ``table``."""
+def _added_constraint(table: Table, step_id: str, name: str | None = None) -> str:
+    """The name of the constraint the schema says step ``step_id`` adds to
+    ``table``; ``name`` picks one when the step adds several."""
     return _added_name(
-        next(c for c in table.constraints if c.info.get(s.ADDED_BY) == step_id)
+        next(
+            c
+            for c in table.constraints
+            if c.info.get(s.ADDED_BY) == step_id
+            and (name is None or str(c.name).endswith(f"_{name}"))
+        )
     )
 
+
+_SUGGESTIONS = "alter:custom_analysis:suggestions"
 
 #: Schema changes after the first release, appended in order and never edited.
 #: A column or constraint one of them adds carries the step's id in its
@@ -116,6 +124,25 @@ ALTERATIONS: list[Step] = [
             "ADD CONSTRAINT "
             f"{_added_constraint(s.term, 'alter:term:generation_status')} "
             "CHECK (`generation_status` IN ('generated', 'fallback'))"
+        ),
+    ),
+    Step(
+        id=_SUGGESTIONS,
+        table=s.custom_analysis.name,
+        kind="alter",
+        sql=(
+            "ADD COLUMN `origin` VARCHAR(128) CHARACTER SET utf8mb4 "
+            "COLLATE utf8mb4_bin NOT NULL DEFAULT 'person', "
+            "ADD COLUMN `state` VARCHAR(128) CHARACTER SET utf8mb4 "
+            "COLLATE utf8mb4_bin NOT NULL DEFAULT 'certified', "
+            "ADD COLUMN `structured_query` TEXT CHARACTER SET utf8mb4 "
+            "COLLATE utf8mb4_bin NULL, "
+            "ADD CONSTRAINT "
+            f"{_added_constraint(s.custom_analysis, _SUGGESTIONS, 'origin_value')} "
+            "CHECK (`origin` IN ('person', 'suggested')), "
+            "ADD CONSTRAINT "
+            f"{_added_constraint(s.custom_analysis, _SUGGESTIONS, 'state_value')} "
+            "CHECK (`state` IN ('suggested', 'certified', 'rejected'))"
         ),
     ),
 ]

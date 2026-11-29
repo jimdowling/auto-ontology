@@ -1106,12 +1106,56 @@ sql_attribute__sql = _table(
     ),
 )
 
+#: Who wrote a custom analysis: a person, or the ontology's suggestion step,
+#: which writes the question as a semantic-layer query (``structured_query``)
+#: and no SQL.
+ANALYSIS_BY_PERSON = "person"
+ANALYSIS_SUGGESTED = "suggested"
+#: Where a custom analysis stands. A person's analysis is ``certified``; a
+#: suggested one starts ``suggested`` and a member certifies or rejects it.
+ANALYSIS_STATE_SUGGESTED = "suggested"
+ANALYSIS_STATE_CERTIFIED = "certified"
+ANALYSIS_STATE_REJECTED = "rejected"
+
 custom_analysis = _table(
     "custom_analysis",
     _id(),
     Column("name", NAME, nullable=False, unique=True),
     Column("description", Text, nullable=True),
     _imported_id(),
+    Column(
+        "origin",
+        SHORT,
+        nullable=False,
+        server_default=text(f"'{ANALYSIS_BY_PERSON}'"),
+        info={ADDED_BY: "alter:custom_analysis:suggestions"},
+    ),
+    Column(
+        "state",
+        SHORT,
+        nullable=False,
+        server_default=text(f"'{ANALYSIS_STATE_CERTIFIED}'"),
+        info={ADDED_BY: "alter:custom_analysis:suggestions"},
+    ),
+    # The question as the semantic layer answers it, a
+    # `semantic_bridge.Suggestion` as JSON with the database it was asked of.
+    Column(
+        "structured_query",
+        JSONValue(),
+        nullable=True,
+        info={ADDED_BY: "alter:custom_analysis:suggestions"},
+    ),
+    CheckConstraint(
+        f"origin IN ('{ANALYSIS_BY_PERSON}', '{ANALYSIS_SUGGESTED}')",
+        name="origin_value",
+        info={ADDED_BY: "alter:custom_analysis:suggestions"},
+    ),
+    CheckConstraint(
+        f"state IN ('{ANALYSIS_STATE_SUGGESTED}', '{ANALYSIS_STATE_CERTIFIED}', "
+        f"'{ANALYSIS_STATE_REJECTED}')",
+        name="state_value",
+        info={ADDED_BY: "alter:custom_analysis:suggestions"},
+    ),
 )
 
 # HAS_SQL: CustomAnalysis -> Sql.
@@ -1888,6 +1932,11 @@ __all__ = [
     "conversation_node",
     "custom_analysis",
     "custom_analysis__sql",
+    "ANALYSIS_BY_PERSON",
+    "ANALYSIS_SUGGESTED",
+    "ANALYSIS_STATE_SUGGESTED",
+    "ANALYSIS_STATE_CERTIFIED",
+    "ANALYSIS_STATE_REJECTED",
     "pql_analysis",
     "sql_attribute",
     "sql_attribute__sql",

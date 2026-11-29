@@ -33,6 +33,10 @@ EXTRA: dict[str, list[str]] = {
     "GET /api/sql-attributes": ["catalog:read"],
     "GET /api/graph": ["catalog:read"],
     "POST /api/graph/publish": ["catalog:edit"],
+    "GET /api/custom-analyses/suggestions": ["chat:use"],
+    "POST /api/custom-analyses/{}/run": ["chat:use"],
+    "POST /api/custom-analyses/{}/certify": ["analysis:manage"],
+    "POST /api/custom-analyses/{}/reject": ["analysis:manage"],
 }
 
 #: Routes upstream had that the Hopsworks app does not serve.

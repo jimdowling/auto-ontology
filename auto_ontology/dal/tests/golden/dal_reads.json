@@ -2835,13 +2835,19 @@
         "description": "Films ordered by rental count.",
         "id": "<analysis:Top rented films>",
         "name": "Top rented films",
-        "sql": "SELECT f.title, count(r.rental_id) AS rentals FROM rental r JOIN inventory i ON i.inventory_id = r.inventory_id JOIN film f ON f.film_id = i.film_id GROUP BY f.title ORDER BY rentals DESC"
+        "origin": "person",
+        "sql": "SELECT f.title, count(r.rental_id) AS rentals FROM rental r JOIN inventory i ON i.inventory_id = r.inventory_id JOIN film f ON f.film_id = i.film_id GROUP BY f.title ORDER BY rentals DESC",
+        "state": "certified",
+        "structured_query": null
       },
       {
         "description": "Payment totals per staff member.",
         "id": "<analysis:Revenue by staff>",
         "name": "Revenue by staff",
-        "sql": "SELECT staff_id, sum(amount) AS revenue FROM payment GROUP BY staff_id"
+        "origin": "person",
+        "sql": "SELECT staff_id, sum(amount) AS revenue FROM payment GROUP BY staff_id",
+        "state": "certified",
+        "structured_query": null
       }
     ],
     "custom_analyses.list_custom_analyses[none]": [],

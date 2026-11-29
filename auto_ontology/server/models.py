@@ -37,6 +37,8 @@ __all__ = [
     "ColumnRef",
     "ColumnSummary",
     "CustomAnalysis",
+    "SavedQueryRows",
+    "SuggestionDecision",
     "DataExplorationGraph",
     "DataGraphNode",
     "DatabaseSummary",
@@ -680,12 +682,43 @@ class SqlExpressionValidationResult(ApiModel):
 
 
 class CustomAnalysis(ApiModel):
-    """A verified SQL example, joined with the text of its ``Sql`` node."""
+    """A verified SQL example, joined with the text of its ``Sql`` node, or a
+    question the ontology suggested, which has a semantic-layer query and no
+    SQL."""
 
     id: str
     name: str | None = None
     description: str | None = None
     sql: str | None = None
+    #: ``person`` or ``suggested``.
+    origin: str | None = None
+    #: ``suggested``, ``certified`` or ``rejected``; a person's is certified.
+    state: str | None = None
+    #: A suggestion's query: ``database``, ``name`` (its saved query),
+    #: ``question``, ``metrics``, ``group_by``, ``where``, ``order_by``,
+    #: ``limit``, ``why``, ``source`` and ``model``.
+    structured_query: dict[str, Any] | None = None
+
+
+class SuggestionDecision(ApiModel):
+    """A suggestion after a certify or a reject, and whether the compile job
+    that publishes it to the semantic layer started: ``started``,
+    ``job_active`` (a run already queued or running publishes it only if it
+    has not reached its database yet) or ``not_started``."""
+
+    analysis: CustomAnalysis
+    publication: str
+
+
+class SavedQueryRows(ApiModel):
+    """The rows a suggestion's saved query returned."""
+
+    semantic_project: str
+    saved_query: str
+    columns: list[str]
+    rows: list[dict[str, Any]]
+    #: More rows came back than the response carries.
+    truncated: bool
 
 
 class SqlValidationResult(ApiModel):

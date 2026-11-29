@@ -25,7 +25,13 @@ import yaml
 from auto_ontology.hopsworks import mounting, semantic_publish
 from auto_ontology.hopsworks.mount import Column, Table
 from auto_ontology.hopsworks.mounting import CatalogTable
-from auto_ontology.hopsworks.semantic_bridge import MANIFEST_NAME, finish, prepare
+from auto_ontology.hopsworks.semantic_bridge import (
+    MANIFEST_NAME,
+    Suggestion,
+    finish,
+    prepare,
+    saved_query,
+)
 from auto_ontology.hopsworks.semantic_publish import (
     SKIPPED,
     Target,
@@ -33,6 +39,7 @@ from auto_ontology.hopsworks.semantic_publish import (
     publish_compiled,
     publish_database,
 )
+from auto_ontology.hopsworks.semantic_suggest import Outcome, Suggester
 from auto_ontology.hopsworks.tests.test_mount import FakeSource, FakeStore, feature
 from auto_ontology.hopsworks.tests.test_semantic_bridge import (
     COLUMNS,
@@ -80,6 +87,7 @@ class FakeLayer:
         self.refuse: Exception | None = None
         self.projects: dict[str, SimpleNamespace] = {}
         self.created: list[tuple[str, str, str]] = []
+        self.builds: list[SimpleNamespace] = []
 
     def get_projects(self) -> list[SimpleNamespace]:
         if not self.on:
@@ -91,14 +99,19 @@ class FakeLayer:
 
     def create_project(self, name: str, root: str, format: str) -> SimpleNamespace:
         self.created.append((name, root, format))
-        self.projects[name] = SimpleNamespace(compile=self._compile)
+        self.projects[name] = SimpleNamespace(
+            compile=self._compile,
+            serving=lambda: SimpleNamespace(build_id=self.builds[-1].id),
+        )
         return self.projects[name]
 
     def _compile(self, wait: bool = False) -> SimpleNamespace:
+        """Builds are numbered from 7."""
         assert wait
         if self.refuse is not None:
             raise self.refuse
-        return SimpleNamespace(id=7, status="VALID")
+        self.builds.append(SimpleNamespace(id=7 + len(self.builds), status="VALID"))
+        return self.builds[-1]
 
 
 class Exports:
@@ -389,7 +402,11 @@ def test_every_compiled_database_is_published_and_a_failure_stops_none(
 
     def publish(database_name: str, target: Any, **settings: Any) -> list[str]:
         published.append(database_name)
-        assert settings == {"system": SYSTEM, "directory": DIRECTORY}
+        assert settings == {
+            "system": SYSTEM,
+            "directory": DIRECTORY,
+            "suggester": suggester,
+        }
         if database_name == "crm":
             raise RuntimeError("export failed")
         return ["published as semantic project x, build 1"]
@@ -400,7 +417,8 @@ def test_every_compiled_database_is_published_and_a_failure_stops_none(
     monkeypatch.setattr(semantic_publish, "publish_database", publish)
     caplog.set_level(logging.INFO, logger=semantic_publish.__name__)
 
-    publish_compiled(["crm", "retail"])
+    suggester = Suggester(generate=False)
+    publish_compiled(["crm", "retail"], suggester=suggester)
 
     assert published == ["crm", "retail"]
     assert "Could not publish crm to the semantic layer" in caplog.text
@@ -442,3 +460,120 @@ def test_a_config_in_the_working_directory_names_no_system_directory(
 
     with pytest.raises(ValueError, match="names no directory"):
         semantic_publish.system_directory()
+
+
+class FakeSuggester:
+    """Stores ``stored`` and makes ``outcome`` of a run."""
+
+    def __init__(self, stored: list[Suggestion], outcome: list[Suggestion]) -> None:
+        self.stored = stored
+        self.outcome = outcome
+        self.ran: list[tuple[Any, str]] = []
+
+    def published(self, database_name: str) -> list[Suggestion]:
+        return list(self.stored)
+
+    def run(self, project: Any, database_name: str) -> Outcome:
+        self.ran.append((project, database_name))
+        return Outcome(list(self.outcome), ["1 new suggested questions stored"])
+
+
+REVENUE = Suggestion(
+    name="revenue_by_month",
+    question="Revenue by month?",
+    metrics=("total_revenue",),
+    group_by=("metric_time__month",),
+    certified=True,
+)
+ORDERS = Suggestion(
+    name="orders_by_country",
+    question="Orders by country?",
+    metrics=("order_count",),
+    group_by=("customer__country",),
+    why="Where the orders come from.",
+)
+
+
+def _with(suggester: FakeSuggester, target: Target) -> list[str]:
+    return publish_database(
+        "retail",
+        target,
+        system=SYSTEM,
+        directory=DIRECTORY,
+        export=Exports(),
+        suggester=suggester,  # type: ignore[arg-type]
+    )
+
+
+def _saved(upload: tuple[str, str, dict[str, Any]]) -> list[dict[str, Any]]:
+    return upload[2]["saved_queries"]
+
+
+def test_the_questions_are_published_and_published_again_when_they_change(
+    target: Target, store: Store, layer: FakeLayer, datasets: FakeDatasets
+) -> None:
+    _mount(store, *COLUMNS)
+    suggester = FakeSuggester([REVENUE], [ORDERS, REVENUE])
+
+    report = _with(suggester, target)
+
+    first, second = datasets.uploads
+    assert _saved(first) == [saved_query(REVENUE)]
+    assert _saved(second) == [saved_query(ORDERS), saved_query(REVENUE)]
+    assert {**second[2], "saved_queries": []} == _finished()
+    assert _saved(second)[0]["label"] == "Orders by country? (suggested)"
+    assert _saved(second)[0]["description"] == (
+        "Generated by the ontology, not yet certified. Where the orders come from."
+    )
+    assert suggester.ran == [(layer.projects[PROJECT], "retail")]
+    assert report[-3:] == [
+        f"published as semantic project {PROJECT}, build 7",
+        "1 new suggested questions stored",
+        "published again with 2 saved queries, build 8",
+    ]
+
+
+def test_nothing_is_published_again_when_the_questions_did_not_change(
+    target: Target, store: Store, datasets: FakeDatasets
+) -> None:
+    _mount(store, *COLUMNS)
+
+    report = _with(FakeSuggester([REVENUE], [REVENUE]), target)
+
+    assert [_saved(upload) for upload in datasets.uploads] == [[saved_query(REVENUE)]]
+    assert report[-1] == "1 new suggested questions stored"
+
+
+def test_a_question_whose_metric_is_gone_is_left_out_and_said(
+    target: Target, store: Store, datasets: FakeDatasets
+) -> None:
+    _mount(store, *COLUMNS)
+    gone = Suggestion(name="margin", question="Margin?", metrics=("margin",))
+
+    report = _with(FakeSuggester([gone, REVENUE], [REVENUE]), target)
+
+    assert _saved(datasets.uploads[0]) == [saved_query(REVENUE)]
+    assert "saved query margin left out: the project has no metric margin" in report
+
+
+def test_questions_that_break_the_build_are_published_without(
+    target: Target, store: Store, layer: FakeLayer, datasets: FakeDatasets
+) -> None:
+    _mount(store, *COLUMNS)
+
+    def compile_(wait: bool = False) -> SimpleNamespace:
+        if _saved(datasets.uploads[-1]):
+            raise Refused(["ERROR SAVED_QUERY revenue_by_month: unknown group-by"])
+        layer.builds.append(SimpleNamespace(id=7, status="VALID"))
+        return layer.builds[-1]
+
+    layer._compile = compile_  # type: ignore[method-assign]
+
+    report = _with(FakeSuggester([REVENUE], []), target)
+
+    assert [_saved(upload) for upload in datasets.uploads] == [
+        [saved_query(REVENUE)],
+        [],
+    ]
+    assert f"publishing {PROJECT} again without its 1 saved queries" in report
+    assert f"published as semantic project {PROJECT}, build 7" in report

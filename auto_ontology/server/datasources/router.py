@@ -163,7 +163,9 @@ def list_custom_analyses(
 ) -> dict:
     """CustomAnalysis nodes joined with their HAS_SQL neighbour.
 
-    *query*, when given, keeps the analyses whose name contains it
+    The questions the ontology suggested are listed too, with no SQL and
+    their ``origin``, ``state`` and ``structured_query``; a rejected one is
+    left out. *query*, when given, keeps the analyses whose name contains it
     (case-insensitive).
 
     Analyses come back ordered by name, and *skip*/*limit* select one page of

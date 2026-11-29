@@ -3,7 +3,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { pageQuery, requests } from './requests';
-import type { CustomAnalysis } from '@/types/analysis';
+import type { AnalysisState } from '@/enums/analysis';
+import type { CustomAnalysis, SavedQueryRows, SuggestionDecision } from '@/types/analysis';
 import type { ApiPagedResponse, PageParams, ResponseWithCount, ResponseWithError } from './types';
 
 /** One page of the list: `count` is this page, `total` every match. */
@@ -25,6 +26,9 @@ type CreateResponse = ResponseWithError<{ data: CustomAnalysis }>;
 type UpdateResponse = ResponseWithError<{ data: CustomAnalysis }>;
 type DeleteResponse = ResponseWithError<{ data: { id: string } }>;
 type ValidateResponse = ResponseWithError<{ data: { valid: boolean; sql: string } }>;
+type SuggestionsResponse = ResponseWithError<ResponseWithCount<CustomAnalysis[]>>;
+type DecisionResponse = ResponseWithError<{ data: SuggestionDecision }>;
+type RunResponse = ResponseWithError<{ data: SavedQueryRows }>;
 
 export const analyses = {
 	list: (params?: CustomAnalysesListParams): Promise<ListResponse> =>
@@ -45,4 +49,21 @@ export const analyses = {
 		),
 	delete: (id: string): Promise<DeleteResponse> =>
 		requests.delete<{ data: { id: string } }>(`custom-analyses/${encodeURIComponent(id)}`),
+	/** The questions the ontology suggested, of one database when `database` is given. */
+	suggestions: (database?: string, states?: AnalysisState[]): Promise<SuggestionsResponse> =>
+		requests.get<ResponseWithCount<CustomAnalysis[]>>('custom-analyses/suggestions', {
+			...(database ? { database } : {}),
+			...(states?.length ? { state: states } : {}),
+		}),
+	certify: (id: string): Promise<DecisionResponse> =>
+		requests.post<{ data: SuggestionDecision }>(
+			`custom-analyses/${encodeURIComponent(id)}/certify`,
+		),
+	reject: (id: string): Promise<DecisionResponse> =>
+		requests.post<{ data: SuggestionDecision }>(
+			`custom-analyses/${encodeURIComponent(id)}/reject`,
+		),
+	/** Runs a suggestion's saved query in the semantic layer. */
+	run: (id: string): Promise<RunResponse> =>
+		requests.post<{ data: SavedQueryRows }>(`custom-analyses/${encodeURIComponent(id)}/run`),
 };

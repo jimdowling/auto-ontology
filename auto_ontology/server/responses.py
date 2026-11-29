@@ -28,6 +28,8 @@ from auto_ontology.server.models import (
     ColumnAttributeExplorationDetails,
     ColumnExplorationDetails,
     CustomAnalysis,
+    SavedQueryRows,
+    SuggestionDecision,
     DataExplorationGraph,
     DatabaseSummary,
     GlobalSearchItem,
@@ -78,8 +80,11 @@ __all__ = [
     "ConnectionListResponse",
     "ConnectionResponse",
     "ConnectionTestResponse",
+    "CustomAnalysisListResponse",
     "CustomAnalysisPageResponse",
     "CustomAnalysisResponse",
+    "SavedQueryRowsResponse",
+    "SuggestionDecisionResponse",
     "DataExplorationGraphResponse",
     "DataResponse",
     "DatabaseListResponse",
@@ -326,6 +331,9 @@ GlobalSearchCountResponse = DataResponse[dict[str, int]]
 # Analyses
 CustomAnalysisResponse = DataResponse[CustomAnalysis]
 CustomAnalysisPageResponse = PagedListResponse[CustomAnalysis]
+CustomAnalysisListResponse = ListResponse[CustomAnalysis]
+SuggestionDecisionResponse = DataResponse[SuggestionDecision]
+SavedQueryRowsResponse = DataResponse[SavedQueryRows]
 SqlValidationResponse = DataResponse[SqlValidationResult]
 PqlAnalysisResponse = DataResponse[PqlAnalysis]
 PqlAnalysisPageResponse = PagedListResponse[PqlAnalysis]

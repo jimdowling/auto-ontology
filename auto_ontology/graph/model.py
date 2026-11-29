@@ -166,6 +166,8 @@ NODES: tuple[NodeSet, ...] = (
         s.custom_analysis.c.id,
         s.custom_analysis.c.name,
         s.custom_analysis.c.description,
+        s.custom_analysis.c.origin,
+        s.custom_analysis.c.state,
     ),
     _nodes(
         LABEL_PQL_ANALYSIS,

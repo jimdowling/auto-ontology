@@ -975,7 +975,7 @@
       },
       "CustomAnalysis": {
         "additionalProperties": true,
-        "description": "A verified SQL example, joined with the text of its ``Sql`` node.",
+        "description": "A verified SQL example, joined with the text of its ``Sql`` node, or a\nquestion the ontology suggested, which has a semantic-layer query and no\nSQL.",
         "properties": {
           "description": {
             "anyOf": [
@@ -1003,6 +1003,17 @@
             ],
             "title": "Name"
           },
+          "origin": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Origin"
+          },
           "sql": {
             "anyOf": [
               {
@@ -1013,6 +1024,29 @@
               }
             ],
             "title": "Sql"
+          },
+          "state": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "State"
+          },
+          "structured_query": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Structured Query"
           }
         },
         "required": [
@@ -1355,6 +1389,19 @@
         "title": "DataResponse[Rule]",
         "type": "object"
       },
+      "DataResponse_SavedQueryRows_": {
+        "additionalProperties": true,
+        "properties": {
+          "data": {
+            "$ref": "#/components/schemas/SavedQueryRows"
+          }
+        },
+        "required": [
+          "data"
+        ],
+        "title": "DataResponse[SavedQueryRows]",
+        "type": "object"
+      },
       "DataResponse_SemanticExplorationGraph_": {
         "additionalProperties": true,
         "properties": {
@@ -1431,6 +1478,19 @@
           "data"
         ],
         "title": "DataResponse[SqlValidationResult]",
+        "type": "object"
+      },
+      "DataResponse_SuggestionDecision_": {
+        "additionalProperties": true,
+        "properties": {
+          "data": {
+            "$ref": "#/components/schemas/SuggestionDecision"
+          }
+        },
+        "required": [
+          "data"
+        ],
+        "title": "DataResponse[SuggestionDecision]",
         "type": "object"
       },
       "DataResponse_TableExplorationDetails_": {
@@ -2351,6 +2411,28 @@
         "title": "IdRef",
         "type": "object"
       },
+      "ListResponse_CustomAnalysis_": {
+        "additionalProperties": true,
+        "properties": {
+          "count": {
+            "title": "Count",
+            "type": "integer"
+          },
+          "data": {
+            "items": {
+              "$ref": "#/components/schemas/CustomAnalysis"
+            },
+            "title": "Data",
+            "type": "array"
+          }
+        },
+        "required": [
+          "data",
+          "count"
+        ],
+        "title": "ListResponse[CustomAnalysis]",
+        "type": "object"
+      },
       "ListResponse_DatabaseSummary_": {
         "additionalProperties": true,
         "properties": {
@@ -3204,6 +3286,48 @@
           "name"
         ],
         "title": "RuleUpdate",
+        "type": "object"
+      },
+      "SavedQueryRows": {
+        "additionalProperties": true,
+        "description": "The rows a suggestion's saved query returned.",
+        "properties": {
+          "columns": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Columns",
+            "type": "array"
+          },
+          "rows": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Rows",
+            "type": "array"
+          },
+          "saved_query": {
+            "title": "Saved Query",
+            "type": "string"
+          },
+          "semantic_project": {
+            "title": "Semantic Project",
+            "type": "string"
+          },
+          "truncated": {
+            "title": "Truncated",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "semantic_project",
+          "saved_query",
+          "columns",
+          "rows",
+          "truncated"
+        ],
+        "title": "SavedQueryRows",
         "type": "object"
       },
       "SchemaSummary": {
@@ -4329,6 +4453,25 @@
           "status"
         ],
         "title": "StatusResponse",
+        "type": "object"
+      },
+      "SuggestionDecision": {
+        "additionalProperties": true,
+        "description": "A suggestion after a certify or a reject, and whether the compile job\nthat publishes it to the semantic layer started: ``started``,\n``job_active`` (a run already queued or running publishes it only if it\nhas not reached its database yet) or ``not_started``.",
+        "properties": {
+          "analysis": {
+            "$ref": "#/components/schemas/CustomAnalysis"
+          },
+          "publication": {
+            "title": "Publication",
+            "type": "string"
+          }
+        },
+        "required": [
+          "analysis",
+          "publication"
+        ],
+        "title": "SuggestionDecision",
         "type": "object"
       },
       "TableColumns": {
@@ -6818,7 +6961,7 @@
     },
     "/api/custom-analyses": {
       "get": {
-        "description": "CustomAnalysis nodes joined with their HAS_SQL neighbour.\n\n*query*, when given, keeps the analyses whose name contains it\n(case-insensitive).\n\nAnalyses come back ordered by name, and *skip*/*limit* select one page of\nthat order; ``total`` counts every match, so a caller knows when to stop\nasking. Omitting *limit* returns every matching analysis.",
+        "description": "CustomAnalysis nodes joined with their HAS_SQL neighbour.\n\nThe questions the ontology suggested are listed too, with no SQL and\ntheir ``origin``, ``state`` and ``structured_query``; a rejected one is\nleft out. *query*, when given, keeps the analyses whose name contains it\n(case-insensitive).\n\nAnalyses come back ordered by name, and *skip*/*limit* select one page of\nthat order; ``total`` counts every match, so a caller knows when to stop\nasking. Omitting *limit* returns every matching analysis.",
         "operationId": "list_custom_analyses_api_custom_analyses_get",
         "parameters": [
           {
@@ -6940,6 +7083,79 @@
         "tags": [
           "datasources",
           "connectors"
+        ]
+      }
+    },
+    "/api/custom-analyses/suggestions": {
+      "get": {
+        "description": "The questions the ontology suggested, ordered by name.\n\nEach is a custom analysis with ``origin`` suggested, its ``state``, and\nin ``structured_query`` the semantic-layer query that answers it, whose\n``name`` is its saved query in the database's semantic project.",
+        "operationId": "list_suggested_analyses_api_custom_analyses_suggestions_get",
+        "parameters": [
+          {
+            "description": "Only the questions asked of this catalog database, by name.",
+            "in": "query",
+            "name": "database",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Only the questions asked of this catalog database, by name.",
+              "title": "Database"
+            }
+          },
+          {
+            "description": "Only these states (suggested, certified, rejected), repeated or comma-separated. Omit for all.",
+            "in": "query",
+            "name": "state",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Only these states (suggested, certified, rejected), repeated or comma-separated. Omit for all.",
+              "title": "State"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ListResponse_CustomAnalysis_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List Suggested Analyses",
+        "tags": [
+          "custom-analyses"
         ]
       }
     },
@@ -7079,6 +7295,135 @@
         "tags": [
           "datasources",
           "connectors"
+        ]
+      }
+    },
+    "/api/custom-analyses/{analysis_id}/certify": {
+      "post": {
+        "description": "Certify a suggested question.\n\nIt becomes an example the chat retrieves, and its saved query loses the\nmark of a generated one when the compile job publishes it again, which\nthis starts. ``publication`` says whether that run started. 404 when the\nanalysis is not a suggestion.",
+        "operationId": "certify_suggestion_api_custom_analyses__analysis_id__certify_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "analysis_id",
+            "required": true,
+            "schema": {
+              "title": "Analysis Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DataResponse_SuggestionDecision_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Certify Suggestion",
+        "tags": [
+          "custom-analyses"
+        ]
+      }
+    },
+    "/api/custom-analyses/{analysis_id}/reject": {
+      "post": {
+        "description": "Reject a suggested question.\n\nIt is kept so that it is never suggested again, leaves the chat's\nexamples and the analyses list, and its saved query leaves the semantic\nproject when the compile job publishes it again, which this starts.\n``publication`` says whether that run started. 404 when the analysis is\nnot a suggestion.",
+        "operationId": "reject_suggestion_api_custom_analyses__analysis_id__reject_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "analysis_id",
+            "required": true,
+            "schema": {
+              "title": "Analysis Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DataResponse_SuggestionDecision_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Reject Suggestion",
+        "tags": [
+          "custom-analyses"
+        ]
+      }
+    },
+    "/api/custom-analyses/{analysis_id}/run": {
+      "post": {
+        "description": "Run a suggested or certified question's saved query in the semantic\nlayer and return its rows, :data:`MAX_ROWS` at most.\n\n404 when the analysis is not a suggestion or its database has no\nsemantic project, 409 when it was rejected, 502 when the semantic layer\nrefuses or fails the query.",
+        "operationId": "run_suggestion_api_custom_analyses__analysis_id__run_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "analysis_id",
+            "required": true,
+            "schema": {
+              "title": "Analysis Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DataResponse_SavedQueryRows_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Run Suggestion",
+        "tags": [
+          "custom-analyses"
         ]
       }
     },

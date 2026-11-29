@@ -13,6 +13,13 @@ with the feature groups the tables are mounted as, and
 reports as one, a line for each thing changed or left out on the way. The
 compile job runs :func:`publish_compiled` after its pass.
 
+With a :class:`~auto_ontology.hopsworks.semantic_suggest.Suggester`, the
+project also carries the questions the ontology suggested and members
+certified, as saved queries (D26). The first publication carries the stored
+ones whose metrics the new build still has; once it serves, the suggester
+checks each against it and adds new ones, and the project is published again
+when what it should carry changed.
+
 Each database is a semantic project of its own, named after the system and
 the database, with its ``semantic_manifest.json`` in
 ``<system directory>/semantic/<semantic project>``: a semantic project reads
@@ -21,10 +28,12 @@ one manifest, and a system can have several sources.
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import re
 import tempfile
+import time
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -35,11 +44,14 @@ import yaml
 from auto_ontology.hopsworks.mount import Mounter, Table
 from auto_ontology.hopsworks.semantic_bridge import (
     Binding,
+    Suggestion,
     finish,
     prepare,
     project_name,
     publish,
+    saved_query,
 )
+from auto_ontology.hopsworks.semantic_suggest import Suggester
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +60,10 @@ SKIPPED = "skipped: "
 _HOPSFS = PurePosixPath("/hopsfs")
 #: Hopsworks' limit on the part of a catalog name after ``<project>__``.
 _CATALOG_SUFFIX_LIMIT = 63
+#: How long a new build may take to reach this process's view of the project:
+#: the gateway keeps each caller's view for up to a minute.
+SERVING_WAIT_SECONDS = 90.0
+_SERVING_POLL_SECONDS = 5.0
 
 
 @dataclass(frozen=True)
@@ -216,6 +232,54 @@ def _refused(error: Exception) -> bool:
     return hasattr(error, "build") and isinstance(getattr(error, "issues", None), list)
 
 
+def _publish(
+    target: Target, name: str, root: str, manifest: Mapping[str, Any]
+) -> tuple[Any, list[str]]:
+    """The build, or ``None`` and the report lines of a manifest the semantic
+    layer refused. Raises any other error of the client."""
+    with tempfile.TemporaryDirectory() as scratch:
+        try:
+            return (
+                publish(
+                    target.semantic_layer,
+                    target.datasets,
+                    name,
+                    root,
+                    manifest,
+                    Path(scratch),
+                ),
+                [],
+            )
+        except Exception as error:
+            if not _refused(error):
+                raise
+            headline = next(iter(str(error).splitlines()), "")
+            return None, [
+                f"semantic project {name} did not compile and serves its last "
+                f"valid build, if it has one: {headline}",
+                *(f"  {issue}" for issue in error.issues),
+            ]
+
+
+def _await_serving(project: Any, build: Any) -> str | None:
+    """Wait until ``project`` answers from ``build``, at most
+    :data:`SERVING_WAIT_SECONDS`; a report line when it did not."""
+    waited = time.monotonic()
+    while True:
+        try:
+            if project.serving().build_id == build.id:
+                return None
+        except Exception as error:
+            return f"cannot tell which build answers: {error}"
+        if time.monotonic() - waited >= SERVING_WAIT_SECONDS:
+            return (
+                f"build {build.id} was not answering after "
+                f"{SERVING_WAIT_SECONDS:.0f} s; questions were checked against "
+                "the build that was"
+            )
+        time.sleep(_SERVING_POLL_SECONDS)
+
+
 def publish_database(
     database_name: str,
     target: Target,
@@ -223,6 +287,7 @@ def publish_database(
     system: str,
     directory: str,
     export: Callable[[str], str] = export_ossie,
+    suggester: Suggester | None = None,
 ) -> list[str]:
     """Publish the ontology of ``database_name`` as a semantic project of
     ``target``; returns the report.
@@ -238,7 +303,15 @@ def publish_database(
     of it is mounted. A manifest that does not compile is reported with the
     compiler's issues, and the semantic project keeps serving its last valid
     build. Raises what the export, the converter and the client raise
-    otherwise. Blocks while the semantic layer compiles, ten minutes at most.
+    otherwise. Blocks while the semantic layer compiles, ten minutes at most
+    each time.
+
+    With ``suggester``, the manifest carries the suggested and certified
+    questions as saved queries. When the stored ones make the manifest fail
+    to compile, it is published again without them. After a valid build the
+    suggester runs against it (:meth:`Suggester.run`), and the project is
+    published again with what it returns when that differs; a refusal then
+    leaves the first build serving.
     """
     from auto_ontology.connectors.sources import list_sources
     from auto_ontology.hopsworks.mounting import catalog_tables, data_source
@@ -275,42 +348,74 @@ def publish_database(
 
     ossie = yaml.safe_load(export(database_name))
     report = prepare(ossie)
-    manifest, issues = convert(ossie)
+    converted, issues = convert(ossie)
     report += issues
+
+    def finished(saved: list[Suggestion]) -> dict[str, Any]:
+        """The manifest with ``saved`` as its saved queries; its report is
+        the one already taken."""
+        manifest = copy.deepcopy(converted)
+        finish(manifest, ossie, bindings, saved_queries=[saved_query(q) for q in saved])
+        return manifest
+
+    manifest = copy.deepcopy(converted)
     report += finish(manifest, ossie, bindings)
+    carried: list[Suggestion] = []
+    if suggester is not None:
+        metrics = {metric["name"] for metric in manifest.get("metrics") or []}
+        for question in suggester.published(database_name):
+            if set(question.metrics) <= metrics:
+                carried.append(question)
+            else:
+                report.append(
+                    f"saved query {question.name} left out: the project has no "
+                    f"metric {', '.join(sorted(set(question.metrics) - metrics))}"
+                )
 
     name = project_name(f"{system}_{database_name}")
     parent = f"{directory}/semantic"
+    root = f"{parent}/{name}"
     if not target.datasets.exists(parent):
         target.datasets.mkdir(parent)
-    with tempfile.TemporaryDirectory() as scratch:
-        try:
-            build = publish(
-                target.semantic_layer,
-                target.datasets,
-                name,
-                f"{parent}/{name}",
-                manifest,
-                Path(scratch),
-            )
-        except Exception as error:
-            if not _refused(error):
-                raise
-            headline = next(iter(str(error).splitlines()), "")
+    if carried:
+        build, refusal = _publish(target, name, root, finished(carried))
+        if build is None:
+            report += refusal
             report.append(
-                f"semantic project {name} did not compile and serves its last "
-                f"valid build, if it has one: {headline}"
+                f"publishing {name} again without its {len(carried)} saved queries"
             )
-            report += [f"  {issue}" for issue in error.issues]
-            return report
+            carried = []
+            build, refusal = _publish(target, name, root, manifest)
+    else:
+        build, refusal = _publish(target, name, root, manifest)
+    if build is None:
+        return report + refusal
     report.append(f"published as semantic project {name}, build {build.id}")
+    if suggester is None:
+        return report
+
+    project = target.semantic_layer.get_project(name)
+    waited = _await_serving(project, build)
+    if waited is not None:
+        report.append(waited)
+    outcome = suggester.run(project, database_name)
+    report += outcome.report
+    wanted = [saved_query(q) for q in outcome.published]
+    if wanted == [saved_query(q) for q in carried]:
+        return report
+    build, refusal = _publish(target, name, root, finished(outcome.published))
+    if build is None:
+        return report + refusal
+    report.append(f"published again with {len(wanted)} saved queries, build {build.id}")
     return report
 
 
-def publish_compiled(databases: Iterable[str]) -> None:
+def publish_compiled(
+    databases: Iterable[str], *, suggester: Suggester | None = None
+) -> None:
     """Publish each of ``databases`` with the process's Hopsworks login and
-    log its report. Never raises: a database that fails is logged and the
-    others go on."""
+    ``suggester`` (:func:`publish_database`), and log its report. Never
+    raises: a database that fails is logged and the others go on."""
     databases = list(databases)
     if not databases:
         return
@@ -326,7 +431,11 @@ def publish_compiled(databases: Iterable[str]) -> None:
     for database_name in databases:
         try:
             report = publish_database(
-                database_name, target, system=system, directory=directory
+                database_name,
+                target,
+                system=system,
+                directory=directory,
+                suggester=suggester,
             )
         except Exception:
             logger.exception(

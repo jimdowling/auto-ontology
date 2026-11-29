@@ -6,7 +6,9 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { Spinner } from '@/common/Spinner';
 import { useLocation, useNavigate, useSearchParams } from 'react-router';
 import { useChat } from '@/lib/useChat';
-import type { Conversation } from '@/types/chat';
+import { analyses } from '@/api/analyses';
+import type { CustomAnalysis } from '@/types/analysis';
+import type { ChatMessage, Conversation } from '@/types/chat';
 import {
 	conversationsApi,
 	toConversation,
@@ -17,7 +19,33 @@ import { semanticCompilationApi } from '@/api/settings';
 import { ChatSidebar } from './ChatSidebar';
 import { MessageList } from './MessageList';
 import { ChatInput } from './ChatInput';
+import { DatabaseSelect } from './DatabaseSelect';
 import { SemanticNotReady } from './SemanticNotReady';
+import { StartingQuestions } from './StartingQuestions';
+
+/** The answer to a starting question, from its saved query's rows. */
+const savedQueryAnswer = async (question: CustomAnalysis): Promise<ChatMessage> => {
+	const res = await analyses.run(question.id);
+	const base = { id: `saved-${question.id}-${Date.now()}`, role: 'assistant' as const };
+	if (res.error) {
+		return {
+			...base,
+			content: `The semantic layer did not answer: ${res.message ?? 'unknown error'}`,
+			timestamp: Date.now(),
+		};
+	}
+	const { saved_query, semantic_project, rows, truncated } = res.data;
+	return {
+		...base,
+		content:
+			`Answered by the saved query \`${saved_query}\` of the semantic project ` +
+			`\`${semantic_project}\`` +
+			(rows.length === 0 ? ', which returned no rows.' : '.') +
+			(truncated ? ` Only the first ${rows.length} rows are shown.` : ''),
+		sqlResponse: rows.length > 0 ? JSON.stringify(rows) : undefined,
+		timestamp: Date.now(),
+	};
+};
 
 export const ChatView = () => {
 	const navigate = useNavigate();
@@ -33,6 +61,9 @@ export const ChatView = () => {
 	const [messageListLoading, setMessageListLoading] = useState<boolean>(focusId != null);
 	// null = still checking; false = semantic layer missing (block the chat area).
 	const [semanticReady, setSemanticReady] = useState<boolean | null>(null);
+	// The database questions are scoped to; null asks every database.
+	const [database, setDatabase] = useState<string | null>(null);
+	const [runningSavedQuery, setRunningSavedQuery] = useState(false);
 	const loadedFocusRef = useRef<string | null>(null);
 
 	const {
@@ -204,9 +235,29 @@ export const ChatView = () => {
 					return false;
 				}
 			}
-			return sendMessage(text, convId);
+			return sendMessage(text, convId, database);
 		},
-		[activeConvId, sendMessage, refreshConversations, updateFocusInUrl],
+		[activeConvId, sendMessage, refreshConversations, updateFocusInUrl, database],
+	);
+
+	// Not a chat turn: the transcript shows it, the conversation does not keep it.
+	const handlePickQuestion = useCallback(
+		async (question: CustomAnalysis) => {
+			setMessages((prev) => [
+				...prev,
+				{
+					id: `asked-${question.id}-${Date.now()}`,
+					role: 'user',
+					content: question.structured_query?.question ?? question.name,
+					timestamp: Date.now(),
+				},
+			]);
+			setRunningSavedQuery(true);
+			const answer = await savedQueryAnswer(question);
+			setRunningSavedQuery(false);
+			setMessages((prev) => [...prev, answer]);
+		},
+		[setMessages],
 	);
 
 	return (
@@ -232,12 +283,25 @@ export const ChatView = () => {
 					<SemanticNotReady />
 				) : (
 					<>
+						<div className="flex justify-end border-b border-zinc-200 px-4 py-2 dark:border-zinc-800">
+							<DatabaseSelect value={database} onChange={setDatabase} />
+						</div>
+
 						<MessageList
 							messages={messages}
-							isLoading={isLoading}
+							isLoading={isLoading || runningSavedQuery}
 							steps={steps}
 							liveSql={liveSql}
 							messageListLoading={messageListLoading}
+							starter={
+								database != null ? (
+									<StartingQuestions
+										database={database}
+										disabled={isLoading || runningSavedQuery}
+										onPick={(question) => void handlePickQuestion(question)}
+									/>
+								) : undefined
+							}
 						/>
 
 						<ChatInput

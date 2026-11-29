@@ -17,13 +17,18 @@ import { SkeletonCard } from '@/common/Skeleton';
 import { ConfirmModal, ModalCreateNewItem } from '@/common/modal';
 import { SqlBlock, SqlEditor } from '@/common/SqlBlock';
 import { Text } from '@/common/Text';
+import { Toast } from '@/common/Toast';
 import { TextVariant } from '@/enums/text';
+import { ToastVariant } from '@/enums/toast';
+import { AnalysisOrigin, AnalysisState } from '@/enums/analysis';
 import { analyses } from '@/api/analyses';
+import type { CustomAnalysis, StructuredQuery } from '@/types/analysis';
 import { Permission } from '@/enums/auth';
 import { useMe } from '@/hooks/useMe';
 import { pqlAnalyses } from '@/api/pqlAnalyses';
 import { useDebouncedValue } from '@/hooks/useDebouncedValue';
 import { DEFAULT_PAGE_SIZE, useInfiniteList } from '@/hooks/useInfiniteList';
+import { PUBLICATION_MESSAGE, SuggestionBadge, SuggestionQuery } from './SuggestionDetails';
 
 export type AnalysisViewProps = Record<string, never>;
 
@@ -35,7 +40,22 @@ type AnalysisItem = {
 	name: string;
 	description: string;
 	code: string;
+	/** A question the ontology suggested, which has a semantic-layer query and no SQL. */
+	suggestion: { state: AnalysisState; query: StructuredQuery } | null;
 };
+
+type Notice = { message: string; variant: ToastVariant };
+
+const toItem = (a: CustomAnalysis): AnalysisItem => ({
+	id: a.id,
+	name: a.name,
+	description: a.description ?? '',
+	code: a.sql ?? '',
+	suggestion:
+		a.origin === AnalysisOrigin.Suggested && a.structured_query != null
+			? { state: a.state, query: a.structured_query }
+			: null,
+});
 
 const FIELD_INPUT_CLASSNAME =
 	'w-full rounded-lg border border-zinc-300 bg-white px-3 py-2 text-sm text-body outline-none transition-colors placeholder:text-secondary focus:border-accent focus:ring-2 focus:ring-accent/30 dark:border-zinc-600 dark:bg-zinc-900 dark:text-zinc-300 dark:placeholder:text-zinc-500';
@@ -94,6 +114,8 @@ export const AnalysisView = () => {
 	const [deletingItem, setDeletingItem] = useState<AnalysisItem | null>(null);
 	const [deleting, setDeleting] = useState(false);
 	const [deleteError, setDeleteError] = useState<string | null>(null);
+	const [deciding, setDeciding] = useState<string | null>(null);
+	const [notice, setNotice] = useState<Notice | null>(null);
 
 	const isEditing = editingId !== null;
 	const isPql = mode === 'pql';
@@ -124,6 +146,7 @@ export const AnalysisView = () => {
 						name: a.name,
 						description: a.description,
 						code: a.pql,
+						suggestion: null,
 					})),
 					total: res.total ?? 0,
 				};
@@ -132,12 +155,7 @@ export const AnalysisView = () => {
 			if (res.error) return { error: res.message ?? 'Failed to load custom analyses' };
 			setHasLoaded(true);
 			return {
-				items: (res.data ?? []).map((a) => ({
-					id: a.id,
-					name: a.name,
-					description: a.description,
-					code: a.sql,
-				})),
+				items: (res.data ?? []).map(toItem),
 				total: res.total ?? 0,
 			};
 		},
@@ -240,6 +258,68 @@ export const AnalysisView = () => {
 		setDeletingItem(null);
 	};
 
+	const handleDecision = async (item: AnalysisItem, certify: boolean) => {
+		setDeciding(item.id);
+		const res = certify ? await analyses.certify(item.id) : await analyses.reject(item.id);
+		setDeciding(null);
+		if (res.error) {
+			setNotice({
+				message: res.message ?? `Failed to ${certify ? 'certify' : 'reject'} the question`,
+				variant: ToastVariant.Error,
+			});
+			return;
+		}
+		setNotice({
+			message: `${certify ? 'Certified' : 'Rejected'}. ${PUBLICATION_MESSAGE[res.data.publication]}`,
+			variant: ToastVariant.Success,
+		});
+		if (certify) {
+			setItems((prev) => prev.map((a) => (a.id === item.id ? toItem(res.data.analysis) : a)));
+		} else {
+			// A rejected question leaves the list, which shifts every later row up one.
+			reload();
+		}
+	};
+
+	const menuItems = (a: AnalysisItem) => {
+		const remove = {
+			label: 'Delete',
+			icon: <Icon name={IconName.Trash} className="h-3.5 w-3.5" />,
+			onClick: () => openDeleteModal(a),
+			danger: true,
+		};
+		if (a.suggestion == null) {
+			return [
+				{
+					label: 'Edit',
+					icon: <Icon name={IconName.Pencil} className="h-3.5 w-3.5" />,
+					onClick: () => openEditModal(a),
+				},
+				remove,
+			];
+		}
+		const busy = deciding === a.id;
+		return [
+			...(a.suggestion.state === AnalysisState.Certified
+				? []
+				: [
+						{
+							label: 'Certify',
+							icon: <Icon name={IconName.Certification} className="h-3.5 w-3.5" />,
+							onClick: () => void handleDecision(a, true),
+							disabled: busy,
+						},
+					]),
+			{
+				label: 'Reject',
+				icon: <Icon name={IconName.Close} className="h-3.5 w-3.5" />,
+				onClick: () => void handleDecision(a, false),
+				disabled: busy,
+			},
+			remove,
+		];
+	};
+
 	const trimmedName = name.trim();
 	const trimmedDescription = description.trim();
 	const trimmedCode = code.trim();
@@ -294,6 +374,7 @@ export const AnalysisView = () => {
 					name: res.data.name,
 					description: res.data.description,
 					code: res.data.pql,
+					suggestion: null,
 				};
 			}
 		} else {
@@ -309,12 +390,7 @@ export const AnalysisView = () => {
 			if (res.error) {
 				failure = res.message ?? null;
 			} else {
-				savedItem = {
-					id: res.data.id,
-					name: res.data.name,
-					description: res.data.description,
-					code: res.data.sql,
-				};
+				savedItem = toItem(res.data);
 			}
 		}
 
@@ -471,33 +547,14 @@ export const AnalysisView = () => {
 											variant={TextVariant.CardTitle}
 											fill
 										/>
+										{a.suggestion != null && (
+											<SuggestionBadge state={a.suggestion.state} />
+										)}
 									</div>
 									{canManage && (
 										<PopoverMenu
 											className="shrink-0"
-											items={[
-												{
-													label: 'Edit',
-													icon: (
-														<Icon
-															name={IconName.Pencil}
-															className="h-3.5 w-3.5"
-														/>
-													),
-													onClick: () => openEditModal(a),
-												},
-												{
-													label: 'Delete',
-													icon: (
-														<Icon
-															name={IconName.Trash}
-															className="h-3.5 w-3.5"
-														/>
-													),
-													onClick: () => openDeleteModal(a),
-													danger: true,
-												},
-											]}
+											items={menuItems(a)}
 											trigger={({ toggle }) => (
 												<Button
 													theme={ButtonTheme.IconNeutral}
@@ -532,6 +589,9 @@ export const AnalysisView = () => {
 										label={MODE_LABEL[mode]}
 										className="mt-4"
 									/>
+								)}
+								{a.suggestion != null && (
+									<SuggestionQuery query={a.suggestion.query} className="mt-4" />
 								)}
 							</li>
 						))}
@@ -617,6 +677,13 @@ export const AnalysisView = () => {
 				}
 				confirming={deleting}
 				error={deleteError}
+			/>
+
+			<Toast
+				open={notice != null}
+				message={notice?.message ?? ''}
+				variant={notice?.variant}
+				onClose={() => setNotice(null)}
 			/>
 		</div>
 	);

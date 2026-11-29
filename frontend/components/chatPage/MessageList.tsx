@@ -2,7 +2,7 @@
 // All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, type ReactNode } from 'react';
 import type { ChatMessage, GraphStep } from '@/types/chat';
 import { EmptyState } from '@/common/EmptyState';
 import { Icon, IconName } from '@/common/icons';
@@ -18,6 +18,8 @@ type MessageListProps = {
 	/** SQL the running agent has produced but not finished executing. */
 	liveSql?: string | null;
 	messageListLoading?: boolean;
+	/** Shown under the welcome while the conversation is empty. */
+	starter?: ReactNode;
 };
 
 export const MessageList = ({
@@ -26,6 +28,7 @@ export const MessageList = ({
 	steps,
 	liveSql,
 	messageListLoading = false,
+	starter,
 }: MessageListProps) => {
 	const bottomRef = useRef<HTMLDivElement>(null);
 
@@ -53,7 +56,7 @@ export const MessageList = ({
 	}
 
 	if (messages.length === 0 && !isLoading) {
-		return (
+		const welcome = (
 			<EmptyState
 				variant={EmptyStateVariant.Welcome}
 				illustration={
@@ -64,6 +67,13 @@ export const MessageList = ({
 				title="Ask a Question"
 				description="Type a natural-language question and the system will search your data, construct a SQL query, and return results."
 			/>
+		);
+		if (starter == null) return welcome;
+		return (
+			<div className="flex flex-1 flex-col overflow-y-auto">
+				{welcome}
+				{starter}
+			</div>
 		);
 	}
 

@@ -4,11 +4,16 @@
 
 """``CustomAnalysis`` reads and writes.
 
-A CustomAnalysis is a user-authored, named SQL statement. The zone rule here is
-the same all-or-nothing one SqlAttribute uses, and for a sharper reason: the
-analysis's **SQL text is returned to the caller**, so an analysis touching one
-out-of-zone table would leak that table's name and columns even if no rows ever
-came back.
+A CustomAnalysis is a user-authored, named SQL statement, or a question the
+ontology suggested (``origin`` suggested), which carries the semantic-layer
+query that answers it in ``structured_query`` and no SQL. A suggestion is
+``suggested`` until a member certifies or rejects it; a rejected one is kept
+so that it is never suggested again, and no list of analyses shows it.
+
+The zone rule here is the same all-or-nothing one SqlAttribute uses, and for a
+sharper reason: the analysis's **SQL text is returned to the caller**, so an
+analysis touching one out-of-zone table would leak that table's name and
+columns even if no rows ever came back.
 
 Orchestration stays in ``auto_ontology/server/custom_analyses/service.py``.
 """
@@ -16,11 +21,13 @@ Orchestration stays in ``auto_ontology/server/custom_analyses/service.py``.
 from __future__ import annotations
 
 import logging
+from collections.abc import Collection, Mapping
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import delete, func, literal, select
+from sqlalchemy import and_, delete, func, literal, or_, select, update
 
 from auto_ontology.dal import schema as s
+from auto_ontology.dal.ops import insert_returning
 from auto_ontology.dal.session import store, write_transaction
 from auto_ontology.dal.sql_fragments import column_description_expr, name_contains
 from auto_ontology.dal.users import resolve_accessible_catalog_ids
@@ -120,7 +127,10 @@ def _matching(zone_ids: list[str] | None, search: str | None) -> list:
     a page and a total taken from different filters would leave the list asking
     for rows that are not there.
     """
-    conditions = [_has_sql()]
+    conditions = [
+        or_(_has_sql(), s.custom_analysis.c.structured_query.isnot(None)),
+        s.custom_analysis.c.state != s.ANALYSIS_STATE_REJECTED,
+    ]
     if zone_ids is not None:
         resolved = resolve_accessible_catalog_ids(zone_ids)
         conditions.append(~_out_of_zone(list(resolved["table_ids"])))
@@ -136,7 +146,10 @@ def list_custom_analyses(
     skip: int = 0,
     limit: int | None = None,
 ) -> list[dict[str, Any]]:
-    """Analyses with their SQL text, paged.
+    """Analyses with their SQL text, paged, rejected suggestions left out.
+
+    Each row carries ``origin``, ``state`` and ``structured_query``; a
+    suggestion's ``sql`` is ``None``.
 
     *zone_ids* is an authorization boundary, not a relevance filter: an analysis
     touching even one out-of-zone table is excluded outright, because returning
@@ -158,6 +171,9 @@ def list_custom_analyses(
             s.custom_analysis.c.name,
             s.custom_analysis.c.description,
             _sql_text().label("sql"),
+            s.custom_analysis.c.origin,
+            s.custom_analysis.c.state,
+            s.custom_analysis.c.structured_query,
         )
         .where(*_matching(zone_ids, search))
         .order_by(func.lower(s.custom_analysis.c.name), s.custom_analysis.c.id)
@@ -393,7 +409,8 @@ def custom_analysis_exists(database_name: str | None = None) -> bool:
     """Is there at least one custom analysis, optionally in *database_name*?
 
     Scoped by *database_name* to analyses whose statement references a table in
-    that database; any analysis at all satisfies the unscoped check.
+    that database, or that are certified suggestions asked of it; any analysis
+    at all satisfies the unscoped check.
 
     A ``LIMIT 1`` existence probe, so retrieval can skip the embedding search
     outright when nothing could match. **Fails open** — a failed probe returns
@@ -430,7 +447,11 @@ def custom_analysis_exists(database_name: str | None = None) -> bool:
             .exists()
         )
     try:
-        return bool(store().query_read(statement))
+        if store().query_read(statement):
+            return True
+        return bool(database_name) and bool(
+            list_suggestions(database_name, states=[s.ANALYSIS_STATE_CERTIFIED])
+        )
     except Exception:
         logger.warning("custom_analysis_exists: query failed", exc_info=True)
         return True
@@ -483,6 +504,19 @@ def delete_custom_analysis_node(analysis_id: str) -> None:
 # ---------------------------------------------------------------------------
 
 
+def _semantic_query_text(query: Mapping[str, Any]) -> str:
+    text = "metrics " + ", ".join(query.get("metrics") or [])
+    if query.get("group_by"):
+        text += " by " + ", ".join(query["group_by"])
+    if query.get("where"):
+        text += " where " + " and ".join(query["where"])
+    if query.get("order_by"):
+        text += " order by " + ", ".join(query["order_by"])
+    if query.get("limit") is not None:
+        text += f" limit {query['limit']}"
+    return text
+
+
 def _custom_analysis_docs(analysis_id: str | None) -> list[dict[str, Any]]:
     """Embedding-ready docs.
 
@@ -490,6 +524,10 @@ def _custom_analysis_docs(analysis_id: str | None) -> list[dict[str, Any]]:
     invalidates every stored vector for these analyses and nothing downstream
     fails — retrieval just quietly degrades. Reproduced literally, including a
     blank description being omitted rather than rendered as an empty clause.
+
+    A suggestion is embedded only once certified, with its semantic-layer
+    query in place of SQL: an uncertified one must not reach the chat's model
+    as an example.
     """
     statement = (
         select(
@@ -497,8 +535,17 @@ def _custom_analysis_docs(analysis_id: str | None) -> list[dict[str, Any]]:
             s.custom_analysis.c.name,
             s.custom_analysis.c.description,
             _sql_text().label("sql_text"),
+            s.custom_analysis.c.structured_query,
         )
-        .where(_has_sql())
+        .where(
+            or_(
+                _has_sql(),
+                and_(
+                    s.custom_analysis.c.structured_query.isnot(None),
+                    s.custom_analysis.c.state == s.ANALYSIS_STATE_CERTIFIED,
+                ),
+            )
+        )
         .order_by(s.custom_analysis.c.id)
     )
     if analysis_id is not None:
@@ -512,6 +559,8 @@ def _custom_analysis_docs(analysis_id: str | None) -> list[dict[str, Any]]:
             text += f", description: {description}"
         if row["sql_text"] is not None:
             text += f", sql: {row['sql_text']}"
+        elif row["structured_query"]:
+            text += f", semantic_query: {_semantic_query_text(row['structured_query'])}"
         docs.append(
             {
                 "text": text,
@@ -615,3 +664,107 @@ def fetch_database_name_for_analysis(analysis_id: str) -> str | None:
         .limit(1)
     )
     return str(rows[0]["name"]) if rows else None
+
+
+# ---------------------------------------------------------------------------
+# Suggestions
+# ---------------------------------------------------------------------------
+
+_SUGGESTION_COLUMNS = (
+    s.custom_analysis.c.id,
+    s.custom_analysis.c.name,
+    s.custom_analysis.c.description,
+    s.custom_analysis.c.origin,
+    s.custom_analysis.c.state,
+    s.custom_analysis.c.structured_query,
+)
+
+
+def list_suggestions(
+    database_name: str | None = None,
+    *,
+    states: Collection[str] | None = None,
+) -> list[dict[str, Any]]:
+    """The suggested analyses, in every state unless *states* narrows them,
+    as ``{id, name, description, origin, state, structured_query}``.
+
+    *database_name* keeps those asked of that database, which their
+    ``structured_query`` names. Ordered by name case-insensitively, then id.
+    """
+    statement = select(*_SUGGESTION_COLUMNS).where(
+        s.custom_analysis.c.origin == s.ANALYSIS_SUGGESTED,
+        s.custom_analysis.c.structured_query.isnot(None),
+    )
+    if states is not None:
+        statement = statement.where(s.custom_analysis.c.state.in_(list(states)))
+    rows = store().query_read(
+        statement.order_by(func.lower(s.custom_analysis.c.name), s.custom_analysis.c.id)
+    )
+    return [
+        dict(row)
+        for row in rows
+        if database_name is None
+        or (row["structured_query"] or {}).get("database") == database_name
+    ]
+
+
+def get_suggestion(analysis_id: str) -> dict[str, Any] | None:
+    """One suggested analysis as :func:`list_suggestions` returns it, or
+    ``None`` when *analysis_id* is no suggestion."""
+    rows = store().query_read(
+        select(*_SUGGESTION_COLUMNS).where(
+            s.custom_analysis.c.id == analysis_id,
+            s.custom_analysis.c.origin == s.ANALYSIS_SUGGESTED,
+            s.custom_analysis.c.structured_query.isnot(None),
+        )
+    )
+    return dict(rows[0]) if rows else None
+
+
+def insert_suggestion(
+    name: str,
+    description: str | None,
+    structured_query: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Store a suggested analysis in state ``suggested``; returns it as
+    :func:`list_suggestions` does.
+
+    Raises :class:`CustomAnalysisNameConflict` when *name* is taken.
+    """
+    if find_analysis_by_name(name, exclude_id=None) is not None:
+        raise CustomAnalysisNameConflict(
+            f"another CustomAnalysis already uses name {name!r}"
+        )
+    [row] = insert_returning(
+        s.custom_analysis,
+        {
+            "name": name,
+            "description": description,
+            "origin": s.ANALYSIS_SUGGESTED,
+            "state": s.ANALYSIS_STATE_SUGGESTED,
+            "structured_query": dict(structured_query),
+        },
+        returning=_SUGGESTION_COLUMNS,
+    )
+    return row
+
+
+def set_suggestion_state(analysis_id: str, state: str) -> dict[str, Any] | None:
+    """Move a suggested analysis to *state*; returns it afterwards, or
+    ``None`` when *analysis_id* is no suggestion. Raises ``ValueError`` for a
+    state that is not one of the three."""
+    if state not in (
+        s.ANALYSIS_STATE_SUGGESTED,
+        s.ANALYSIS_STATE_CERTIFIED,
+        s.ANALYSIS_STATE_REJECTED,
+    ):
+        raise ValueError(f"no analysis state {state!r}")
+    with write_transaction():
+        if get_suggestion(analysis_id) is None:
+            return None
+        store().query_write(
+            update(s.custom_analysis)
+            .where(s.custom_analysis.c.id == analysis_id)
+            .values(state=state)
+        )
+        return get_suggestion(analysis_id)

@@ -33,6 +33,9 @@ from auto_ontology.server.chat.router import router as chat_router  # noqa: E402
 from auto_ontology.server.chat.worker import get_pool, shutdown_pool  # noqa: E402
 from auto_ontology.server.authz import IdentityMiddleware, authorize  # noqa: E402
 from auto_ontology.server.conversations.router import router as conversations_router  # noqa: E402
+from auto_ontology.server.custom_analyses.router import (  # noqa: E402
+    router as suggestions_router,
+)
 from auto_ontology.server.settings.router import router as settings_router  # noqa: E402
 from auto_ontology.server.datasources.router import router as datasources_router  # noqa: E402
 from auto_ontology.server.exploration.router import router as exploration_router  # noqa: E402
@@ -119,6 +122,7 @@ def create_app() -> FastAPI:
     app.include_router(
         datasources_router, prefix="/api", tags=["datasources", "connectors"]
     )
+    app.include_router(suggestions_router, prefix="/api", tags=["custom-analyses"])
     app.include_router(exploration_router, prefix="/api", tags=["exploration"])
     app.include_router(chat_router, prefix="/api", tags=["chat"])
     app.include_router(conversations_router, prefix="/api", tags=["conversations"])

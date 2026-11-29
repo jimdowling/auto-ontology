@@ -303,6 +303,12 @@ def _valid(name: str, used: Iterable[str]) -> str:
     return candidate
 
 
+def semantic_name(name: str, used: Iterable[str] = ()) -> str:
+    """``name`` as the semantic layer accepts the name of a model, entity,
+    dimension, metric or saved query, and not in ``used``."""
+    return _valid(name, used)
+
+
 def _acceptable(name: str) -> bool:
     return bool(_NAME.match(name)) and name not in _GRAINS | _RESERVED | _KEYWORDS
 

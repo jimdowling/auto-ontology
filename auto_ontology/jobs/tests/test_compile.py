@@ -36,7 +36,9 @@ def calls(monkeypatch: pytest.MonkeyPatch) -> list[object]:
     monkeypatch.setattr(compile_job, "run_pii_propagation", lambda stage: None)
     monkeypatch.setattr(compile_job, "replay_rules", lambda stage: None)
     monkeypatch.setattr(
-        compile_job, "publish_compiled", lambda names: seen.append(("publish", names))
+        compile_job,
+        "publish_compiled",
+        lambda names, suggester: seen.append(("publish", names, suggester.generate)),
     )
     monkeypatch.setattr(compile_job, "start_graph_job", lambda: seen.append("graph"))
     return seen
@@ -51,7 +53,7 @@ def test_the_databases_that_compiled_are_published_before_the_graph_job_starts(
         ("compile", "crm"),
         ("compile", "retail"),
         ("compile", "sales"),
-        ("publish", ["retail", "sales"]),
+        ("publish", ["retail", "sales"], True),
         "graph",
     ]
 
@@ -69,4 +71,23 @@ def test_compile_all_still_answers_whether_every_database_compiled(
     calls: list[object],
 ) -> None:
     assert compile_job.compile_all() is False
-    assert ("publish", ["retail", "sales"]) not in calls
+    assert not [call for call in calls if call[0] == "publish"]
+
+
+def test_publishing_only_compiles_nothing_and_suggests_nothing(
+    calls: list[object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(compile_job, "is_semantic_compilation_enabled", lambda: False)
+    monkeypatch.setattr(
+        compile_job,
+        "list_suggestions",
+        lambda: [
+            {"structured_query": {"database": "sales"}},
+            {"structured_query": {"database": "retail"}},
+            {"structured_query": {"database": "sales"}},
+        ],
+    )
+
+    assert compile_job.main(["--publish-only"]) == 0
+
+    assert calls == [("publish", ["retail", "sales"], False), "graph"]

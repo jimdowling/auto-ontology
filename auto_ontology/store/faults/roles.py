@@ -957,7 +957,9 @@ def _load_reference(context: Writer) -> None:
 @role("reference-size", "writer")
 def _reference_writer(run: Run) -> None:
     """Expected: the store is published at the reference size, and each of
-    the edits after it, a node added and published, is a generation."""
+    the edits after it, a node added and published, is a generation: first
+    on the candidate the writer keeps open, then each as a writer of its own,
+    which takes the lease, checks the head out and opens it."""
     run.setup()
     with run.writer() as context:
         with run.steps.time("reference.load"):
@@ -973,9 +975,12 @@ def _reference_writer(run: Run) -> None:
             f"{counts['relationship_count']} relationships",
         )
         for number in range(2, REFERENCE_EDITS + 2):
-            with run.steps.time("edit.total"):
+            with run.steps.time("edit.open"):
                 head = run.write(context, number)
-    check(head.generation == REFERENCE_EDITS + 2, f"the last edit is {head}")
+    for number in range(REFERENCE_EDITS + 2, 2 * REFERENCE_EDITS + 2):
+        with run.steps.time("edit.whole"), run.writer() as context:
+            head = run.write(context, number)
+    check(head.generation == 2 * REFERENCE_EDITS + 2, f"the last edit is {head}")
     run.outcome.update(nodes=nodes, relationships=relationships)
 
 
@@ -983,8 +988,8 @@ def _reference_writer(run: Run) -> None:
 def _after_the_reference_edits(run: Run) -> None:
     audit(
         run,
-        operations=_names(range(1, REFERENCE_EDITS + 2)),
-        generation=REFERENCE_EDITS + 2,
+        operations=_names(range(1, 2 * REFERENCE_EDITS + 2)),
+        generation=2 * REFERENCE_EDITS + 2,
     )
 
 

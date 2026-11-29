@@ -423,12 +423,12 @@ def test_a_store_of_the_reference_size_is_published_edited_and_read(
 
     writer = driven.outcome("writer")
     assert (writer["nodes"], writer["relationships"]) == (36_001, 87_500)
-    assert _generation(driven) == 12
-    assert _tables(driven) == sorted(f"writer-{number}" for number in range(1, 12))
+    assert _generation(driven) == 22
+    assert _tables(driven) == sorted(f"writer-{number}" for number in range(1, 22))
     steps = [timing["step"] for timing in driven.results["writer"]["timings"]]
     assert steps.count("reference.load") == 1
-    assert steps.count("edit.total") == 10
-    assert steps.count("publish.total") == 11
+    assert steps.count("edit.open") == steps.count("edit.whole") == 10
+    assert steps.count("publish.total") == 21
 
 
 @pytest.mark.database

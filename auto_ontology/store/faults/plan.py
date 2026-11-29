@@ -167,8 +167,9 @@ _ALL = (
         name="reference-size",
         shows=(
             "a store of the reference size, 36,000 nodes and 87,500 "
-            "relationships, published, edited ten times and read: what a "
-            "publish and a check-out cost at that size"
+            "relationships, published, edited ten times on one check-out and "
+            "ten times on a check-out each, and read: what a publish, an edit "
+            "and a check-out cost at that size"
         ),
         phases=(("writer",), ("reader",)),
     ),

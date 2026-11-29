@@ -1,0 +1,747 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
+# All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""The app's graph service: reads from the accepted snapshot, and each write a
+candidate that is published and installed.
+
+One :class:`GraphService` per app process and store. Under its local ``base``:
+
+  accepted/<id>/   verified copies of accepted generations
+                   (:mod:`~auto_ontology.store.installer`), opened read-only
+                   by the reader threads
+  candidate/<id>/  the disposable copy one write works on, opened by the
+                   writer thread only
+
+**Reads** come from an accepted generation, so nothing a request reads can be
+an edit that is later refused, and no read waits for a write's lock or behind
+its transaction. A request pins one generation for all its calls
+(:meth:`GraphService.reading`). While a pin on an older generation is alive,
+that generation's handles and directory stay; they go when its last pin is
+released.
+
+What a read does wait for, with relate 1.4.0, is every open and close of a
+handle anywhere in the process: ``relate.connect`` and ``Connection.close``
+keep the interpreter lock for their whole length, which grows with the store,
+where ``execute`` gives it up. A write opens and closes its candidate, its
+publish opens the upload to count it, and the swap opens a handle per reader.
+
+**A write** (:meth:`GraphService.writing`) holds the service's write mutex and
+the lease, works on a fresh copy of the accepted generation in one relate
+transaction, and is published when its block ends. Before the history accepts
+it nothing of it is visible, and a failure deletes the candidate. After the
+acceptance the edit stands whatever fails next.
+
+**One way to be served.** A generation is installed under ``accepted/`` and
+the reader handles are swapped to it the same way whether this process
+published it or the head check found it, one generation at a time, and never
+to an older (epoch, generation) than the one served.
+
+**Thread rule.** A relate connection works only on the thread that opened it.
+Every handle here is opened, used and closed on a thread of its own
+(:class:`~auto_ontology.store.writer.OwnerThread`): ``readers`` threads per
+generation that is served or pinned, and one writer thread. Any thread may
+call the service, a :class:`Reading` and a :class:`Write`.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import logging
+import os
+import shutil
+import sys
+import threading
+import time
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager
+from pathlib import Path
+from typing import Any, TypeVar
+
+import relate
+
+from auto_ontology.store import history, manifest
+from auto_ontology.store import lease as leases
+from auto_ontology.store.checkout import verify_copy
+from auto_ontology.store.errors import (
+    CandidateDiscardedError,
+    HeadMovedError,
+    LeaseHeldError,
+    ServiceStoppedError,
+)
+from auto_ontology.store.files import copy_tree
+from auto_ontology.store.history import Head
+from auto_ontology.store.installer import Installed, Installer
+from auto_ontology.store.lease import (
+    LEASE_SECONDS,
+    PIPELINE_LEASE,
+    POLL_SECONDS,
+    RENEW_SECONDS,
+    Lease,
+)
+from auto_ontology.store.lineage import Counts, Lineage, new_checkpoint_id
+from auto_ontology.store.publish import publish
+from auto_ontology.store.writer import OwnerThread
+
+logger = logging.getLogger(__name__)
+
+T = TypeVar("T")
+
+READERS = 2
+#: How often the history's head is read for a generation another writer
+#: published.
+FOLLOW_SECONDS = 2.0
+#: How long a write waits for the write mutex and the lease together.
+WRITE_DEADLINE_SECONDS = 10.0
+
+_CANDIDATES = "candidate"
+
+
+def _malloc_trim() -> Callable[[int], int] | None:
+    if not sys.platform.startswith("linux"):
+        return None
+    try:
+        return ctypes.CDLL("libc.so.6").malloc_trim
+    except (OSError, AttributeError):
+        # Not glibc.
+        return None
+
+
+_MALLOC_TRIM = _malloc_trim()
+
+
+def _trim() -> None:
+    # glibc keeps what a closed handle freed, a whole graph, for later
+    # allocations unless it is asked to give it back.
+    if _MALLOC_TRIM is not None:
+        _MALLOC_TRIM(0)
+
+
+def _stopped() -> ServiceStoppedError:
+    return ServiceStoppedError(
+        "the graph service is not running, or the request that pinned this "
+        "generation has ended"
+    )
+
+
+def _rows(
+    db: relate.Connection, query: str, parameters: dict[str, Any] | None
+) -> list[dict[str, Any]]:
+    return [dict(row) for row in db.execute(query, parameters)]
+
+
+def _head_of(installed: Installed) -> Head:
+    _, digest = manifest.read(installed.path)
+    return Head(installed.checkpoint_id, installed.generation, installed.epoch, digest)
+
+
+class _Steps(dict[str, float]):
+    """Seconds per step of one write, by name."""
+
+    @contextmanager
+    def time(self, step: str) -> Iterator[None]:
+        started = time.monotonic()
+        try:
+            yield
+        finally:
+            self[step] = time.monotonic() - started
+
+
+class _Reader:
+    """A reader thread and its read-only handle on one generation."""
+
+    def __init__(self, name: str) -> None:
+        self.owner = OwnerThread(name, _stopped)
+        #: Calls given to this reader and not finished. Guarded by the
+        #: snapshot's lock.
+        self.pending = 0
+        # Read and written on the owner thread only.
+        self._connection: relate.Connection | None = None
+
+    def open(self, path: Path) -> None:
+        self._connection = relate.connect(str(path), read_only=True)
+
+    def connection(self) -> relate.Connection:
+        if self._connection is None:
+            raise _stopped()
+        return self._connection
+
+    def close(self) -> None:
+        db, self._connection = self._connection, None
+        if db is not None:
+            db.close()
+
+
+class _Snapshot:
+    """An installed generation, open read-only on reader threads of its own."""
+
+    def __init__(self, installed: Installed, readers: int, name: str) -> None:
+        self.installed = installed
+        self.head = _head_of(installed)
+        #: The requests reading it. Guarded by the service's lock.
+        self.pins = 0
+        self._lock = threading.Lock()
+        self._readers = [_Reader(f"{name}-reader-{n}") for n in range(readers)]
+        opening = [
+            reader.owner.submit(lambda reader=reader: reader.open(installed.path))
+            for reader in self._readers
+        ]
+        try:
+            for opened in opening:
+                opened.result()
+        except BaseException:
+            self.close()
+            raise
+
+    def call(self, work: Callable[[relate.Connection], T]) -> T:
+        reader = self._take()
+        try:
+            return reader.owner.submit(lambda: work(reader.connection())).result()
+        finally:
+            with self._lock:
+                reader.pending -= 1
+
+    def close(self) -> None:
+        """Close every handle on its own thread and stop the threads. To be
+        called once."""
+        closing = [reader.owner.submit(reader.close) for reader in self._readers]
+        for reader, closed in zip(self._readers, closing):
+            if (problem := closed.exception()) is not None:
+                logger.warning(
+                    "Closing a reader of generation %s failed: %s",
+                    self.head.generation,
+                    problem,
+                )
+            reader.owner.stop()
+
+    def _take(self) -> _Reader:
+        with self._lock:
+            # Work that reads again from a reader thread stays on that thread:
+            # given to another reader, two such calls could wait on each other.
+            reader = next(
+                (found for found in self._readers if found.owner.is_current()), None
+            ) or min(self._readers, key=lambda found: found.pending)
+            reader.pending += 1
+            return reader
+
+
+class Reading:
+    """One accepted generation, pinned for a request
+    (:meth:`GraphService.reading`).
+
+    Every call reads the generation ``head``, whatever is published meanwhile.
+    Each call runs by itself on one of the generation's reader threads. After
+    the request's block has ended, and after the service has stopped, a call
+    raises :class:`~auto_ontology.store.errors.ServiceStoppedError`.
+
+    ``path`` is the generation's directory, which stays until the request's
+    block ends: another process may open it read-only for that long.
+    """
+
+    def __init__(self, snapshot: _Snapshot) -> None:
+        self.head = snapshot.head
+        self.path = snapshot.installed.path
+        #: ``None`` once the request's block has ended.
+        self._snapshot: _Snapshot | None = snapshot
+
+    def read(
+        self, query: str, parameters: dict[str, Any] | None = None
+    ) -> list[dict[str, Any]]:
+        """Run one Cypher statement and return its rows. relate refuses a
+        statement that writes with ``relate.OperationalError``."""
+        return self.call(lambda db: _rows(db, query, parameters))
+
+    def call(self, work: Callable[[relate.Connection], T]) -> T:
+        """Run ``work`` on a reader thread with that thread's read-only
+        connection, which must not leave ``work``, and return its result."""
+        snapshot = self._snapshot
+        if snapshot is None:
+            raise _stopped()
+        return snapshot.call(work)
+
+
+class Write:
+    """One write of the app: a candidate, and one relate transaction on it
+    (:meth:`GraphService.writing`).
+
+    Every call runs on the writer thread inside the write's one transaction,
+    so a read sees what the write has changed so far, and calls from several
+    threads are statements of the same transaction. After a statement fails,
+    relate lets the transaction do nothing but roll back: let the error leave
+    the block. After the block a call raises
+    :class:`~auto_ontology.store.errors.CandidateDiscardedError`.
+
+    ``base`` is the generation the candidate was copied from. ``head`` is
+    ``base`` during the block, and after it the generation that holds the
+    write: a new one, or ``base`` again when the body changed nothing.
+    ``steps`` are the seconds each step of the write took, complete once the
+    block has ended: ``mutex``, ``lease``, ``bring_up``, ``copy``, ``open``,
+    ``transaction``, ``commit_close``, ``publish``, ``install``, ``swap``,
+    ``release`` and ``total``, without those a write did not reach.
+    """
+
+    def __init__(
+        self,
+        owner: OwnerThread,
+        base: Head,
+        candidate: Path,
+        lease: Lease,
+        operation_id: str | None,
+        steps: dict[str, float],
+    ) -> None:
+        self.base = base
+        self.head = base
+        self.operation_id = operation_id
+        self.steps = steps
+        self._owner = owner
+        self._candidate = candidate
+        self._lease = lease
+        # Read and written on the writer thread only.
+        self._connection: relate.Connection | None = None
+
+    @property
+    def published(self) -> bool:
+        """Whether the write became a generation. False until the block ends."""
+        return self.head != self.base
+
+    def read(
+        self, query: str, parameters: dict[str, Any] | None = None
+    ) -> list[dict[str, Any]]:
+        """Run one Cypher statement on the candidate and return its rows."""
+        return self.call(lambda db: _rows(db, query, parameters))
+
+    write = read
+
+    def call(self, work: Callable[[relate.Connection], T]) -> T:
+        """Run ``work`` on the writer thread with the candidate's connection,
+        and return its result. ``work`` must neither commit nor roll back, and
+        the connection must not leave it."""
+        return self._owner.submit(lambda: work(self._open_connection())).result()
+
+    def _open_connection(self) -> relate.Connection:
+        if self._connection is None:
+            raise CandidateDiscardedError("the write has ended: its candidate is gone")
+        return self._connection
+
+    # What follows runs on the writer thread.
+
+    def _open(self) -> None:
+        self._connection = relate.connect(str(self._candidate))
+        self._connection.autocommit = False
+
+    def _commit_and_close(self) -> Counts | None:
+        """Commit and close the candidate. Returns what the closed store
+        holds, or ``None`` when the transaction wrote nothing, in which case
+        the candidate is left open for :meth:`_close`."""
+        db = self._open_connection()
+        # No bookmark: nothing was committed. That covers a body of reads and
+        # one whose writing statements matched nothing.
+        if db.commit() is None:
+            return None
+        db.autocommit = True
+        counts = manifest.count_open(db)
+        self._connection = None
+        db.close()
+        return counts
+
+    def _close(self) -> None:
+        db, self._connection = self._connection, None
+        if db is not None:
+            try:
+                db.close()
+            except relate.Error:
+                logger.warning("Closing a discarded candidate failed", exc_info=True)
+
+
+class GraphService:
+    """The graph of one system, served and written by one app process.
+
+    ``base`` is a local directory of this process alone. ``readers`` is the
+    number of reader threads, and so of read-only handles, per generation.
+    ``holder`` names this process in the lease; the lease timings are those of
+    :func:`auto_ontology.store.lease.held`.
+
+    Nothing is opened before :meth:`start`. The first start also sets
+    ``RELATE_LOAD_THREADS=1`` in the process's environment unless it is set:
+    relate 1.4.0 otherwise loads a store on a pool of threads, 20 on a
+    machine of 20 cores, that stays after the open.
+    """
+
+    def __init__(
+        self,
+        lineage: Lineage,
+        base: Path,
+        *,
+        readers: int = READERS,
+        follow_seconds: float = FOLLOW_SECONDS,
+        holder: str | None = None,
+        lease_name: str = PIPELINE_LEASE,
+        ttl_seconds: float = LEASE_SECONDS,
+        renew_seconds: float = RENEW_SECONDS,
+        poll_seconds: float = POLL_SECONDS,
+    ) -> None:
+        if readers < 1:
+            raise ValueError("a graph service needs at least one reader")
+        self._lineage = lineage
+        self._base = base
+        self._candidates = base / _CANDIDATES
+        self._reader_count = readers
+        self._follow_seconds = follow_seconds
+        self._holder = holder or leases.default_holder()
+        self._lease_name = lease_name
+        self._lease_timings = {
+            "ttl_seconds": ttl_seconds,
+            "renew_seconds": renew_seconds,
+            "poll_seconds": poll_seconds,
+        }
+        self._name = f"{lineage.store}-serving"
+        #: One write at a time.
+        self._write_mutex = threading.Lock()
+        #: Held to change which generation is served, and by a write from its
+        #: publish to its install, so the head check never downloads what the
+        #: writer is about to rename into place. Taken after the write mutex.
+        self._advancing = threading.Lock()
+        #: Guards ``_current``, ``_snapshots`` and every snapshot's pins.
+        #: Never held across a call that waits.
+        self._lock = threading.Lock()
+        self._current: _Snapshot | None = None
+        #: The snapshots that are open, by checkpoint id: the current one and
+        #: older ones still pinned.
+        self._snapshots: dict[str, _Snapshot] = {}
+        self._installer: Installer | None = None
+        self._writer: OwnerThread | None = None
+        self._follower: threading.Thread | None = None
+        self._stopping = threading.Event()
+
+    def __enter__(self) -> GraphService:
+        self.start()
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.stop()
+
+    @property
+    def head(self) -> Head:
+        """The generation new requests read. Raises
+        :class:`~auto_ontology.store.errors.ServiceStoppedError` unless the
+        service is running."""
+        return self._serving().head
+
+    def start(self) -> Head:
+        """Install the history's head, open the readers on it and start the
+        head check; returns the generation served.
+
+        Deletes what an earlier process left under ``base``: its candidate,
+        and every installed generation but the one served.
+
+        Raises :class:`~auto_ontology.store.errors.NotInitialisedError` at
+        generation 0 (:func:`auto_ontology.store.writer.first_start` publishes
+        generation 1, and calling it is the caller's business),
+        :class:`~auto_ontology.store.errors.HistoryMissingError`, a
+        :class:`~auto_ontology.store.errors.CheckpointError` when the head's
+        copy does not verify, and
+        :class:`~auto_ontology.store.errors.UnknownCheckpointError`. None of
+        them leaves a thread or a handle behind. ``RuntimeError`` when the
+        service is running already.
+        """
+        with self._write_mutex, self._advancing:
+            if self._current is not None:
+                raise RuntimeError("the graph service is running already")
+            os.environ.setdefault("RELATE_LOAD_THREADS", "1")
+            shutil.rmtree(self._candidates, ignore_errors=True)
+            self._installer = Installer(self._lineage, self._base)
+            installed = self._installer.install()
+            self._installer.prune([])
+            snapshot = _Snapshot(installed, self._reader_count, self._name)
+            self._writer = OwnerThread(f"{self._name}-writer", _stopped)
+            with self._lock:
+                self._current = snapshot
+                self._snapshots = {snapshot.head.id: snapshot}
+            self._stopping.clear()
+            self._follower = threading.Thread(
+                target=self._follow, name=f"{self._name}-follower", daemon=True
+            )
+            self._follower.start()
+            return snapshot.head
+
+    def stop(self) -> None:
+        """Stop the head check, wait for a write in flight to end, close every
+        handle on its own thread and stop the threads.
+
+        Requests still reading fail from then on with
+        :class:`~auto_ontology.store.errors.ServiceStoppedError`. Does nothing
+        to a service that is not running.
+        """
+        self._stopping.set()
+        if (follower := self._follower) is not None:
+            follower.join()
+        with self._write_mutex, self._advancing:
+            with self._lock:
+                snapshots, self._snapshots = list(self._snapshots.values()), {}
+                self._current = None
+            if self._writer is not None:
+                self._writer.stop()
+                self._writer = None
+            for snapshot in snapshots:
+                snapshot.close()
+            if snapshots:
+                _trim()
+            self._follower = None
+
+    @contextmanager
+    def reading(self) -> Iterator[Reading]:
+        """Pin the generation served now for the block, for a request that
+        reads.
+
+        Never waits for a write or for an install. Raises
+        :class:`~auto_ontology.store.errors.ServiceStoppedError` unless the
+        service is running.
+        """
+        with self._lock:
+            snapshot = self._serving()
+            snapshot.pins += 1
+        view = Reading(snapshot)
+        try:
+            yield view
+        finally:
+            view._snapshot = None
+            self._unpin(snapshot)
+
+    @contextmanager
+    def writing(
+        self,
+        operation_id: str | None = None,
+        *,
+        deadline_seconds: float = WRITE_DEADLINE_SECONDS,
+    ) -> Iterator[Write]:
+        """Make the block one write: one relate transaction on a fresh copy of
+        the head, published as the next generation when the block ends.
+
+        Takes the write mutex and the lease, waiting ``deadline_seconds`` for
+        both together, then serves the head if another writer published
+        meanwhile, so the write starts from it. ``operation_id`` goes into the
+        history row and the manifest. Not reentrant: a write inside a write
+        waits for itself.
+
+        When the block ends cleanly the transaction is committed, and if it
+        wrote anything the candidate is published, installed as the new
+        accepted generation and served, before this returns;
+        :attr:`Write.head` is then the new head. Whether it wrote anything is
+        relate's answer at the commit, which gives no bookmark to a
+        transaction that changed nothing: such a write publishes nothing and
+        leaves the head as it was.
+
+        When the block raises, or the commit or the publish fails, the
+        candidate is deleted, nothing of the write was ever visible and the
+        head is unchanged. Once the history has accepted the write it stands:
+        a failure to install or serve it is logged, this returns normally, and
+        the head check serves the generation within its interval.
+
+        Raises :class:`~auto_ontology.store.errors.LeaseHeldError` when the
+        lease is still held at the deadline, naming its holder and
+        ``retry_after``, and also when another write of this process held the
+        mutex that long, naming this process and no expiry.
+        :class:`~auto_ontology.store.errors.HeadMovedError` when the history's
+        head is behind the generation served. What installing the head
+        raises, what relate raises at the commit, and what
+        :func:`auto_ontology.store.publish.publish` raises, in particular
+        :class:`~auto_ontology.store.errors.LeaseLostError`.
+        """
+        self._serving()
+        steps = _Steps()
+        started = time.monotonic()
+        if not self._write_mutex.acquire(timeout=max(deadline_seconds, 0.0)):
+            raise LeaseHeldError(self._lease_name, holder=self._holder)
+        try:
+            steps["mutex"] = time.monotonic() - started
+            self._serving()
+            with ExitStack() as lease_held:
+                with steps.time("lease"):
+                    remaining = started + deadline_seconds - time.monotonic()
+                    lease = lease_held.enter_context(
+                        leases.held(
+                            self._lease_name,
+                            self._holder,
+                            wait_seconds=max(remaining, 0.0),
+                            **self._lease_timings,
+                        )
+                    )
+                write = self._begin(lease, operation_id, steps)
+                try:
+                    with steps.time("transaction"):
+                        yield write
+                except BaseException:
+                    self._discard(write)
+                    raise
+                self._finish(write, steps)
+                with steps.time("release"):
+                    lease_held.close()
+        finally:
+            self._write_mutex.release()
+            steps["total"] = time.monotonic() - started
+
+    def catch_up(self) -> Head:
+        """Serve the history's head if it is newer than the generation
+        served; returns the generation served afterwards.
+
+        What the head check does every ``follow_seconds``. Raises what
+        :meth:`Installer.install
+        <auto_ontology.store.installer.Installer.install>` raises, and leaves
+        what is served as it was then.
+        """
+        return self._advance(history.head(self._lineage.store)).head
+
+    def _serving(self) -> _Snapshot:
+        current = self._current
+        if current is None:
+            raise _stopped()
+        return current
+
+    def _follow(self) -> None:
+        failing = False
+        while not self._stopping.wait(self._follow_seconds):
+            try:
+                self.catch_up()
+            except Exception:
+                # The first of a run of failures: a database that is away
+                # fails every check until it is back.
+                if not failing:
+                    logger.exception(
+                        "The head check of the %s store failed; it goes on every %s s",
+                        self._lineage.store,
+                        self._follow_seconds,
+                    )
+                failing = True
+            else:
+                if failing:
+                    logger.info(
+                        "The head check of the %s store works again",
+                        self._lineage.store,
+                    )
+                failing = False
+
+    def _advance(self, head: Head) -> _Snapshot:
+        """Serve ``head`` unless what is served is at least as new; returns
+        the snapshot served."""
+        with self._advancing:
+            current = self._serving()
+            if head.position <= current.head.position:
+                return current
+            return self._serve(self._installer.install(head))
+
+    def _serve(self, installed: Installed) -> _Snapshot:
+        """Open ``installed``, which is newer than what is served, and make it
+        the generation new requests read. The caller holds ``_advancing``."""
+        snapshot = _Snapshot(installed, self._reader_count, self._name)
+        with self._lock:
+            previous, self._current = self._current, snapshot
+            self._snapshots[snapshot.head.id] = snapshot
+            idle = previous.pins == 0
+            if idle:
+                del self._snapshots[previous.head.id]
+        if idle:
+            self._retire(previous)
+        return snapshot
+
+    def _unpin(self, snapshot: _Snapshot) -> None:
+        with self._lock:
+            snapshot.pins -= 1
+            # Not in _snapshots any more: stop() closed it. A service started
+            # again has another snapshot there, of the same id if the head
+            # did not move.
+            idle = (
+                snapshot.pins == 0
+                and snapshot is not self._current
+                and self._snapshots.get(snapshot.head.id) is snapshot
+            )
+            if idle:
+                del self._snapshots[snapshot.head.id]
+        if idle:
+            self._retire(snapshot)
+
+    def _retire(self, snapshot: _Snapshot) -> None:
+        """Close a generation nothing reads any more, and delete the installed
+        generations that are neither open nor the newest."""
+        snapshot.close()
+        _trim()
+        with self._lock:
+            still_open = list(self._snapshots)
+        try:
+            self._installer.prune(still_open)
+        except OSError:
+            logger.warning(
+                "Could not delete installed generations that are no longer read",
+                exc_info=True,
+            )
+
+    def _begin(self, lease: Lease, operation_id: str | None, steps: _Steps) -> Write:
+        store = self._lineage.store
+        with steps.time("bring_up"):
+            head = history.head(store)
+            served = self._advance(head)
+            if served.head.id != head.id:
+                raise HeadMovedError(
+                    f"the head of the {store} store is generation "
+                    f"{head.generation} ({head.id}), behind generation "
+                    f"{served.head.generation} ({served.head.id}) that this "
+                    "process serves: the history was taken back"
+                )
+        # Everything there: also what a killed process left behind.
+        shutil.rmtree(self._candidates, ignore_errors=True)
+        candidate = self._candidates / new_checkpoint_id()
+        write = Write(self._writer, head, candidate, lease, operation_id, steps)
+        try:
+            with steps.time("copy"):
+                copy_tree(served.installed.path, candidate)
+                verify_copy(self._lineage, head, candidate)
+            with steps.time("open"):
+                self._writer.submit(write._open).result()
+        except BaseException:
+            self._discard(write)
+            raise
+        return write
+
+    def _finish(self, write: Write, steps: _Steps) -> None:
+        try:
+            with steps.time("commit_close"):
+                counts = self._writer.submit(write._commit_and_close).result()
+            if counts is None:
+                return
+            # Before the publish opens the upload it verifies.
+            _trim()
+            with self._advancing:
+                with steps.time("publish"):
+                    write.head = publish(
+                        self._lineage,
+                        write._lease,
+                        write._candidate,
+                        write.base,
+                        operation_id=write.operation_id,
+                        counts=counts,
+                        scratch=self._candidates,
+                    )
+                self._serve_published(write, steps)
+        finally:
+            self._discard(write)
+
+    def _serve_published(self, write: Write, steps: _Steps) -> None:
+        try:
+            with steps.time("install"):
+                installed = self._installer.install_local(write.head, write._candidate)
+            with steps.time("swap"):
+                self._serve(installed)
+        except Exception:
+            logger.exception(
+                "Generation %s of the %s store is accepted and not served "
+                "yet; the head check installs it",
+                write.head.generation,
+                self._lineage.store,
+            )
+
+    def _discard(self, write: Write) -> None:
+        """Close the write's candidate if it is open, and delete it if it is
+        still there."""
+        self._writer.submit(write._close).exception()
+        shutil.rmtree(write._candidate, ignore_errors=True)
+        # Also for the handle a publish verified its upload with.
+        _trim()

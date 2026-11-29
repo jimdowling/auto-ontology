@@ -16,6 +16,7 @@ from pathlib import Path
 import pytest
 
 from auto_ontology.store import history, manifest
+from auto_ontology.store.checkout import checkout
 from auto_ontology.store.errors import (
     CheckpointCorruptError,
     NotInitialisedError,
@@ -205,3 +206,77 @@ def test_a_generation_of_another_graph_model_is_not_installed(
     assert installer.current() is None
     assert _accepted(tmp_path / "app") == []
     assert list((tmp_path / "app" / "staging").iterdir()) == []
+
+
+def _candidate(lineage: Lineage, target: Path) -> Head:
+    """What a publisher holds right after its acceptance: the closed store of
+    the head with its publication manifest, on local disk."""
+    return checkout(lineage, target).head
+
+
+def test_the_publisher_installs_its_candidate_by_rename_without_a_download(
+    started: Lineage, tmp_path: Path
+) -> None:
+    _publish(started, tmp_path / "w", "orders")
+    head = _candidate(started, tmp_path / "candidate")
+    counting = support.Hooked(LocalFileStore(_root(started)), "fetch")
+    installer = Installer(
+        support.lineage_at(_root(started), counting), tmp_path / "app"
+    )
+
+    installed = installer.install_local(head, tmp_path / "candidate")
+
+    assert installed.path == tmp_path / "app" / "accepted" / head.id
+    assert installed.position == head.position
+    assert not (tmp_path / "candidate").exists()
+    assert counting.calls == []
+    manifest.verify(installed.path, head.manifest_digest)
+    assert support.tables(installed.path) == ["orders"]
+    # The head check finds it installed, and downloads nothing either.
+    assert installer.install() == installed
+    assert counting.calls == []
+
+
+def test_a_candidate_that_is_not_what_was_accepted_is_not_installed(
+    started: Lineage, tmp_path: Path
+) -> None:
+    first = _publish(started, tmp_path / "w", "first")
+    installer = Installer(started, tmp_path / "app")
+    installer.install(first)
+    _publish(started, tmp_path / "w", "second")
+    candidate = tmp_path / "candidate"
+    head = _candidate(started, candidate)
+
+    another_digest = dataclasses.replace(head, manifest_digest="0" * 64)
+    with pytest.raises(CheckpointCorruptError):
+        installer.install_local(another_digest, candidate)
+    [shard] = (candidate / "nodes").iterdir()
+    shard.write_bytes(shard.read_bytes()[::-1])
+    with pytest.raises(CheckpointCorruptError):
+        installer.install_local(head, candidate)
+    older_build = Installer(
+        dataclasses.replace(started, model=started.model - 1), tmp_path / "app"
+    )
+    shard.write_bytes(shard.read_bytes()[::-1])
+    with pytest.raises(UnknownCheckpointError):
+        older_build.install_local(head, candidate)
+
+    assert candidate.is_dir()
+    assert installer.current().checkpoint_id == first.id
+    assert _accepted(tmp_path / "app") == [first.id]
+
+
+def test_a_candidate_older_than_what_is_installed_is_left_where_it_is(
+    started: Lineage, tmp_path: Path
+) -> None:
+    _publish(started, tmp_path / "w", "first")
+    older = _candidate(started, tmp_path / "candidate")
+    newer = _publish(started, tmp_path / "w", "second")
+    installer = Installer(started, tmp_path / "app")
+    installer.install(newer)
+
+    served = installer.install_local(older, tmp_path / "candidate")
+
+    assert served.checkpoint_id == newer.id
+    assert (tmp_path / "candidate").is_dir()
+    assert _accepted(tmp_path / "app") == [newer.id]

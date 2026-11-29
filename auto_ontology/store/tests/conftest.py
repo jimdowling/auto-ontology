@@ -12,11 +12,17 @@ them fails: a suite that skipped is not a suite that passed.
 from __future__ import annotations
 
 import os
+from collections.abc import Iterator
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 import pytest
+import relate
 
 from auto_ontology.store.tests import support
+
+if TYPE_CHECKING:
+    from auto_ontology.store.serving import GraphService
 
 _HERE = Path(__file__).parent
 _DATABASE = bool(os.environ.get("MYSQL_USER"))
@@ -84,3 +90,29 @@ def started(lineage: support.Lineage, tmp_path: Path) -> support.Lineage:
     head = first_start(lineage, tmp_path / "first", support.schema, **support.QUICK)
     assert head.generation == 1
     return lineage
+
+
+@pytest.fixture
+def opened(monkeypatch: pytest.MonkeyPatch) -> support.Opened:
+    """Every relate connection the test opens from here on."""
+    connections: support.Opened = []
+    connect = relate.connect
+
+    def recording(database: str, *args: Any, **kwargs: Any) -> relate.Connection:
+        connection = connect(database, *args, **kwargs)
+        read_only = kwargs.get("read_only", False)
+        connections.append((Path(database).name, read_only, connection))
+        return connection
+
+    monkeypatch.setattr(relate, "connect", recording)
+    return connections
+
+
+@pytest.fixture
+def service(
+    started: support.Lineage, tmp_path: Path, opened: support.Opened
+) -> Iterator[GraphService]:
+    """The app's graph service on ``started``, running under
+    ``tmp_path / "app"`` with the head check off."""
+    with support.service_at(started, tmp_path / "app") as running:
+        yield running

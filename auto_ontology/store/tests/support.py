@@ -9,12 +9,15 @@ from __future__ import annotations
 import time
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import relate
 
 from auto_ontology.store.files import FileStore, LocalFileStore
 from auto_ontology.store.lineage import Lineage
+
+if TYPE_CHECKING:
+    from auto_ontology.store.serving import GraphService
 
 SYSTEM = "sales-ontology"
 MODEL = 1
@@ -23,6 +26,12 @@ MODEL = 1
 QUICK = {"poll_seconds": 0.05}
 #: A lease that is not renewed and expires soon: its holder has "stalled".
 STALLED = {"ttl_seconds": 2.0, "renew_seconds": 3600.0, "poll_seconds": 0.05}
+#: A head check that never comes round in a test.
+NO_HEAD_CHECK = 3600.0
+
+#: Connections as the ``opened`` fixture records them: (directory name,
+#: read-only, connection).
+Opened = list[tuple[str, bool, relate.Connection]]
 
 
 def lineage_at(
@@ -31,6 +40,16 @@ def lineage_at(
     return Lineage(
         system=system, store="graph", files=files or LocalFileStore(root), model=MODEL
     )
+
+
+def service_at(lineage: Lineage, base: Path, **options: Any) -> GraphService:
+    """The app's graph service as the tests run it, not started: held as
+    ``app``, and with no head check unless ``follow_seconds`` says so."""
+    # Here, not at the top: the helper processes import this module too.
+    from auto_ontology.store.serving import GraphService
+
+    settings = {"follow_seconds": NO_HEAD_CHECK, **QUICK, **options}
+    return GraphService(lineage, base, holder="app", **settings)
 
 
 def schema(db: relate.Connection) -> None:

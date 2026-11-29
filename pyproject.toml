@@ -62,7 +62,7 @@ dependencies = [
     # The PostgreSQL source connector (connectors/postgres.py); the store is RonDB.
     "psycopg[binary]>=3.3.4",
     "psycopg-pool>=3.3.1",
-    "relate-db>=1.4.0,<2",
+    "relate-db==1.4.0",
     "regex>=2026.7.19",
     "google-cloud-bigquery>=3.30.0",
 ]

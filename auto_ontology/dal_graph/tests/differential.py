@@ -483,8 +483,14 @@ class RondbOverlay:
         )
 
 
-def clean_rondb(statements: set[str], tags: Sequence[str] = ()) -> None:
-    """Delete what a run of the scenario leaves on RonDB, by name and text."""
+def clean_rondb(
+    statements: set[str], tags: Sequence[str] = (), *, pii: bool = False
+) -> None:
+    """Delete what a run of the scenario leaves on RonDB, by name and text.
+
+    With *pii* the ``PII`` tag goes too: it is created on demand, so one left
+    by another test would be on the RonDB side only and differ from step 1.
+    """
     from sqlalchemy import delete
 
     from auto_ontology.dal import schema as s
@@ -509,7 +515,7 @@ def clean_rondb(statements: set[str], tags: Sequence[str] = ()) -> None:
         store().query_write(delete(table).where(table.c.name.in_(OVERLAY_NAMES[kind])))
     store().query_write(
         delete(s.tag).where(
-            s.tag.c.name.in_([n for n in OVERLAY_NAMES["Tag"] if n != "PII"])
+            s.tag.c.name.in_([n for n in OVERLAY_NAMES["Tag"] if pii or n != "PII"])
         )
     )
     if tags:

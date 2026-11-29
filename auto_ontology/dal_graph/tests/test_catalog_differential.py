@@ -117,7 +117,7 @@ def test_the_catalog_group_answers_alike_on_rondb_and_relate(
 
     clock = Clock()
     rondb, graph = differential.rondb(), differential.relate()
-    differential.clean_rondb(scenario.STATEMENTS)
+    differential.clean_rondb(scenario.STATEMENTS, pii=True)
     runs = [Run(rondb, clock), Run(graph, clock)]
     differences: list[str] = []
     try:

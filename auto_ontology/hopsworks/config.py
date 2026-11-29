@@ -57,6 +57,13 @@ class OntologyConfig:
     pii_detection: bool = False
     distinct_value_probing: bool = True
     semantic_compilation: bool = True
+    #: Source tables become external feature groups, which then own their
+    #: descriptions.
+    mount_tables: bool = False
+    #: The cluster's Platform Intelligence model names and describes the
+    #: features of a table when it is mounted. It is sent a preview of the
+    #: table's rows.
+    describe_tables: bool = False
 
 
 class ConfigError(ValueError):
@@ -123,6 +130,10 @@ def parse(document: dict[str, Any]) -> OntologyConfig:
             raise ConfigError(
                 f"embedding.request {embedding['request']!r} is not v1-prefix or v2-embed"
             )
+        mount_tables = bool(document.get("mount_tables", False))
+        describe_tables = bool(document.get("describe_tables", False))
+        if describe_tables and not mount_tables:
+            raise ConfigError("describe_tables needs mount_tables")
         return OntologyConfig(
             name=document["name"],
             app=document["app"],
@@ -154,6 +165,8 @@ def parse(document: dict[str, Any]) -> OntologyConfig:
             pii_detection=bool(document.get("pii_detection", False)),
             distinct_value_probing=bool(document.get("distinct_value_probing", True)),
             semantic_compilation=bool(document.get("semantic_compilation", True)),
+            mount_tables=mount_tables,
+            describe_tables=describe_tables,
         )
     except KeyError as missing:
         raise ConfigError(f"ontology.yaml is missing {missing}") from None

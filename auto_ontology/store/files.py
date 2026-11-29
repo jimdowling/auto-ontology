@@ -21,8 +21,8 @@ from __future__ import annotations
 
 import os
 import shutil
-from collections.abc import Iterator
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Collection, Iterator
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from pathlib import Path, PurePosixPath
 from typing import Any, Protocol
 
@@ -32,8 +32,9 @@ CHECKPOINT_PREFIX = "checkpoint-"
 UPLOAD_PREFIX = ".tmp-"
 
 _LIST_PAGE = 1000
-#: Files of one checkpoint downloaded at a time. Each costs the dataset API
-#: three requests, which one after the other are most of a publish's time.
+#: Requests to the dataset API made at a time for one checkpoint. A file
+#: costs two or three and a directory one, which one after the other are most
+#: of a publish's time.
 _DOWNLOADS = 8
 
 
@@ -52,9 +53,17 @@ class FileStore(Protocol):
         """
         ...
 
-    def fetch_independent(self, checkpoint_id: str, target: Path) -> None:
+    def fetch_independent(
+        self, checkpoint_id: str, target: Path, expected: Collection[str] = ()
+    ) -> None:
         """As :meth:`fetch`, through a path that shares nothing with
-        :meth:`upload`'s."""
+        :meth:`upload`'s.
+
+        ``expected`` names the files the caller believes the checkpoint
+        holds, relative to it and with ``/``. It only saves a store asking
+        what each of them is: everything the checkpoint holds is copied,
+        expected or not, and an expected file that is not there is not.
+        """
         ...
 
     def remove(self, checkpoint_id: str) -> None:
@@ -110,7 +119,9 @@ class LocalFileStore:
         target.mkdir(parents=True)
         copy_tree(source, target, skip_vanished=True)
 
-    def fetch_independent(self, checkpoint_id: str, target: Path) -> None:
+    def fetch_independent(
+        self, checkpoint_id: str, target: Path, expected: Collection[str] = ()
+    ) -> None:
         self.fetch(checkpoint_id, target)
 
     def remove(self, checkpoint_id: str) -> None:
@@ -158,13 +169,16 @@ class HopsworksFileStore:
     def fetch(self, checkpoint_id: str, target: Path) -> None:
         self._mount.fetch(checkpoint_id, target)
 
-    def fetch_independent(self, checkpoint_id: str, target: Path) -> None:
+    def fetch_independent(
+        self, checkpoint_id: str, target: Path, expected: Collection[str] = ()
+    ) -> None:
         api = self._dataset_api()
         remote = f"{self._dataset_root}/{CHECKPOINT_PREFIX}{checkpoint_id}"
         if not api.exists(remote):
             raise CheckpointMissingError(f"the dataset API finds no {remote}")
+        target.mkdir(parents=True)
         with ThreadPoolExecutor(_DOWNLOADS, "checkpoint-download") as pool:
-            self._download(api, remote, target, pool)
+            _download(api, remote, target, pool, set(expected))
 
     def remove(self, checkpoint_id: str) -> None:
         self._mount.remove(checkpoint_id)
@@ -172,23 +186,55 @@ class HopsworksFileStore:
     def checkpoint_ids(self) -> list[str]:
         return self._mount.checkpoint_ids()
 
-    def _download(
-        self, api: Any, remote: str, target: Path, pool: ThreadPoolExecutor
-    ) -> None:
-        target.mkdir(parents=True)
 
-        def fetch(entry: str) -> str | None:
-            """Download ``entry`` if it is a file; return it if it is a directory."""
-            if api.get(entry)["attributes"].get("dir"):
-                return entry
-            local = target / PurePosixPath(entry).name
-            api.download(entry, str(local), overwrite=True)
-            return None
+def _download(
+    api: Any, remote: str, target: Path, pool: ThreadPoolExecutor, files: set[str]
+) -> None:
+    """Copy everything under the directory ``remote`` into ``target``.
 
-        # Directories are walked here, on the calling thread: the pool only
-        # ever runs leaf work, so it cannot wait on itself.
-        for directory in filter(None, list(pool.map(fetch, _entries(api, remote)))):
-            self._download(api, directory, target / PurePosixPath(directory).name, pool)
+    Every listing and every download is a task of its own in ``pool``, and
+    what a listing finds is handed out from the calling thread: no task waits
+    for another, so the pool cannot wait on itself. ``files`` are names,
+    relative to ``remote``, known to be files; what else a listing shows is
+    asked for, and a directory among it is listed in turn.
+    """
+    directories = {
+        parent.as_posix()
+        for name in files
+        for parent in PurePosixPath(name).parents
+        if parent.as_posix() != "."
+    }
+
+    def listed(directory: str, relative: str) -> tuple[str, list[str]]:
+        return relative, list(_entries(api, directory))
+
+    def downloaded(entry: str, relative: str) -> None:
+        api.download(entry, str(target / relative), overwrite=True)
+
+    def asked(entry: str, relative: str) -> tuple[str, list[str]] | None:
+        if api.get(entry)["attributes"].get("dir"):
+            return listed(entry, relative)
+        return downloaded(entry, relative)
+
+    pending: set[Future[tuple[str, list[str]] | None]] = {
+        pool.submit(listed, remote, "")
+    }
+    while pending:
+        done, pending = wait(pending, return_when=FIRST_COMPLETED)
+        for finished in done:
+            found = finished.result()
+            if found is None:
+                continue
+            relative, entries = found
+            (target / relative).mkdir(parents=True, exist_ok=True)
+            for entry in entries:
+                name = (PurePosixPath(relative) / PurePosixPath(entry).name).as_posix()
+                if name in files:
+                    pending.add(pool.submit(downloaded, entry, name))
+                elif name in directories:
+                    pending.add(pool.submit(listed, entry, name))
+                else:
+                    pending.add(pool.submit(asked, entry, name))
 
 
 def _entries(api: Any, remote: str) -> Iterator[str]:

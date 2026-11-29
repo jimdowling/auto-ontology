@@ -31,8 +31,8 @@ logger = logging.getLogger(__name__)
 def _verify_upload(
     lineage: Lineage,
     checkpoint_id: str,
+    document: manifest.Manifest,
     digest: str,
-    counts: Counts,
     scratch: Path | None,
 ) -> None:
     if scratch is not None:
@@ -40,7 +40,8 @@ def _verify_upload(
     work = Path(tempfile.mkdtemp(prefix="verify-", dir=scratch))
     try:
         download = work / "checkpoint"
-        lineage.files.fetch_independent(checkpoint_id, download)
+        expected = [manifest.MANIFEST_NAME, *(entry.name for entry in document.files)]
+        lineage.files.fetch_independent(checkpoint_id, download, expected)
         manifest.verify(download, digest)
         try:
             found = manifest.count(download)
@@ -48,10 +49,10 @@ def _verify_upload(
             raise CheckpointCorruptError(
                 f"the upload of checkpoint {checkpoint_id} does not open: {exc}"
             ) from exc
-        if found != counts:
+        if found != document.counts:
             raise CheckpointCorruptError(
                 f"the upload of checkpoint {checkpoint_id} holds {found}, "
-                f"its manifest says {counts}"
+                f"its manifest says {document.counts}"
             )
     finally:
         shutil.rmtree(work, ignore_errors=True)
@@ -153,7 +154,7 @@ def publish(
         )
         digest = manifest.write(candidate, document)
         lineage.files.upload(candidate, checkpoint_id)
-        _verify_upload(lineage, checkpoint_id, digest, counts, scratch)
+        _verify_upload(lineage, checkpoint_id, document, digest, scratch)
     except BaseException:
         _withdraw(lineage, lease, checkpoint_id)
         raise

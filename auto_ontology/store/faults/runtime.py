@@ -213,9 +213,11 @@ class Instrumented:
             self.inner.fetch(checkpoint_id, target)
         self._run.reach("fetched", checkpoint_id)
 
-    def fetch_independent(self, checkpoint_id: str, target: Path) -> None:
+    def fetch_independent(
+        self, checkpoint_id: str, target: Path, expected: Collection[str] = ()
+    ) -> None:
         with self._run.steps.time("publish.verify.fetch"):
-            self.inner.fetch_independent(checkpoint_id, target)
+            self.inner.fetch_independent(checkpoint_id, target, expected)
 
     def remove(self, checkpoint_id: str) -> None:
         self.inner.remove(checkpoint_id)

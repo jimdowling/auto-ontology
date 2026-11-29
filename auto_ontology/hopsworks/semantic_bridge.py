@@ -570,6 +570,28 @@ def saved_query(suggestion: Suggestion) -> dict[str, Any]:
     }
 
 
+def unanswerable(project: Any, suggestion: Suggestion) -> str | None:
+    """Why the semantic project ``project`` of the ``hopsworks`` client cannot
+    answer ``suggestion``, or ``None`` when it answers with rows.
+
+    The question is run as the caller, on the project's current build and
+    with at most ten rows asked for, so it need not be a saved query yet. A
+    suggestion is worth keeping only if this returns ``None``.
+    """
+    try:
+        rows = project.query(
+            metrics=list(suggestion.metrics),
+            group_by=list(suggestion.group_by) or None,
+            where=list(suggestion.where) or None,
+            order_by=list(suggestion.order_by) or None,
+            limit=min(suggestion.limit or 10, 10),
+            dataframe_type="python",
+        )
+    except Exception as exc:
+        return f"the semantic layer refused it: {exc}"
+    return None if rows else "it returns no rows"
+
+
 def project_name(slug: str) -> str:
     """The semantic project of the ontology system ``slug``: its name as the
     semantic layer accepts one."""

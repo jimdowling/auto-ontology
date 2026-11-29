@@ -30,6 +30,7 @@ from auto_ontology.hopsworks.semantic_bridge import (
     project_name,
     publish,
     saved_query,
+    unanswerable,
 )
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -492,3 +493,46 @@ def test_a_certified_question_keeps_its_wording_within_the_label_limit() -> None
 
     long = saved_query(Suggestion("long", "why " * 100, ("order_count",)))
     assert len(long["label"]) <= 255 and long["label"].endswith(" (suggested)")
+
+
+class FakeAnswers:
+    def __init__(self, answer: Any) -> None:
+        self._answer = answer
+        self.asked: list[dict[str, Any]] = []
+
+    def query(self, **request: Any) -> list[dict[str, Any]]:
+        self.asked.append(request)
+        if isinstance(self._answer, Exception):
+            raise self._answer
+        return self._answer
+
+
+def test_a_suggestion_is_kept_only_if_the_semantic_layer_answers_it_with_rows() -> None:
+    suggestion = Suggestion(
+        "revenue_by_country",
+        "Which countries bring in the most revenue?",
+        ("total_revenue",),
+        group_by=("customer__country",),
+        order_by=("-total_revenue",),
+        limit=500,
+    )
+    answered = FakeAnswers([{"customer__country": "SE", "total_revenue": 10}])
+
+    assert unanswerable(answered, suggestion) is None
+    assert answered.asked == [
+        {
+            "metrics": ["total_revenue"],
+            "group_by": ["customer__country"],
+            "where": None,
+            "order_by": ["-total_revenue"],
+            "limit": 10,
+            "dataframe_type": "python",
+        }
+    ]
+    assert unanswerable(FakeAnswers([]), suggestion) == "it returns no rows"
+    refused = unanswerable(
+        FakeAnswers(RuntimeError("'customer__country' is not available")), suggestion
+    )
+    assert refused == (
+        "the semantic layer refused it: 'customer__country' is not available"
+    )

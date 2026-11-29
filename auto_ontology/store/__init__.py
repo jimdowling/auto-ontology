@@ -18,6 +18,8 @@ anything in the store root:
   writer     the writer context: lease, disposable candidate, owner thread
   garbage    retention, and deletion in two steps
   installer  accepted generations on a reader's disk
+  serving    the app's graph service: reads from the accepted snapshot, each
+             write a candidate published and installed
   restore    an old checkpoint published again, as a new epoch, and the
              generations whose checkpoint is gone marked lost
   faults     the fault scenarios of all of the above, run as cooperating

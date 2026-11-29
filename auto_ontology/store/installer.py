@@ -10,7 +10,9 @@ the pod open it read-only. A generation gets there one way only, whoever asks:
 copied and verified under ``<base>/staging``, then renamed into place, once
 per id. Every staged copy has a name of its own, and an installer that starts
 removes only what a killed process left there long ago, so several processes
-of the pod can install side by side.
+of the pod can install side by side. The publisher of a generation holds its
+copy already, the closed candidate, and has it verified and renamed into place
+the same way, without the download (:meth:`Installer.install_local`).
 """
 
 from __future__ import annotations
@@ -25,7 +27,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from auto_ontology.store import history, manifest
-from auto_ontology.store.checkout import fetch_known
+from auto_ontology.store.checkout import fetch_known, verify_copy
 from auto_ontology.store.errors import CheckpointError, NotInitialisedError
 from auto_ontology.store.history import Head
 from auto_ontology.store.lineage import Lineage, new_checkpoint_id
@@ -103,6 +105,37 @@ class Installer:
             except OSError:
                 # Another process of the pod renamed the same id into place first.
                 shutil.rmtree(stage, ignore_errors=True)
+                if not target.is_dir():
+                    raise
+            return Installed(target, head.id, head.epoch, head.generation)
+
+    def install_local(self, head: Head, source: Path) -> Installed:
+        """Install the closed store in ``source``, which was just accepted as
+        ``head``, by renaming it into place; returns the generation to serve.
+
+        For the publisher of ``head``: ``source`` is its candidate, with the
+        manifest the publish wrote, and has to be on the file system of
+        ``base``. It is verified against the digest the history accepted, as a
+        download is, and nothing is fetched. ``source`` is left where it is
+        when a generation at least as new is installed already, which is then
+        returned, and when this raises.
+
+        Raises a :class:`~auto_ontology.store.errors.CheckpointError` when
+        ``source`` is not what was accepted,
+        :class:`~auto_ontology.store.errors.UnknownCheckpointError` as
+        :meth:`install` does, and ``OSError`` when the rename fails.
+        """
+        with self._lock:
+            newest = self.current()
+            if newest is not None and newest.position >= head.position:
+                return newest
+            document = verify_copy(self._lineage, head, source)
+            manifest.check_known(document, self._lineage.model)
+            target = self._accepted / head.id
+            try:
+                os.rename(source, target)
+            except OSError:
+                # Another process of the pod installed the same id first.
                 if not target.is_dir():
                     raise
             return Installed(target, head.id, head.epoch, head.generation)

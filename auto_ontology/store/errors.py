@@ -110,3 +110,8 @@ class ForeignCheckpointError(StoreError):
 
 class CandidateDiscardedError(StoreError):
     """The writer has no candidate: a publish failed, or the context is closed."""
+
+
+class ServiceStoppedError(StoreError):
+    """The graph service is not running, or the generation asked for was
+    closed because the request that pinned it has ended."""

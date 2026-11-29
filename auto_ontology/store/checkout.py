@@ -41,26 +41,34 @@ class Checkout:
     manifest: manifest.Manifest
 
 
+def verify_copy(lineage: Lineage, head: Head, directory: Path) -> manifest.Manifest:
+    """Check that ``directory`` holds exactly the checkpoint ``head`` names.
+
+    Raises a :class:`~auto_ontology.store.errors.CheckpointError` saying
+    whether the copy is missing, incomplete or corrupt. ``directory`` is left
+    as it is.
+    """
+    document = manifest.verify(directory, head.manifest_digest)
+    described = (document.system, document.store, document.checkpoint_id)
+    if described != (lineage.system, lineage.store, head.id):
+        raise CheckpointCorruptError(
+            f"the manifest of checkpoint {head.id} describes {described}"
+        )
+    return document
+
+
 def fetch_verified(lineage: Lineage, head: Head, target: Path) -> manifest.Manifest:
     """Copy the checkpoint ``head`` names into ``target`` and verify it.
 
-    ``target`` must not exist. Raises a
-    :class:`~auto_ontology.store.errors.CheckpointError` saying whether the
-    copy is missing, incomplete or corrupt, and leaves no ``target`` behind
-    then.
+    ``target`` must not exist. Raises as :func:`verify_copy` does, and leaves
+    no ``target`` behind then.
     """
     try:
         lineage.files.fetch(head.id, target)
-        document = manifest.verify(target, head.manifest_digest)
-        described = (document.system, document.store, document.checkpoint_id)
-        if described != (lineage.system, lineage.store, head.id):
-            raise CheckpointCorruptError(
-                f"the manifest of checkpoint {head.id} describes {described}"
-            )
+        return verify_copy(lineage, head, target)
     except BaseException:
         shutil.rmtree(target, ignore_errors=True)
         raise
-    return document
 
 
 def fetch_known(lineage: Lineage, head: Head, target: Path) -> manifest.Manifest:

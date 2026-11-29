@@ -77,8 +77,8 @@ def _settle(future: Future[Any], work: Callable[[], Any]) -> None:
         future.set_exception(exc)
 
 
-def _closed() -> None:
-    raise CandidateDiscardedError("the writer is closed")
+def _writer_closed() -> BaseException:
+    return CandidateDiscardedError("the writer is closed")
 
 
 class OwnerThread:
@@ -87,10 +87,14 @@ class OwnerThread:
     A hold reserves the thread: from :meth:`take_hold` to :meth:`drop_hold`
     only work submitted with that hold runs, and the rest waits its turn. Work
     submitted from the owner thread itself runs at once, as part of the item
-    that submitted it.
+    that submitted it. ``stopped`` makes the error that work submitted to a
+    stopped thread fails with.
     """
 
-    def __init__(self, name: str) -> None:
+    def __init__(
+        self, name: str, stopped: Callable[[], BaseException] = _writer_closed
+    ) -> None:
+        self._refused = stopped
         self._items: queue.SimpleQueue[_Item | None] = queue.SimpleQueue()
         self._parked: deque[_Item] = deque()
         self._hold: object | None = None
@@ -104,7 +108,8 @@ class OwnerThread:
 
     def submit(self, work: Callable[[], T], hold: object | None = None) -> Future[T]:
         """Queue ``work``; the future carries its result or what it raised,
-        :class:`CandidateDiscardedError` when the thread was stopped first."""
+        by default :class:`CandidateDiscardedError` when the thread was
+        stopped first."""
         future: Future[T] = Future()
         if self.is_current():
             _settle(future, work)
@@ -113,7 +118,7 @@ class OwnerThread:
             if not self._stopped:
                 self._items.put(_Item(work, future, hold))
                 return future
-        _settle(future, _closed)
+        _settle(future, self._refuse)
         return future
 
     def take_hold(self) -> object | None:
@@ -141,6 +146,9 @@ class OwnerThread:
         if not self.is_current():
             self._thread.join()
 
+    def _refuse(self) -> None:
+        raise self._refused()
+
     def _set_hold(self, hold: object | None) -> None:
         self._hold = hold
 
@@ -157,7 +165,7 @@ class OwnerThread:
         while (item := self._next()) is not None:
             _settle(item.future, item.work)
         for item in self._parked:
-            _settle(item.future, _closed)
+            _settle(item.future, self._refuse)
 
 
 class Writer:

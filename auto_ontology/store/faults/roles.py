@@ -51,7 +51,7 @@ from auto_ontology.store.faults.runtime import (
     tables_in,
 )
 from auto_ontology.store.files import CHECKPOINT_PREFIX, UPLOAD_PREFIX
-from auto_ontology.store.history import ABANDONED, ACCEPTED, RETIRED, UPLOADING
+from auto_ontology.store.history import ABANDONED, ACCEPTED, LOST, RETIRED, UPLOADING
 from auto_ontology.store.installer import Installer
 from auto_ontology.store.lineage import new_checkpoint_id
 from auto_ontology.store.restore import restore
@@ -845,8 +845,7 @@ def _after_the_restores(run: Run) -> None:
     )
 
 
-# A restore after the head's directory was lost. Fails until the library marks
-# lost generations: see the scenario's gap in plan.py.
+# A restore after the head's directory was lost.
 
 
 @role("restore-lost", "restorer")
@@ -854,7 +853,8 @@ def _restorer_after_a_loss(run: Run) -> None:
     """Expected: with the head's directory gone from the store root, as when
     HopsFS was restored to an earlier time than RonDB, a restore from a copy of
     an earlier checkpoint directory makes a head again, in a new epoch, and
-    the generation whose directory is gone is no longer called accepted."""
+    the history calls the generation whose directory is gone lost, and no
+    other."""
     run.setup()
     with run.writer() as context:
         kept = run.write(context, 1)
@@ -879,9 +879,14 @@ def _restorer_after_a_loss(run: Run) -> None:
     run.outcome.update(restored=head.id, lost=lost.id)
     state = history.state(lost.id)
     check(
-        state != ACCEPTED,
+        state == LOST,
         f"the directory of generation {lost.generation} is gone and the history "
         f"still calls it {state}",
+    )
+    states = {row["id"]: row["state"] for row in history.rows(STORE)}
+    check(
+        {state for found, state in states.items() if found != lost.id} == {ACCEPTED},
+        f"the restore left the states {sorted(states.values())}",
     )
 
 

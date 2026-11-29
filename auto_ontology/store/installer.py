@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from auto_ontology.store import history, manifest
-from auto_ontology.store.checkout import fetch_verified
+from auto_ontology.store.checkout import fetch_known
 from auto_ontology.store.errors import CheckpointError, NotInitialisedError
 from auto_ontology.store.history import Head
 from auto_ontology.store.lineage import Lineage, new_checkpoint_id
@@ -77,9 +77,12 @@ class Installer:
         installed over a newer, so a slow copy cannot take a reader back.
         Concurrent calls for one id copy it once.
 
-        Raises :class:`NotInitialisedError` at generation 0, and a
+        Raises :class:`NotInitialisedError` at generation 0, a
         :class:`~auto_ontology.store.errors.CheckpointError` when the copy does
-        not verify, which leaves what is installed as it was.
+        not verify, and
+        :class:`~auto_ontology.store.errors.UnknownCheckpointError` when this
+        build does not know how to read it. Each leaves what is installed as
+        it was.
         """
         if head is None:
             head = history.head(self._lineage.store)
@@ -94,7 +97,7 @@ class Installer:
                 return newest
             target = self._accepted / head.id
             stage = self._staging / f"{head.id}-{new_checkpoint_id()}"
-            fetch_verified(self._lineage, head, stage)
+            fetch_known(self._lineage, head, stage)
             try:
                 os.rename(stage, target)
             except OSError:

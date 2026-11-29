@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import shutil
 from datetime import timedelta
@@ -22,11 +23,14 @@ from auto_ontology.store.errors import (
     CheckpointMissingError,
     ForeignCheckpointError,
     LeaseHeldError,
+    LeaseLostError,
+    UnknownCheckpointError,
 )
 from auto_ontology.store.files import CHECKPOINT_PREFIX, LocalFileStore
 from auto_ontology.store.history import Head
 from auto_ontology.store.lineage import Lineage
-from auto_ontology.store.restore import restore
+from auto_ontology.store import lease as leases
+from auto_ontology.store.restore import mark_lost, restore
 from auto_ontology.store.tests import support
 from auto_ontology.store.writer import writer
 
@@ -238,3 +242,88 @@ def test_an_interrupted_restore_leaves_the_head_and_can_be_repeated(
 
     restored = restore(started, good.id, tmp_path / "restore", **support.QUICK)
     assert restored.position == (1, bad.generation + 1)
+
+
+def test_a_restore_marks_the_generations_whose_checkpoint_is_gone_as_lost(
+    started: Lineage, tmp_path: Path
+) -> None:
+    first = history.head("graph")
+    kept = _publish(started, tmp_path / "w", "kept")
+    cut = _publish(started, tmp_path / "w", "cut-short")
+    gone = _publish(started, tmp_path / "w", "gone")
+    backup = tmp_path / "backup"
+    shutil.copytree(_directory(started, kept), backup)
+    # HopsFS went back to an earlier time than RonDB: the head's directory is
+    # not there, and of the generation before it only a part.
+    shutil.rmtree(_directory(started, gone))
+    [shard] = (_directory(started, cut) / "nodes").iterdir()
+    shard.unlink()
+
+    restored = restore(started, backup, tmp_path / "restore", **support.QUICK)
+
+    assert history.head("graph") == restored
+    assert restored.position == (1, gone.generation + 1)
+    states = {row["id"]: row["state"] for row in history.rows("graph")}
+    assert states == {
+        history.generation_zero_id("graph"): history.ACCEPTED,
+        first.id: history.ACCEPTED,
+        kept.id: history.ACCEPTED,
+        cut.id: history.LOST,
+        gone.id: history.LOST,
+        restored.id: history.ACCEPTED,
+    }
+    assert list((tmp_path / "restore" / "restore").iterdir()) == []
+    # What is left of a lost generation is nobody's to delete, and a lost
+    # generation is no input for a restore until its directory is whole.
+    assert garbage.sweep(started) == garbage.Swept((), ())
+    assert _directory(started, cut).is_dir()
+    with pytest.raises(CheckpointMissingError):
+        restore(started, gone.id, tmp_path / "restore", **support.QUICK)
+    after = _publish(started, tmp_path / "w", "later")
+    assert after.position == (1, restored.generation + 1)
+    assert support.tables(checkout(started, tmp_path / "copy").path) == [
+        "kept",
+        "later",
+    ]
+
+
+def test_a_restore_stands_when_marking_the_lost_generations_fails(
+    started: Lineage, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    good = _publish(started, tmp_path / "w", "good")
+    gone = _publish(started, tmp_path / "w", "gone")
+    shutil.rmtree(_directory(started, gone))
+    mark = history.mark_lost
+
+    def fail(*args: object, **kwargs: object) -> tuple[str, ...]:
+        raise LeaseLostError("the lease ran out during the audit")
+
+    monkeypatch.setattr(history, "mark_lost", fail)
+    restored = restore(started, good.id, tmp_path / "restore", **support.QUICK)
+
+    assert history.head("graph") == restored
+    assert history.state(gone.id) == history.ACCEPTED
+    # Run again, it marks what the restore could not.
+    monkeypatch.setattr(history, "mark_lost", mark)
+    with leases.held(**support.QUICK) as lease:
+        assert mark_lost(started, lease, tmp_path / "audit") == (gone.id,)
+        assert mark_lost(started, lease, tmp_path / "audit") == ()
+    assert history.state(gone.id) == history.LOST
+    assert list((tmp_path / "audit").iterdir()) == []
+
+
+def test_a_checkpoint_of_another_graph_model_is_not_restored(
+    started: Lineage, tmp_path: Path
+) -> None:
+    head = _publish(started, tmp_path / "w", "orders")
+    backup = tmp_path / "backup"
+    shutil.copytree(_directory(started, head), backup)
+    newer_build = dataclasses.replace(started, model=started.model + 1)
+    rows = history.rows("graph")
+
+    for source in (head.id, backup):
+        with pytest.raises(UnknownCheckpointError, match="graph model"):
+            restore(newer_build, source, tmp_path / "restore", **support.QUICK)
+
+    assert history.head("graph") == head
+    assert history.rows("graph") == rows

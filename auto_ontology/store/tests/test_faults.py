@@ -201,7 +201,6 @@ def _passed(scenario: Scenario, driven: Driven, store: str = "local") -> None:
 
 def _run(name: str, tmp_path: Path, prefix: str, pod: Pod | None = None) -> Driven:
     scenario = SCENARIOS[name]
-    assert scenario.gap is None
     driven = drive(scenario, tmp_path, prefix, pod)
     _passed(scenario, driven, "local" if pod is None else "hopsfs")
     return driven
@@ -404,23 +403,16 @@ def test_restores_from_a_history_id_and_from_a_directory(
 
 
 @pytest.mark.database
-@pytest.mark.xfail(
-    strict=True, raises=AssertionError, reason=SCENARIOS["restore-lost"].gap
-)
 def test_a_restore_after_a_loss_says_which_generation_is_lost(
     tmp_path: Path, prefix: str
 ) -> None:
-    scenario = SCENARIOS["restore-lost"]
-    driven = drive(scenario, tmp_path, prefix)
+    driven = _run("restore-lost", tmp_path, prefix)
 
-    restorer = driven.results["restorer"]
-    if "restored" not in restorer["outcome"]:
-        # Not the gap: the restore itself has to work today.
-        raise RuntimeError(f"the restore failed: {restorer['error']}")
-    _passed(scenario, driven)
     by_id = {row["id"]: row for row in driven.outcome("reader")["history"]}
-    assert by_id[driven.outcome("restorer")["lost"]]["state"] != "accepted"
+    assert by_id[driven.outcome("restorer")["lost"]]["state"] == "lost"
+    assert _states(driven).count((3, "lost")) == 1
     assert _tables(driven) == ["restorer-1"]
+    assert driven.outcome("reader")["retained_opened"] == [1, 2]
 
 
 @pytest.mark.database
@@ -569,9 +561,6 @@ def test_every_role_of_the_plan_is_implemented_and_no_other() -> None:
             assert scenario.kill.barrier.startswith(f"{scenario.kill.role}.")
     assert [name for name in SCENARIOS if name.startswith("kill-")] == [
         f"kill-{point}" for point in KILL_POINTS
-    ]
-    assert [name for name, scenario in SCENARIOS.items() if scenario.gap] == [
-        "restore-lost"
     ]
 
 

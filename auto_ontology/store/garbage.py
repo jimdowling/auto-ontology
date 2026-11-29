@@ -11,7 +11,8 @@ deletion never works from a reading of the history that can be stale. First
 into ``abandoned`` or ``retired``, states nothing leaves. Then :func:`sweep`
 deletes only directories whose row is in one of them, which is safe at any
 later time and for anyone. A directory with no row is reported and left alone,
-which also covers a RonDB restored to an earlier time than HopsFS.
+which also covers a RonDB restored to an earlier time than HopsFS. What is
+left of a generation a recovery marked lost is left alone too.
 """
 
 from __future__ import annotations

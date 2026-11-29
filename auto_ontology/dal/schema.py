@@ -1282,7 +1282,7 @@ job_lease = _table(
 # a store is its accepted row with the highest (epoch, generation). The unique
 # key is the last line of defence behind the lease: two writers can never both
 # hold the same generation.
-CHECKPOINT_STATES = ("uploading", "accepted", "abandoned", "retired")
+CHECKPOINT_STATES = ("uploading", "accepted", "abandoned", "retired", "lost")
 
 ontology_checkpoint = _table(
     "ontology_checkpoint",

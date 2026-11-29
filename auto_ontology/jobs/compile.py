@@ -9,8 +9,10 @@ others), reconciles the semantic vectors, propagates PII tags to the new
 attributes, and replays the tagging rules. The pass is recorded in
 ``semantic_compilation_history`` with its stage as it goes. A pass is skipped
 while semantic compilation is switched off in Settings, unless ``--force``.
-A pass that ran starts the graph job. The exit code is non-zero when any
-database failed.
+After the pass, every database that compiled is published to the Hopsworks
+semantic layer (:func:`auto_ontology.hopsworks.semantic_publish.publish_compiled`),
+which logs what it did and never changes the job's outcome. A pass that ran
+starts the graph job. The exit code is non-zero when any database failed.
 """
 
 from __future__ import annotations
@@ -20,6 +22,7 @@ import logging
 import time
 
 from auto_ontology.hopsworks.jobs import start_graph_job
+from auto_ontology.hopsworks.semantic_publish import publish_compiled
 from auto_ontology.ingestion_service.config import is_semantic_compilation_enabled
 from auto_ontology.ingestion_service.history import (
     RUN_FAILED,
@@ -39,12 +42,19 @@ logger = logging.getLogger(__name__)
 
 def compile_all() -> bool:
     """Run one compilation pass; returns whether every database succeeded."""
+    return compile_pass()[0]
+
+
+def compile_pass() -> tuple[bool, list[str]]:
+    """Run one compilation pass; returns whether every database succeeded,
+    and the databases that compiled."""
     databases = embed.database_names()
     if not databases:
         logger.info("Nothing to compile: no source has been ingested yet")
-        return True
+        return True, []
     run_id = record_run_start()
     outcome = RUN_SUCCEEDED
+    compiled: list[str] = []
     started = time.monotonic()
     try:
         for index, database_name in enumerate(databases):
@@ -52,6 +62,7 @@ def compile_all() -> bool:
             try:
                 tables = run_semantic_compilation(database_name)
                 logger.info("Compiled %d table(s) of %s", tables, database_name)
+                compiled.append(database_name)
             except Exception:
                 outcome = RUN_FAILED
                 logger.exception("Compilation failed for database %s", database_name)
@@ -72,7 +83,7 @@ def compile_all() -> bool:
             len(databases),
             time.monotonic() - started,
         )
-    return outcome == RUN_SUCCEEDED
+    return outcome == RUN_SUCCEEDED, compiled
 
 
 def main(argv: list[str]) -> int:
@@ -85,6 +96,7 @@ def main(argv: list[str]) -> int:
         if not args.force and not is_semantic_compilation_enabled():
             logger.info("Semantic compilation is switched off in Settings; skipping")
             return 0
-        succeeded = compile_all()
+        succeeded, compiled = compile_pass()
+        publish_compiled(compiled)
     start_graph_job()
     return 0 if succeeded else 1

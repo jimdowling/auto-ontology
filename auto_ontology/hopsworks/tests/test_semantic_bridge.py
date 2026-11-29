@@ -23,8 +23,10 @@ import yaml
 
 from auto_ontology.hopsworks.semantic_bridge import (
     MANIFEST_NAME,
+    Asked,
     Binding,
     Suggestion,
+    asked,
     finish,
     prepare,
     project_name,
@@ -536,3 +538,54 @@ def test_a_suggestion_is_kept_only_if_the_semantic_layer_answers_it_with_rows() 
     assert refused == (
         "the semantic layer refused it: 'customer__country' is not available"
     )
+
+
+def _run(user: str, request: Any, status: str = "SUCCEEDED", rows: int = 5) -> dict:
+    return {"user": user, "status": status, "rows": rows, "request": request}
+
+
+def test_the_query_history_is_read_as_questions_by_how_many_members_ask_them() -> None:
+    revenue = {
+        "metrics": ["total_revenue"],
+        "groupBy": [
+            {"name": "metric_time", "grain": "month"},
+            {"name": "customer__customer_country"},
+        ],
+    }
+    history = [
+        _run("ann", {**revenue, "where": ["{{ Dimension('x') }} = 'secret'"]}),
+        _run("bob", json.dumps({**revenue, "limit": 5, "orderBy": [{"name": "x"}]})),
+        _run("ann", revenue),
+        _run("ann", {"metrics": ["order_count"]}),
+        _run("ann", {"metrics": ["order_count"]}),
+        _run("ann", {"metrics": ["order_count"]}),
+        # None of these is a question worth offering.
+        _run("cat", {"metrics": ["total_paid_amount"]}, status="FAILED"),
+        _run("cat", {"metrics": ["total_paid_amount"]}, rows=0),
+        _run("cat", {"savedQuery": "revenue_by_country"}),
+        _run("cat", None),
+        _run("cat", "{"),
+    ]
+
+    [first, second] = asked(history)
+
+    assert (first.times, first.users) == (3, 2)
+    assert first.suggestion.metrics == ("total_revenue",)
+    assert first.suggestion.group_by == (
+        "customer__customer_country",
+        "metric_time__month",
+    )
+    assert first.suggestion.question == "Total revenue by customer country, per month"
+    assert first.suggestion.why == "Asked 3 times by 2 members."
+    # Nothing a member filtered on is kept.
+    assert first.suggestion.where == ()
+    assert "secret" not in str(first)
+    assert (second.times, second.users) == (3, 1)
+    assert second.suggestion.question == "Order count"
+    assert second.suggestion.name.startswith("asked_order_count_")
+    assert isinstance(second, Asked)
+    # The same history gives the same names, so a question is published once.
+    assert [q.suggestion.name for q in asked(history)] == [
+        first.suggestion.name,
+        second.suggestion.name,
+    ]

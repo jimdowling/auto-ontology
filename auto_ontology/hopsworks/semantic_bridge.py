@@ -24,6 +24,7 @@ feature is not named after it cannot be carried and is left out.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from collections.abc import Iterable, Mapping, Sequence
@@ -568,6 +569,96 @@ def saved_query(suggestion: Suggestion) -> dict[str, Any]:
         "query_params": parameters,
         "exports": [],
     }
+
+
+@dataclass(frozen=True)
+class Asked:
+    """A question members have put to the semantic layer, by its shape."""
+
+    suggestion: Suggestion
+    #: Executions that succeeded with rows.
+    times: int
+    #: Members who ran it.
+    users: int
+
+
+def _qualified(reference: Any) -> str | None:
+    """A group-by of a recorded request as a qualified name."""
+    if isinstance(reference, str):
+        return reference
+    if not isinstance(reference, Mapping) or not reference.get("name"):
+        return None
+    if reference.get("grain"):
+        return f"{reference['name']}__{reference['grain']}"
+    part = reference.get("datePart", reference.get("date_part"))
+    return f"{reference['name']}__extract_{part}" if part else str(reference["name"])
+
+
+def _words(name: str) -> str:
+    base, _, last = name.rpartition("__")
+    if base and last in _GRAINS:
+        return f"per {last}"
+    return last.replace("_", " ")
+
+
+def asked(history: Iterable[Mapping[str, Any]]) -> list[Asked]:
+    """The questions in a semantic project's query history, most asked first.
+
+    ``history`` are the rows of the client's ``SemanticProject.query_history``
+    as mappings. A question is the metrics and the grouping of a query that
+    succeeded and returned rows; two queries that differ only in their
+    conditions, order or limit are one question, counted by executions and by
+    members. Conditions are left out on purpose: they hold the values a member
+    filtered on, which are nobody else's to read and no part of a question
+    worth offering to everyone. A run of a saved query is not counted: it is a
+    question the project already has.
+    """
+    found: dict[tuple[tuple[str, ...], tuple[str, ...]], tuple[int, set[str]]] = {}
+    for row in history:
+        request = row.get("request")
+        if isinstance(request, str):
+            try:
+                request = json.loads(request)
+            except ValueError:
+                continue
+        if not isinstance(request, Mapping) or request.get("savedQuery"):
+            continue
+        if str(row.get("status", "")).upper() != "SUCCEEDED" or not row.get("rows"):
+            continue
+        metrics = tuple(sorted(str(metric) for metric in request.get("metrics") or []))
+        if not metrics:
+            continue
+        references = [_qualified(found) for found in request.get("groupBy") or []]
+        group_by = tuple(sorted(name for name in references if name))
+        times, users = found.get((metrics, group_by), (0, set()))
+        found[(metrics, group_by)] = (times + 1, users | {str(row.get("user"))})
+    questions = []
+    for (metrics, group_by), (times, users) in found.items():
+        shape = "|".join((*metrics, "", *group_by))
+        digest = hashlib.sha256(shape.encode()).hexdigest()[:8]
+        dimensions = [
+            _words(name) for name in group_by if not _words(name).startswith("per ")
+        ]
+        grains = [_words(name) for name in group_by if _words(name).startswith("per ")]
+        question = " and ".join(_words(metric) for metric in metrics)
+        if dimensions:
+            question += f" by {', '.join(dimensions)}"
+        if grains:
+            question += f", {' '.join(grains)}"
+        questions.append(
+            Asked(
+                Suggestion(
+                    name=f"asked_{_valid(metrics[0], ())[:40]}_{digest}",
+                    question=question[:1].upper() + question[1:],
+                    metrics=metrics,
+                    group_by=group_by,
+                    why=f"Asked {times} times by {len(users)} members.",
+                ),
+                times,
+                len(users),
+            )
+        )
+    return sorted(questions, key=lambda q: (-q.users, -q.times, q.suggestion.name))
 
 
 def unanswerable(project: Any, suggestion: Suggestion) -> str | None:

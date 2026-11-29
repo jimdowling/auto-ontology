@@ -37,6 +37,7 @@ from auto_ontology.hopsworks.semantic_suggest import (
     Suggester,
     history_records,
     prompt,
+    read_metrics,
     structured_query,
 )
 
@@ -93,7 +94,8 @@ class FakeProject:
             SimpleNamespace(
                 name="metric_time",
                 type="TIME",
-                queryable_granularities=["day", "month"],
+                # Upper case, as the gateway lists them.
+                queryable_granularities=["DAY", "MONTH"],
             ),
         ]
 
@@ -347,6 +349,15 @@ def test_publishing_only_checks_what_is_stored(database: str) -> None:
     ]
     assert model.asked == []
     assert [q.name for q in suggester(model).published(database)] == ["kept", "stale"]
+
+
+def test_the_build_s_grains_are_read_as_qualified_names_spell_them() -> None:
+    [metric, _] = read_metrics(FakeProject())
+
+    [_, time] = metric.group_bys
+    assert time == GroupBy("metric_time", True, ("day", "month"))
+    assert time.accepts("metric_time__month")
+    assert not time.accepts("metric_time__year")
 
 
 def test_the_prompt_names_what_the_build_has_and_fits_its_bound() -> None:

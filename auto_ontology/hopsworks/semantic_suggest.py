@@ -209,7 +209,9 @@ def read_metrics(project: Any) -> list[Metric]:
             GroupBy(
                 str(group_by.name),
                 str(group_by.type).upper() == "TIME",
-                tuple(group_by.queryable_granularities or ()),
+                # The gateway lists grains as MONTH; a qualified name spells
+                # them metric_time__month.
+                tuple(str(g).lower() for g in group_by.queryable_granularities or ()),
             )
             for group_by in project.group_bys([found.name])
             if group_by.name

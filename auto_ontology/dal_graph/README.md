@@ -63,6 +63,26 @@ order; each step names the file that holds the precedent.
     hands store work to: a pool needs `context.carry()`, which carries the
     binding and the `provenance.source` block.
 
+## What relate 1.4.0 does that you would not expect
+
+Found while porting the catalog, governance and access groups.
+
+- `MATCH (z:Zone {id: id})` with `id` bound by `UNWIND` plans a label
+  scan; `MATCH (z:Zone) WHERE z.id = id` uses the index.
+- An index on a relationship property is created and never used: a lookup
+  walks every relationship of the type. Reach the far side through a node
+  instead.
+- A node key and a uniqueness constraint on the same property conflict
+  (`ConstraintConflict`), so declare one or the other.
+- A second, equivalent uniqueness constraint under another name is a
+  silent no-op.
+- The items of one `SET` all read the state before the clause:
+  `SET n.m = 8, n.m2 = n.m` stores the old `m`.
+- `EXPLAIN` shows a `CALL {}` subquery as one opaque operator, so the scan
+  check cannot see inside it; prefer one walk to a union subquery.
+- A NOT NULL column of the SQL schema becomes an existence constraint in
+  your step, and a fixture that makes your nodes must set those properties.
+
 ## The bindings
 
 | Who | Binding | `src` by default | `by` | `gen` |

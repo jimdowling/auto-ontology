@@ -16,8 +16,8 @@ Three things a relational schema declared and a property graph does not:
                 :data:`GRAPH_MODEL`
 
 Each group of the data-access layer owns a section: its node models, its
-entries in :data:`OWNED`, and its steps, appended to :data:`STEPS`. Only the
-catalog group's section exists so far.
+entries in :data:`OWNED`, and its steps, appended to :data:`STEPS`, between
+``# region`` and ``# endregion`` lines.
 
 A natural key is a node key: ``Schema``, ``Table`` and ``Column`` are unique
 by name within their parent, so a child keeps its parent's id as a property

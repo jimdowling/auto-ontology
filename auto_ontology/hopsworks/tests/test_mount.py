@@ -207,15 +207,16 @@ def test_a_description_is_cut_at_a_word_within_the_limit() -> None:
     assert shortened.endswith("word...")
 
 
-def test_a_described_table_is_mounted_with_the_models_names_and_descriptions(
+def test_a_described_table_keeps_its_column_names_and_takes_the_models_descriptions(
     store: FakeStore, source: FakeSource
 ) -> None:
     mounted = Mounter(store, source, feature, describe=True).mount(ORDERS)
 
     assert mounted.created and (mounted.name, mounted.version) == ("orders", 1)
+    # CUST_ID stays cust_id, whatever the model would call it.
     assert mounted.features == {
         "ORDER_ID": "order_id",
-        "CUST_ID": "customer_id",
+        "CUST_ID": "cust_id",
         "ORDERED AT": "ordered_at",
     }
     [group] = store.groups
@@ -226,7 +227,7 @@ def test_a_described_table_is_mounted_with_the_models_names_and_descriptions(
     assert group.primary_key == ["order_id"]
     assert group.event_time == "ordered_at"
     features = _by_column(group)
-    assert features["CUST_ID"].name == "customer_id"
+    assert features["CUST_ID"].name == "cust_id"
     assert features["CUST_ID"].description == "The customer who placed it."
     assert features["ORDER_ID"].primary and not features["CUST_ID"].primary
     assert features["ORDERED AT"].type == "timestamp"
@@ -239,8 +240,9 @@ def test_without_a_declared_key_the_suggested_one_is_taken(
     table = Table("sales", "ORDERS", ORDERS.columns)
     Mounter(store, source, feature, describe=True).mount(table)
 
+    # The model names the key customer_id, which is the column CUST_ID.
     [group] = store.groups
-    assert group.primary_key == ["customer_id"]
+    assert group.primary_key == ["cust_id"]
     assert _by_column(group)["CUST_ID"].primary
 
 
@@ -267,24 +269,21 @@ def test_without_platform_intelligence_the_sources_names_and_comments_are_kept(
 def test_two_columns_never_get_one_feature_name(
     store: FakeStore, source: FakeSource
 ) -> None:
-    source.answers["ORDERS"] = inferred(
-        [
-            ("ORDER_ID", "id", "bigint", "a"),
-            ("CUST_ID", "id", "bigint", "b"),
-            ("ORDERED AT", "cust_id", "timestamp", "c"),
-        ],
+    source.add("sales", "MIXED", **{"Order Id": "bigint", "order_id": "bigint"})
+    # The model calls both columns "id" and names that as the key.
+    source.answers["MIXED"] = inferred(
+        [("Order Id", "id", "bigint", "a"), ("order_id", "id", "bigint", "b")],
         key=("id",),
+        event_time="id",
     )
-    mounted = Mounter(store, source, feature, describe=True).mount(
-        Table("sales", "ORDERS", ORDERS.columns)
-    )
+    table = Table("sales", "MIXED", (Column("Order Id"), Column("order_id")))
 
-    assert mounted.features == {
-        "ORDER_ID": "id",
-        "CUST_ID": "cust_id",
-        "ORDERED AT": "ordered_at",
-    }
-    assert store.groups[0].primary_key == ["id"]
+    mounted = Mounter(store, source, feature, describe=True).mount(table)
+
+    assert mounted.features == {"Order Id": "order_id", "order_id": "order_id_2"}
+    [group] = store.groups
+    assert group.primary_key == ["order_id"]
+    assert group.event_time == "order_id"
 
 
 def test_a_feature_group_that_reads_the_table_is_reused_and_left_as_it_is(
@@ -328,7 +327,7 @@ def test_a_feature_group_someone_else_made_over_the_table_is_reused(
     )
     theirs.save()
     source.answers["ORDERS"] = inferred(
-        [("ORDERED AT", "order_id", "timestamp", "When it was placed.")]
+        [("ORDERED AT", "placed_at", "timestamp", "When it was placed.")]
     )
 
     mounted = Mounter(store, source, feature, describe=True).mount(
@@ -336,7 +335,7 @@ def test_a_feature_group_someone_else_made_over_the_table_is_reused(
     )
 
     assert (mounted.name, mounted.version, mounted.created) == ("shop_orders", 3, False)
-    # CUST_ID and ORDERED AT were appended; the suggested name was taken.
+    # CUST_ID and ORDERED AT were appended; cust_id was taken.
     assert mounted.features == {
         "ORDER_ID": "order_id",
         "cust_id": "cust_id",

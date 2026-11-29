@@ -43,6 +43,18 @@ def test_the_contract_example_parses() -> None:
     assert config.sources[0].schemas == ("sales",)
     assert config.jobs["compile"] == "sales-ontology-compile"
     assert config.distinct_value_probing is True
+    # A system built before tables could be mounted mounts none.
+    assert (config.mount_tables, config.describe_tables) == (False, False)
+
+
+def test_tables_are_mounted_and_described_only_when_the_build_said_so() -> None:
+    mounted = parse({**copy.deepcopy(DOCUMENT), "mount_tables": True})
+    assert (mounted.mount_tables, mounted.describe_tables) == (True, False)
+
+    described = parse(
+        {**copy.deepcopy(DOCUMENT), "mount_tables": True, "describe_tables": True}
+    )
+    assert (described.mount_tables, described.describe_tables) == (True, True)
 
 
 @pytest.mark.parametrize(
@@ -52,6 +64,7 @@ def test_the_contract_example_parses() -> None:
         (lambda d: d["llm"].update(mode="platform"), "llm.mode"),
         (lambda d: d["embedding"].update(request="v3"), "embedding.request"),
         (lambda d: d.pop("feature_groups"), "feature_groups"),
+        (lambda d: d.update(describe_tables=True), "describe_tables needs"),
     ],
 )
 def test_a_mismatch_is_a_config_error(change, message: str) -> None:

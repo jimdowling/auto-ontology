@@ -110,29 +110,52 @@ def mount_database(
     feature group in step with its tags; returns (mounted, failed).
 
     A table that fails is logged and counted and the others go on. Nothing
-    is recorded about it, so the next run tries it again.
+    is recorded about it, so the next run tries it again. A feature group
+    that reads the table but refused a column the source gained still gets
+    its keyword: the personal data is in it already.
     """
     mounted = failed = 0
     for found in tables:
+        mount = None
         try:
             mount = mounter.mount(found.table)
-            ours = marks.ours(mount)
-            if found.personal or ours:
-                feature_group = feature_store.get_external_feature_group(
-                    mount.name, mount.version
-                )
-                now = mark_pii(feature_group, found.personal, ours)
-                if now != ours:
-                    marks.record(mount, now)
+            _keep_pii(feature_store, mount, found.personal, marks)
         except Exception:
             logger.exception(
                 "Could not mount %s; the next ingest tries it again",
                 _qualified(found.table),
             )
             failed += 1
+            if mount is None:
+                _keep_pii_of_existing(mounter, feature_store, found, marks)
             continue
         mounted += 1
     return mounted, failed
+
+
+def _keep_pii(feature_store: Any, mount: Mount, personal: bool, marks: Marks) -> None:
+    ours = marks.ours(mount)
+    if personal or ours:
+        feature_group = feature_store.get_external_feature_group(
+            mount.name, mount.version
+        )
+        now = mark_pii(feature_group, personal, ours)
+        if now != ours:
+            marks.record(mount, now)
+
+
+def _keep_pii_of_existing(
+    mounter: Mounter, feature_store: Any, found: CatalogTable, marks: Marks
+) -> None:
+    try:
+        existing = mounter.find(found.table)
+        if existing is not None:
+            _keep_pii(feature_store, existing, found.personal, marks)
+    except Exception:
+        logger.exception(
+            "Could not keep the pii keyword of %s in step either",
+            _qualified(found.table),
+        )
 
 
 def data_source(feature_store: Any, name: str) -> Any:

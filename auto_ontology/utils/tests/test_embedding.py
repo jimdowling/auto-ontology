@@ -109,6 +109,20 @@ def test_the_request_carries_the_nvidia_fields(endpoint, input_type: str) -> Non
     }
 
 
+def test_embed_dimensions_asks_the_model_for_that_many(
+    endpoint, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen = endpoint(_ok)
+    monkeypatch.delenv("EMBED_DIMENSIONS", raising=False)
+    embed_texts(["orders"], _params(), "passage")
+    monkeypatch.setenv("EMBED_DIMENSIONS", "1024")
+    embed_texts(["orders"], _params(), "passage")
+
+    unsized, sized = (json.loads(request.content) for request in seen)
+    assert "dimensions" not in unsized
+    assert sized["dimensions"] == 1024
+
+
 @pytest.mark.parametrize("input_type", ["passage", "query"])
 def test_a_model_that_ignores_input_type_gets_it_as_a_text_prefix(
     endpoint, input_type: str

@@ -193,6 +193,11 @@ def embed_texts(
         client = client.with_options(max_retries=retries)
     batches = list(itertools.batched(to_send, max(1, params.inference_batch_size)))
     prefix = _text_prefix(params.model_name, input_type)
+    # EMBED_DIMENSIONS asks the model for that many: a model such as OpenAI's
+    # text-embedding-3 answers with its full size otherwise. Left unset for a
+    # model that refuses the field, as vLLM does for a fixed-size one.
+    dimensions = resolve("EMBED", "DIMENSIONS")
+    sized = {"dimensions": int(dimensions)} if dimensions else {}
 
     def _embed_batch(indices: tuple[int, ...]) -> None:
         response = client.embeddings.create(
@@ -206,6 +211,7 @@ def embed_texts(
             },
             timeout=timeout or params.request_timeout_s,
             extra_headers=None if params.api_key else _NO_AUTH,
+            **sized,
         )
         returned = [item.index for item in response.data]
         if sorted(returned) != list(range(len(indices))):

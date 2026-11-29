@@ -154,6 +154,26 @@ def test_a_pii_keyword_that_cannot_be_set_is_tried_again_by_the_next_run(
     assert marks.ours_by_group == {("orders", 1): True}
 
 
+def test_a_feature_group_that_refuses_a_new_column_still_gets_the_pii_keyword(
+    store: FakeStore, source: FakeSource, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    marks = FakeMarks()
+    first = Table("sales", "orders", (Column("order_id"),), ("order_id",))
+    _run(store, source, [CatalogTable(first, False)], marks)
+    [orders] = store.groups
+
+    def refuse(features: list) -> None:
+        # As jim-ontology's backend refused a decimal column, error 270242.
+        raise RuntimeError("Vector database does not support data type")
+
+    monkeypatch.setattr(orders, "append_features", refuse)
+    assert _run(store, source, [CatalogTable(ORDERS, True)], marks) == (0, 1)
+
+    assert orders.keywords == ["pii"]
+    assert marks.ours_by_group == {("orders", 1): True}
+    assert [found.column_name for found in orders.features] == ["order_id"]
+
+
 def test_a_data_source_that_does_not_exist_is_refused() -> None:
     fs = SimpleNamespace(
         get_data_source=lambda name: SimpleNamespace(storage_connector=None)

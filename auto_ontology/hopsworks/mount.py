@@ -163,11 +163,21 @@ def _reading(features: dict[str, str], columns: Iterable[Column]) -> dict[str, s
     return matched
 
 
+def _schema(source: Any) -> str | None:
+    """The schema of a data source's table as the catalog names it.
+
+    A MySQL data source lists its tables with an empty ``group`` and lists
+    a feature group over one with ``group`` ``None``, while the catalog files
+    them under the database, which is MySQL's schema.
+    """
+    return getattr(source, "group", None) or getattr(source, "database", None) or None
+
+
 def _reads(feature_group: Any, table: Table) -> bool:
     source = getattr(feature_group, "data_source", None)
     if source is None or getattr(source, "table", None) != table.name:
         return False
-    return (getattr(source, "group", None) or None) == (table.schema or None)
+    return _schema(source) == (table.schema or None)
 
 
 class Mounter:
@@ -237,7 +247,7 @@ class Mounter:
     def _source_table(self, table: Table) -> Any:
         if self._tables is None:
             self._tables = {
-                (found.group or None, found.table): found
+                (_schema(found), found.table): found
                 for found in self._data_source.get_tables()
             }
         try:

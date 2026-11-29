@@ -89,11 +89,17 @@ class FakeStore:
 
 class FakeSourceTable:
     def __init__(
-        self, source: FakeSource, group: str, table: str, types: dict[str, str]
+        self,
+        source: FakeSource,
+        group: str,
+        table: str,
+        types: dict[str, str],
+        database: str | None = None,
     ) -> None:
         self._source = source
         self.group = group
         self.table = table
+        self.database = database
         self._types = types
 
     def get_data(self) -> SimpleNamespace:
@@ -120,8 +126,10 @@ class FakeSource:
         self.described: list[str] = []
         self.failing = False
 
-    def add(self, group: str, table: str, **types: str) -> FakeSourceTable:
-        found = FakeSourceTable(self, group, table, types)
+    def add(
+        self, group: str, table: str, *, database: str | None = None, **types: str
+    ) -> FakeSourceTable:
+        found = FakeSourceTable(self, group, table, types, database)
         self.tables.append(found)
         return found
 
@@ -375,6 +383,27 @@ def test_a_table_of_another_schema_is_not_taken_for_the_same(
 
     assert archived.created and archived.name == "archive_orders"
     assert [group.name for group in store.groups] == ["orders", "archive_orders"]
+
+
+def test_a_mysql_table_is_found_under_its_database(store: FakeStore) -> None:
+    # As the client answers for a MySQL data source on jim-ontology: its
+    # tables have an empty group, and the catalog's schema is the database.
+    mysql = FakeSource(store)
+    mysql.add("", "sales_orders", database="shop", order_id="int")
+    table = Table("shop", "sales_orders", (Column("order_id"),), ("order_id",))
+
+    first = Mounter(store, mysql, feature, describe=False).mount(table)
+    [group] = store.groups
+    group.data_source = SimpleNamespace(
+        group=None, database="shop", table="sales_orders"
+    )
+    again = Mounter(store, mysql, feature, describe=False).mount(table)
+    found = Mounter(store, mysql, feature, describe=False).find(table)
+
+    assert first.created and first.name == "sales_orders"
+    assert not again.created and again.name == "sales_orders"
+    assert found is not None and found.features == {"order_id": "order_id"}
+    assert store.groups == [group]
 
 
 def test_a_table_whose_description_failed_is_mounted_by_a_later_call(

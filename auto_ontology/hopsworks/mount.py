@@ -133,6 +133,36 @@ def _feature_names(columns: Iterable[str], taken: Iterable[str] = ()) -> dict[st
     return names
 
 
+def _features(feature_group: Any) -> dict[str, str]:
+    """Feature name by the source column it reads."""
+    return {
+        getattr(found, "column_name", None) or found.name: found.name
+        for found in feature_group.features
+    }
+
+
+def _reading(features: dict[str, str], columns: Iterable[Column]) -> dict[str, str]:
+    """``features`` keyed by the table's own column names.
+
+    A feature made without a column name reads the column of its own name,
+    and feature names are lower case: ``customerid`` reads ``CustomerID``
+    when no other column of the table spells it that way. A column whose
+    name is taken exactly by another, as ``cust_id`` beside ``CUST_ID`` in a
+    case-sensitive source, is not matched by case.
+    """
+    names = {column.name for column in columns}
+    matched = dict(features)
+    for column in names - set(features):
+        candidates = [
+            known
+            for known in features
+            if known.lower() == column.lower() and known not in names
+        ]
+        if len(candidates) == 1:
+            matched[column] = matched.pop(candidates[0])
+    return matched
+
+
 def _reads(feature_group: Any, table: Table) -> bool:
     source = getattr(feature_group, "data_source", None)
     if source is None or getattr(source, "table", None) != table.name:
@@ -174,19 +204,34 @@ class Mounter:
         and what the client raises: a table whose description failed is not
         mounted, and is mounted by a later call.
         """
-        if self._reading is None:
-            self._reading = list(self._data_source.get_feature_groups())
-        existing = next((fg for fg in self._reading if _reads(fg, table)), None)
+        existing = self._existing(table)
         if existing is None:
             return self._create(table)
+        return self._extend(existing, table)
+
+    def find(self, table: Table) -> Mount | None:
+        """The feature group that already reads ``table``, or ``None``.
+
+        Creates and changes nothing and asks no model; raises what the
+        client raises.
+        """
+        existing = self._existing(table)
+        if existing is None:
+            return None
+        features = _reading(_features(existing), table.columns)
+        return Mount(existing.name, existing.version, False, features)
+
+    def _existing(self, table: Table) -> Any | None:
+        if self._reading is None:
+            self._reading = list(self._data_source.get_feature_groups())
+        listed = next((fg for fg in self._reading if _reads(fg, table)), None)
+        if listed is None:
+            return None
         # What the data source lists is fetched again by name: the client
         # hands an external feature group back from that listing as an
         # ordinary one, and the server refuses a change made through it.
-        return self._extend(
-            self._feature_store.get_external_feature_group(
-                existing.name, existing.version
-            ),
-            table,
+        return self._feature_store.get_external_feature_group(
+            listed.name, listed.version
         )
 
     def _source_table(self, table: Table) -> Any:
@@ -210,7 +255,13 @@ class Mounter:
         model's type and description over them. ``suggested`` is the name the
         model calls the column by, which its key and event time are given in."""
         preview = source_table.get_data()
-        types = {found.name: found.type for found in preview.features}
+        # The client returns no preview for some tables; the source's comments
+        # still describe them, and the next run can ask the model.
+        types = (
+            {found.name: found.type for found in preview.features}
+            if preview is not None
+            else {}
+        )
         proposed = {
             column.name: {
                 "suggested": None,
@@ -220,7 +271,7 @@ class Mounter:
             for column in columns
         }
         inferred = None
-        if self._describe:
+        if self._describe and preview is not None:
             inferred = source_table.infer_metadata(preview_data=preview)
             for found in inferred.features:
                 target = proposed.get(found.original_name)
@@ -281,10 +332,7 @@ class Mounter:
     def _extend(self, feature_group: Any, table: Table) -> Mount:
         """Append the columns the feature group does not have, and touch
         nothing it has."""
-        features = {
-            getattr(found, "column_name", None) or found.name: found.name
-            for found in feature_group.features
-        }
+        features = _reading(_features(feature_group), table.columns)
         added = [column for column in table.columns if column.name not in features]
         if added:
             proposal, _ = self._proposed(self._source_table(table), added)

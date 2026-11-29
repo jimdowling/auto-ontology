@@ -8,8 +8,11 @@ Stores ``ontology.yaml``'s switches and sources first when the store has
 none (:func:`auto_ontology.infra.feature_flags.seed_from_config`,
 :func:`auto_ontology.connectors.sources.seed_sources`), then ingests every
 source, or only ``--source <data source name>``. A failure in one source does
-not stop the others. Afterwards the tagging rules are replayed and, when
-semantic compilation is switched on, the compile job is started, so a new
+not stop the others. Afterwards the tagging rules are replayed and, with
+``mount_tables`` on, the sources' tables are mounted as feature groups
+(:func:`auto_ontology.hopsworks.mounting.mount_sources`); a table that cannot
+be mounted is logged, fails nothing, and is tried again by the next run. Then,
+when semantic compilation is switched on, the compile job is started, so a new
 source reaches chat without waiting for the nightly compile; when it is off,
 the graph job is. The exit code is non-zero when any source failed.
 """
@@ -68,6 +71,7 @@ def main(argv: list[str]) -> int:
 
     from auto_ontology.connectors.sources import seed_sources
     from auto_ontology.hopsworks.config import load
+    from auto_ontology.hopsworks.mounting import mount_sources
     from auto_ontology.infra.feature_flags import seed_from_config
     from auto_ontology.ingestion_service.config import is_semantic_compilation_enabled
     from auto_ontology.ingestion_service.rules import replay_rules
@@ -82,6 +86,9 @@ def main(argv: list[str]) -> int:
         failed += len(rejected)
         if succeeded:
             replay_rules("ingest")
+        # After the rules, which can tag a column as personal data.
+        if config.mount_tables:
+            mount_sources(args.source)
     logger.info("Ingest finished: %d source(s) succeeded, %d failed", succeeded, failed)
 
     # After the lease is released: the compile and graph jobs take it in their

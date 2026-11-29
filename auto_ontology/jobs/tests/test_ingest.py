@@ -68,8 +68,70 @@ def test_a_source_ontology_yaml_names_but_cannot_add_fails_the_run(
     from auto_ontology.infra import feature_flags
 
     monkeypatch.setattr(ingest, "pipeline_lease", contextlib.nullcontext)
-    monkeypatch.setattr(config, "load", lambda: SimpleNamespace(sources=()))
+    monkeypatch.setattr(
+        config, "load", lambda: SimpleNamespace(sources=(), mount_tables=False)
+    )
     monkeypatch.setattr(feature_flags, "seed_from_config", lambda config: None)
     monkeypatch.setattr(sources, "seed_sources", lambda config: ([], ["sales_mysql"]))
     monkeypatch.setattr(ingest, "ingest_sources", lambda only=None: (0, 0))
     assert ingest.main([]) == 1
+
+
+@pytest.mark.parametrize("switch", [True, False])
+def test_the_tables_are_mounted_after_the_rules_when_ontology_yaml_says_so(
+    monkeypatch: pytest.MonkeyPatch, switch: bool
+) -> None:
+    import contextlib
+
+    from auto_ontology.connectors import sources
+    from auto_ontology.hopsworks import config, jobs, mounting
+    from auto_ontology.infra import feature_flags
+    from auto_ontology.ingestion_service import config as ingestion_config
+    from auto_ontology.ingestion_service import rules
+
+    steps: list[tuple] = []
+    monkeypatch.setattr(ingest, "pipeline_lease", contextlib.nullcontext)
+    monkeypatch.setattr(
+        config, "load", lambda: SimpleNamespace(sources=(), mount_tables=switch)
+    )
+    monkeypatch.setattr(feature_flags, "seed_from_config", lambda config: None)
+    monkeypatch.setattr(sources, "seed_sources", lambda config: ([], []))
+    monkeypatch.setattr(ingest, "ingest_sources", lambda only=None: (1, 0))
+    monkeypatch.setattr(rules, "replay_rules", lambda stage: steps.append(("rules",)))
+    monkeypatch.setattr(
+        mounting, "mount_sources", lambda only: steps.append(("mount", only))
+    )
+    monkeypatch.setattr(
+        ingestion_config, "is_semantic_compilation_enabled", lambda: False
+    )
+    monkeypatch.setattr(jobs, "start_graph_job", lambda: True)
+
+    assert ingest.main(["--source", "sales_mysql"]) == 0
+    expected = [("rules",), ("mount", "sales_mysql")] if switch else [("rules",)]
+    assert steps == expected
+
+
+def test_every_source_is_mounted_and_a_failure_stops_none(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from auto_ontology.connectors import sources
+    from auto_ontology.hopsworks import mounting
+
+    mounted: list[tuple[str, str]] = []
+
+    def mount_source(database_name: str, data_source_name: str) -> tuple[int, int]:
+        mounted.append((database_name, data_source_name))
+        if database_name == "sales":
+            raise RuntimeError("the feature store is unreachable")
+        return 2, 0
+
+    monkeypatch.setattr(sources, "list_sources", lambda: SOURCES)
+    monkeypatch.setattr(mounting, "mount_source", mount_source)
+
+    mounting.mount_sources()
+    assert mounted == [("sales", "sales_mysql"), ("crm", "crm_pg"), ("gone", "gone")]
+    assert "Could not mount the tables of sales" in caplog.text
+
+    mounted.clear()
+    mounting.mount_sources("crm_pg")
+    assert mounted == [("crm", "crm_pg")]

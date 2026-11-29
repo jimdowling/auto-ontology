@@ -15,6 +15,7 @@ from auto_ontology.hopsworks.mount import (
     DESCRIPTION_LIMIT,
     NAME_LIMIT,
     Column,
+    Mount,
     Mounter,
     Table,
     cut,
@@ -390,6 +391,63 @@ def test_a_table_whose_description_failed_is_mounted_by_a_later_call(
     assert [group.name for group in store.groups] == ["orders"]
 
 
+def test_find_answers_none_for_a_table_nothing_reads_and_creates_nothing(
+    store: FakeStore, source: FakeSource
+) -> None:
+    mounter = Mounter(store, source, feature, describe=True)
+    mounter.mount(ORDERS)
+
+    assert mounter.find(Table("archive", "ORDERS", ORDERS.columns)) is None
+    assert (
+        Mounter(store, FakeSource(FakeStore()), feature, describe=True).find(ORDERS)
+        is None
+    )
+    assert [group.name for group in store.groups] == ["orders"]
+    assert source.described == ["ORDERS"]
+
+
+def test_find_answers_the_feature_group_that_reads_the_table_and_changes_nothing(
+    store: FakeStore, source: FakeSource
+) -> None:
+    mounted = Mounter(store, source, feature, describe=True).mount(ORDERS)
+    [group] = store.groups
+    features = list(group.features)
+
+    # A column the source gained is appended by mount, never by find.
+    found = Mounter(store, source, feature, describe=True).find(
+        Table("sales", "ORDERS", (*ORDERS.columns, Column("SHIPPED AT")))
+    )
+
+    assert found == Mount("orders", 1, False, mounted.features)
+    assert group.features == features
+    assert source.described == ["ORDERS"]
+
+
+def test_find_reads_a_feature_group_someone_else_made_by_its_features(
+    store: FakeStore, source: FakeSource
+) -> None:
+    store.create_external_feature_group(
+        name="shop_orders",
+        version=3,
+        description="",
+        primary_key=[],
+        event_time=None,
+        data_source=SimpleNamespace(group="sales", table="ORDERS"),
+        features=[
+            feature(name="order_id", column_name="ORDER_ID"),
+            feature(name="cust_id", column_name=None),
+        ],
+        statistics_config=False,
+    ).save()
+
+    found = Mounter(store, source, feature, describe=False).find(ORDERS)
+
+    # cust_id has no column name: it reads CUST_ID, the table's only spelling.
+    assert found == Mount(
+        "shop_orders", 3, False, {"ORDER_ID": "order_id", "CUST_ID": "cust_id"}
+    )
+
+
 def test_a_table_the_data_source_does_not_list_is_refused(
     store: FakeStore, source: FakeSource
 ) -> None:
@@ -434,3 +492,45 @@ def test_a_pii_keyword_a_person_set_is_never_removed() -> None:
     assert mark_pii(group, tagged=True, ours=False) is False
     assert mark_pii(group, tagged=False, ours=False) is False
     assert group.keywords == ["pii", "finance"]
+
+
+def test_a_feature_without_a_column_name_reads_its_column_whatever_the_case(
+    store: FakeStore, source: FakeSource
+) -> None:
+    theirs = store.create_external_feature_group(
+        name="shop_orders",
+        version=1,
+        description="",
+        primary_key=[],
+        event_time=None,
+        data_source=SimpleNamespace(group="sales", table="ORDERS"),
+        features=[
+            feature(name="order_id", column_name=None),
+            feature(name="cust_id", column_name=None),
+            feature(name="ordered_at", column_name="ORDERED AT"),
+        ],
+        statistics_config=False,
+    )
+    theirs.save()
+    mounter = Mounter(store, source, feature, describe=False)
+
+    mounted = mounter.mount(ORDERS)
+
+    assert mounted.features == {
+        "ORDER_ID": "order_id",
+        "CUST_ID": "cust_id",
+        "ORDERED AT": "ordered_at",
+    }
+    assert len(theirs.features) == 3
+    assert mounter.find(ORDERS) == mounted
+
+
+def test_a_table_without_a_preview_is_mounted_from_its_comments(
+    store: FakeStore, source: FakeSource, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(FakeSourceTable, "get_data", lambda self: None)
+
+    mounted = Mounter(store, source, feature, describe=True).mount(ORDERS)
+
+    assert mounted.created
+    assert source.described == []

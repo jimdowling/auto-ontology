@@ -9,6 +9,10 @@
 
 Per-month counters are not written: no reader has ever been able to parse
 their names. ``total_counter`` is kept.
+
+What this module writes was learnt from the query history, and is stamped so
+(:attr:`~auto_ontology.store.provenance.Source.QUERY_HISTORY`), in whichever
+binding it runs.
 """
 
 from __future__ import annotations
@@ -29,8 +33,9 @@ from auto_ontology.catalog.query_stats import (  # noqa: F401
 )
 from auto_ontology.dal_graph.catalog.store import registry
 from auto_ontology.dal_graph.catalog.store.rows import upsert_row
-from auto_ontology.store import cypher, graph_schema
+from auto_ontology.store import cypher, graph_schema, provenance
 from auto_ontology.store.context import graph_transaction
+from auto_ontology.store.provenance import Source
 
 logger = logging.getLogger(__name__)
 
@@ -91,8 +96,9 @@ def add_query(edges: Iterable[tuple[CatalogNode, CatalogNode, dict]]) -> None:
     :class:`~auto_ontology.dal_graph.catalog.store.registry.UnknownLink` for a
     relationship between labels the store has no mapping for.
     """
-    for source, target, properties in edges:
-        _write_link(source, target, properties)
+    with provenance.source(Source.QUERY_HISTORY):
+        for source, target, properties in edges:
+            _write_link(source, target, properties)
 
 
 def _write_link(source: CatalogNode, target: CatalogNode, properties: dict) -> None:
@@ -138,8 +144,9 @@ def _write_link(source: CatalogNode, target: CatalogNode, properties: dict) -> N
             f"MATCH (a:{spec.from_label} {{id: $source_id}})\n"
             f"MATCH (b:{spec.to_label} {{id: $target_id}})\n"
             f"MERGE (a)-[r:{spec.edge_label}]->(b)\n"
-            "ON CREATE SET r += $created\n"
-            "ON MATCH SET r += $replaced\n"
+            "ON CREATE SET r += $created, r += $prov\n"
+            # On create $replaced is part of $created, and changes nothing.
+            f"{cypher.changing('r', 'SET r += $replaced')}\n"
             "RETURN properties(r) AS stored",
             source_id=source_id,
             target_id=target_id,
@@ -152,7 +159,7 @@ def _write_link(source: CatalogNode, target: CatalogNode, properties: dict) -> N
                 f"MATCH (a:{spec.from_label} {{id: $source_id}})\n"
                 f"MATCH (b:{spec.to_label} {{id: $target_id}})\n"
                 f"MATCH (a)-[r:{spec.edge_label}]->(b)\n"
-                "SET r += $changed",
+                + cypher.changing("r", "SET r += $changed"),
                 source_id=source_id,
                 target_id=target_id,
                 changed=changed,
@@ -196,14 +203,18 @@ def update_counters_and_timestamps_for_query_and_affected_data(
     latest_timestamp = sql_node.get_properties()["last_query_timestamp"]
     total_counter, _unreadable_month_counters = get_sql_counters(sql_node)
 
-    cypher.write(
-        "MATCH (q:Sql {id: $id})\n"
-        "SET q.last_query_timestamp = $latest,\n"
-        "  q.total_counter = q.total_counter + $seen",
-        id=identical_sql_id,
-        latest=latest_timestamp,
-        seen=total_counter,
-    )
+    with provenance.source(Source.QUERY_HISTORY):
+        cypher.write(
+            "MATCH (q:Sql {id: $id})\n"
+            + cypher.changing(
+                "q",
+                "SET q.last_query_timestamp = $latest,\n"
+                "  q.total_counter = q.total_counter + $seen",
+            ),
+            id=identical_sql_id,
+            latest=latest_timestamp,
+            seen=total_counter,
+        )
 
 
 def load_sqls_to_tables() -> pd.DataFrame:

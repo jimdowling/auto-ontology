@@ -405,7 +405,7 @@ def _set_column_property(table_id: str, values: dict[str, Any], column: str) -> 
         cypher.write_rows(
             "UNWIND $rows AS row\n"
             "MATCH (c:Column {table_id: $table_id, name: row.name})\n"
-            f"SET c.{column} = row.value",
+            + cypher.changing("c", f"SET c.{column} = row.value"),
             [{"name": name, "value": encode(value)} for name, value in values.items()],
             table_id=table_id,
         )
@@ -456,7 +456,7 @@ def clear_column_values(table_id: str, column_names: Sequence[str]) -> None:
         cypher.write_rows(
             "UNWIND $rows AS name\n"
             "MATCH (c:Column {table_id: $table_id, name: name})\n"
-            f"SET {cleared}",
+            + cypher.changing("c", f"SET {cleared}"),
             names,
             table_id=table_id,
         )
@@ -528,7 +528,10 @@ def store_column_descriptions(table_id: str, descriptions: dict[str, str]) -> li
         cypher.write_rows(
             "UNWIND $rows AS row\n"
             "MATCH (c:Column {id: row.id})\n"
-            "SET c.description = row.description, c.description_certified = false",
+            + cypher.changing(
+                "c",
+                "SET c.description = row.description, c.description_certified = false",
+            ),
             rows,
         )
     return [row["id"] for row in rows]
@@ -558,7 +561,7 @@ def mark_table_as_junction(table_id: str) -> None:
     cypher.write(
         "MATCH (t:Table {id: $table_id})\n"
         "WHERE NOT coalesce(t.is_junction_table, false)\n"
-        "SET t.is_junction_table = true",
+        + cypher.changing("t", "SET t.is_junction_table = true"),
         table_id=table_id,
     )
 
@@ -583,7 +586,7 @@ def apply_metadata_batch(
             "MATCH (d:Database {name: $database_name})\n"
             "MATCH (d)-[:CONTAINS]->(s:Schema)\n"
             "MATCH (t:Table {schema_id: s.id, name: row.table_name})\n"
-            "SET t.description = row.description",
+            + cypher.changing("t", "SET t.description = row.description"),
             [
                 {
                     "table_name": row["table_name"],
@@ -600,8 +603,11 @@ def apply_metadata_batch(
             "MATCH (d)-[:CONTAINS]->(s:Schema)\n"
             "MATCH (t:Table {schema_id: s.id, name: row.table_name})\n"
             "MATCH (c:Column {table_id: t.id, name: row.column_name})\n"
-            "SET c.description = coalesce(row.description, c.description),\n"
-            "  c.sample_values = coalesce(row.sample_values, c.sample_values)",
+            + cypher.changing(
+                "c",
+                "SET c.description = coalesce(row.description, c.description),\n"
+                "  c.sample_values = coalesce(row.sample_values, c.sample_values)",
+            ),
             [
                 {
                     "table_name": row["table_name"],
@@ -659,7 +665,8 @@ def patch_catalog_node(
             stored = _node_properties(label, node_id) or stored
         if values:
             stored = cypher.write(
-                f"MATCH (n:{label} {{id: $id}}) SET n += $values\n"
+                f"MATCH (n:{label} {{id: $id}})\n"
+                f"{cypher.changing('n', 'SET n += $values')}\n"
                 "RETURN properties(n) AS props",
                 id=node_id,
                 values=model.stored(values),

@@ -16,12 +16,16 @@ for a block:
   writing(service)  an app request that writes: reads and writes go to the
                     write's candidate, in the request's one transaction,
                     which a transaction block joins.
-  job(writer)       a job, or a test: reads and writes go to the writer's
+  job(writer, kind) a job, or a test: reads and writes go to the writer's
                     candidate. Outside a transaction block each statement
                     commits by itself.
 
+A binding that writes also says who writes (:func:`origin`): the provenance
+every write stamps (:mod:`auto_ontology.store.provenance`).
+
 The binding is a context variable. A thread the caller starts does not get it
-by itself: :func:`carry` gives it to the work handed to that thread.
+by itself: :func:`carry` gives it to the work handed to that thread, with the
+caller's :func:`~auto_ontology.store.provenance.source` block.
 """
 
 from __future__ import annotations
@@ -31,6 +35,8 @@ from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
 from typing import Any, NoReturn, ParamSpec, Protocol, TypeVar
 
+from auto_ontology.store import provenance
+from auto_ontology.store.provenance import Origin, Source
 from auto_ontology.store.serving import (
     WRITE_DEADLINE_SECONDS,
     GraphService,
@@ -75,6 +81,8 @@ class Graph(Protocol):
 class _Binding(Graph, Protocol):
     def transaction(self) -> AbstractContextManager[None]: ...
 
+    def origin(self) -> Origin: ...
+
 
 class _ReadingRequest:
     def __init__(self, view: Reading) -> None:
@@ -86,6 +94,9 @@ class _ReadingRequest:
     def transaction(self) -> NoReturn:
         raise self._read_only()
 
+    def origin(self) -> NoReturn:
+        raise self._read_only()
+
     def _read_only(self) -> GraphReadOnlyError:
         return GraphReadOnlyError(
             "this request was opened with reading(), which serves an accepted "
@@ -94,20 +105,32 @@ class _ReadingRequest:
 
 
 class _WritingRequest:
-    def __init__(self, write: Write) -> None:
+    def __init__(self, write: Write, by: str | None) -> None:
         self.read = write.read
         self.write = write.write
+        self._origin = Origin(
+            Source.PERSON, by or write.operation_id, write.operation_id
+        )
 
     def transaction(self) -> AbstractContextManager[None]:
         # The request is one transaction already.
         return nullcontext()
 
+    def origin(self) -> Origin:
+        return self._origin
+
 
 class _Job:
-    def __init__(self, writer: Writer) -> None:
+    def __init__(self, writer: Writer, kind: str) -> None:
         self.read = writer.execute
         self.write = writer.execute
         self.transaction = writer.transaction
+        self._writer = writer
+        self._src = provenance.job_source(kind)
+
+    def origin(self) -> Origin:
+        # Read at each stamp: a publish starts the writer's next operation.
+        return Origin(self._src, self._writer.lease.holder, self._writer.operation_id)
 
 
 _bound: ContextVar[_Binding | None] = ContextVar("auto_ontology_graph", default=None)
@@ -127,8 +150,9 @@ def _require() -> _Binding:
     if binding is None:
         raise GraphNotBoundError(
             "no graph is bound here: an app request binds one with "
-            "reading(service) or writing(service), a job with job(writer), and "
-            "a thread started inside one of them gets it through carry()"
+            "reading(service) or writing(service), a job with "
+            "job(writer, kind), and a thread started inside one of them gets "
+            "it through carry()"
         )
     return binding
 
@@ -163,20 +187,33 @@ def graph_transaction() -> Iterator[None]:
         yield
 
 
+def origin() -> Origin:
+    """Who writes in the calling context: the defaults of every provenance
+    stamp (:func:`auto_ontology.store.cypher.stamp`).
+
+    Raises :class:`GraphReadOnlyError` in a reading request and
+    :class:`GraphNotBoundError` without a binding.
+    """
+    return _require().origin()
+
+
 def carry(work: Callable[P, T]) -> Callable[P, T]:
     """``work`` with the caller's binding, for a thread the caller starts:
     ``pool.submit(carry(work), ...)``.
 
-    The binding is taken when ``carry`` is called, and is in place during
-    each call of what it returns. In a job, what the threads then do comes
+    The binding, and the caller's
+    :func:`~auto_ontology.store.provenance.source` block, are taken when
+    ``carry`` is called, and are in place during each call of what it
+    returns. In a job, what the threads then do comes
     under the thread rule of :mod:`auto_ontology.store.writer`: a thread
     inside :func:`graph_transaction` holds the candidate, and must not wait
     for carried work that uses the graph.
     """
     binding = _bound.get()
+    override = provenance.current()
 
     def carried(*args: P.args, **kwargs: P.kwargs) -> T:
-        with _bind(binding):
+        with _bind(binding), provenance.restored(override):
             return work(*args, **kwargs)
 
     return carried
@@ -196,9 +233,14 @@ def writing(
     service: GraphService,
     operation_id: str | None = None,
     *,
+    by: str | None = None,
     deadline_seconds: float = WRITE_DEADLINE_SECONDS,
 ) -> Iterator[Write]:
     """Bind a write of ``service`` for the block: an app request that writes.
+
+    What the block writes is stamped as a person's, by ``by``, the member's
+    user name, or by the operation when no user is given, and with the
+    write's operation id as ``gen``, which the history row records too.
 
     The binding ends with the block, before the write is committed and
     published. Raises, and leaves the new head in :attr:`Write.head
@@ -206,18 +248,25 @@ def writing(
     <auto_ontology.store.serving.GraphService.writing>` does.
     """
     with service.writing(operation_id, deadline_seconds=deadline_seconds) as write:
-        with _bind(_WritingRequest(write)):
+        with _bind(_WritingRequest(write, by)):
             yield write
 
 
 @contextmanager
-def job(writer: Writer) -> Iterator[Writer]:
-    """Bind the candidate of ``writer`` for the block: a job, or a test.
+def job(writer: Writer, kind: str) -> Iterator[Writer]:
+    """Bind the candidate of ``writer`` for the block: a job of ``kind``, or
+    a test.
+
+    What the block writes is stamped with the kind's source
+    (:data:`~auto_ontology.store.provenance.JOB_SOURCES`), by the lease's
+    holder, the job run, and with the writer's
+    :attr:`~auto_ontology.store.writer.Writer.operation_id` as ``gen``.
 
     The binding follows the writer through :meth:`Writer.publish
     <auto_ontology.store.writer.Writer.publish>` and :meth:`Writer.reset
     <auto_ontology.store.writer.Writer.reset>`, which stay the job's own
-    calls, outside any transaction block.
+    calls, outside any transaction block. Raises ``ValueError`` for a kind
+    that has no source.
     """
-    with _bind(_Job(writer)):
+    with _bind(_Job(writer, kind)):
         yield writer

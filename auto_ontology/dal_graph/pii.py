@@ -52,7 +52,8 @@ def realign_sql_attribute_pii(attr_id: str, tag_id: str | None) -> bool:
         if tag_id is not None:
             detach_tag(tag_id=tag_id, kind=TARGET_SQL_ATTRIBUTE, item_id=attr_id)
         cypher.write(
-            "MATCH (a:SqlAttribute {id: $attr_id}) SET a.pii_processed = false",
+            "MATCH (a:SqlAttribute {id: $attr_id})\n"
+            + cypher.changing("a", "SET a.pii_processed = false"),
             attr_id=attr_id,
         )
     return True
@@ -89,7 +90,8 @@ def untag_attributes_of_column(column_id: str, tag_id: str) -> None:
             detach_tag(tag_id=tag_id, kind=TARGET_COLUMN_ATTRIBUTE, item_id=attr_id)
         cypher.write_rows(
             "UNWIND $rows AS id\n"
-            "MATCH (a:ColumnAttribute {id: id}) SET a.pii_processed = false",
+            "MATCH (a:ColumnAttribute {id: id})\n"
+            + cypher.changing("a", "SET a.pii_processed = false"),
             column_attr_ids,
         )
         for attr_id in sql_attr_ids:

@@ -138,7 +138,8 @@ def upsert_row(
             cypher.move_node(spec.model, existing_id, parent_id)
     if update:
         cypher.write(
-            f"MATCH (n:{spec.label} {{id: $id}}) SET n += $update",
+            f"MATCH (n:{spec.label} {{id: $id}})\n"
+            + cypher.changing("n", "SET n += $update"),
             id=existing_id,
             update=spec.model.stored(update),
         )

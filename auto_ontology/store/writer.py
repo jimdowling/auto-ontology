@@ -38,6 +38,7 @@ from typing import Any, TypeVar
 
 import relate
 
+from auto_ontology.dal.types import new_id
 from auto_ontology.store import history, manifest
 from auto_ontology.store import lease as leases
 from auto_ontology.store.checkout import CHECKOUT_SECONDS, checkout
@@ -172,7 +173,12 @@ class Writer:
     """The lease and a candidate, for the length of a :func:`writer` block.
 
     ``head`` is the generation the candidate was checked out from or last
-    published as. See the module's thread rule for who may call what.
+    published as. ``operation_id`` is the operation the candidate's writes
+    since then belong to: the ``gen`` they are stamped with, and what
+    :meth:`publish` records in the history. Each checkout and each publish
+    starts a new one, so an operation maps to one checkpoint; the lease's
+    holder names the job run across them. See the module's thread rule for
+    who may call what.
     """
 
     def __init__(
@@ -186,6 +192,7 @@ class Writer:
         self.lineage = lineage
         self.lease = lease
         self.head: Head | None = None
+        self.operation_id = new_id()
         self._candidates = base / _CANDIDATES
         self._checkout_seconds = checkout_seconds
         self._candidate: Path | None = None
@@ -241,7 +248,12 @@ class Writer:
 
     def publish(self, operation_id: str | None = None) -> Head:
         """Publish what the candidate holds as the next generation: close it,
-        publish it, open it again.
+        publish it, open it again, and start the next operation.
+
+        The history records ``operation_id``, by default :attr:`operation_id`.
+        Name another only when nothing stamped was written since the last
+        publish, or the facts' ``gen`` names an operation the history does
+        not have.
 
         Must not be called inside :meth:`transaction`. Raises what
         :func:`auto_ontology.store.publish.publish` raises; the candidate is
@@ -258,13 +270,16 @@ class Writer:
                     self.lease,
                     self._candidate,
                     self.head,
-                    operation_id=operation_id,
+                    operation_id=(
+                        self.operation_id if operation_id is None else operation_id
+                    ),
                     counts=counts,
                     scratch=self._candidates,
                 )
             except BaseException:
                 self._discard()
                 raise
+            self.operation_id = new_id()
             try:
                 self._on_owner(self._open)
             except Exception:
@@ -293,6 +308,7 @@ class Writer:
                 self.lineage, target, deadline_seconds=self._checkout_seconds
             ).head
             self._candidate = target
+            self.operation_id = new_id()
             self._on_owner(self._open)
 
     def close(self) -> None:

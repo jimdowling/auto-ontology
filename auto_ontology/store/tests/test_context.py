@@ -51,7 +51,12 @@ def _add_two(first: str, second: str) -> None:
 def test_without_a_binding_the_error_names_the_three() -> None:
     with pytest.raises(GraphNotBoundError) as refused:
         graph()
-    for binding in ("reading(service)", "writing(service)", "job(writer)", "carry()"):
+    for binding in (
+        "reading(service)",
+        "writing(service)",
+        "job(writer, kind)",
+        "carry()",
+    ):
         assert binding in str(refused.value)
 
     with pytest.raises(GraphNotBoundError):
@@ -148,7 +153,7 @@ def test_a_job_commits_each_statement_by_itself_and_each_transaction_as_one(
     started: Lineage, tmp_path: Path
 ) -> None:
     with writer(started, tmp_path / "job", **support.QUICK) as job:
-        with context.job(job) as bound:
+        with context.job(job, "ingest") as bound:
             assert bound is job
             _add("by-itself")
             with pytest.raises(RuntimeError, match="boom"):
@@ -221,7 +226,10 @@ def test_a_thread_the_caller_starts_is_given_the_binding_by_carry(
 def test_carried_work_of_a_job_waits_for_the_transaction_that_holds_the_candidate(
     started: Lineage, tmp_path: Path
 ) -> None:
-    with writer(started, tmp_path / "job", **support.QUICK) as job, context.job(job):
+    with (
+        writer(started, tmp_path / "job", **support.QUICK) as job,
+        context.job(job, "ingest"),
+    ):
         with ThreadPoolExecutor(1) as pool:
             with graph_transaction():
                 _add("orders")

@@ -26,7 +26,10 @@ anything in the store root:
              what each label stores, which nodes a delete takes with it, and
              the constraints and indexes as ordered steps
   cypher     what a data-access statement needs around it: batches, the
-             natural-key merge, the owned-node delete, pages, the size guard
+             natural-key merge, the owned-node delete, pages, the size guard,
+             the provenance stamp
+  provenance the five properties every node and relationship carries, the
+             sources, and the block that overrides a binding's source
   restore    an old checkpoint published again, as a new epoch, and the
              generations whose checkpoint is gone marked lost
   faults     the fault scenarios of all of the above, run as cooperating

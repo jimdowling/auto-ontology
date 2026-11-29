@@ -17,7 +17,22 @@ SQL did without being asked and what relate does not forgive:
 * a paged read ends its order in a unique key (:func:`page`);
 * a property value above :data:`MAX_PROPERTY_BYTES` is refused before the
   write (:func:`write`): relate accepts one of 128 MB and the store then no
-  longer opens.
+  longer opens;
+* every node and relationship a write creates gets the five provenance
+  properties, and one it changes takes the write's (:func:`stamp`,
+  :func:`changing`, :mod:`auto_ontology.store.provenance`).
+
+A statement that writes stamps through ``$prov``, which :func:`write` and
+:func:`write_rows` fill with :func:`stamp`: ``SET n += $prov`` on a node it
+creates, ``ON CREATE SET r += $prov`` on a relationship it merges, and
+:func:`changing` around what it changes::
+
+    write("CREATE (n:Term) SET n = $props SET n += $prov", props=props)
+    write(
+        "MATCH (n:Term {id: $id}) " + changing("n", "SET n += $values"),
+        id=term_id,
+        values=values,
+    )
 
 Label, relationship type and property names in a statement come from the
 schema module or from the calling code, never from a caller's data: Cypher has
@@ -29,8 +44,8 @@ from __future__ import annotations
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from typing import Any
 
-from auto_ontology.store import graph_schema
-from auto_ontology.store.context import graph
+from auto_ontology.store import graph_schema, provenance
+from auto_ontology.store.context import graph, origin
 from auto_ontology.store.graph_schema import NodeModel
 
 Row = dict[str, Any]
@@ -42,6 +57,10 @@ BATCH = 1000
 #: checkpoint fails and the store is lost. The bound leaves a wide margin and
 #: is far above anything the ontology stores.
 MAX_PROPERTY_BYTES = 16 * 1024 * 1024
+
+
+#: What a changed node or relationship takes from ``$prov``: all but ``gen``.
+_RESTAMP = "{src: $prov.src, src_ref: $prov.src_ref, at: $prov.at, by: $prov.by}"
 
 
 class PropertyTooLargeError(ValueError):
@@ -86,6 +105,47 @@ def _guard(value: Any, path: str) -> None:
         )
 
 
+def stamp() -> Row:
+    """The five provenance properties of a write made now in the calling
+    context: its binding's, under the innermost
+    :func:`~auto_ontology.store.provenance.source` block.
+
+    Raises :class:`~auto_ontology.store.context.GraphReadOnlyError` in a
+    reading request and
+    :class:`~auto_ontology.store.context.GraphNotBoundError` without a binding.
+    """
+    return provenance.values(origin())
+
+
+def _restamp(variable: str, was: str) -> str:
+    return (
+        f"SET {variable} += CASE WHEN properties({variable}) <> {was} "
+        f"THEN {_RESTAMP} ELSE {{}} END"
+    )
+
+
+def changing(variable: str, clause: str) -> str:
+    """Cypher that runs *clause*, the ``SET`` or ``REMOVE`` of a statement on
+    the node or relationship *variable*, and restamps it from ``$prov`` when
+    *clause* changed any of its properties: ``src``, ``src_ref``, ``at`` and
+    ``by`` are the write's, ``gen`` stays. When nothing changed it keeps all
+    five.
+
+    Goes where the ``SET`` would: after the ``MATCH`` that binds *variable*,
+    before a ``RETURN``.
+    """
+    was = f"_was_{variable}"
+    return (
+        f"WITH *, properties({variable}) AS {was}\n{clause}\n{_restamp(variable, was)}"
+    )
+
+
+def _stamped(statement: str, parameters: dict[str, Any]) -> dict[str, Any]:
+    if "$prov" in statement and "prov" not in parameters:
+        return {**parameters, "prov": stamp()}
+    return parameters
+
+
 def read(statement: str, **parameters: Any) -> list[Row]:
     """Run one statement that reads and return its rows."""
     return graph().read(statement, parameters)
@@ -94,12 +154,13 @@ def read(statement: str, **parameters: Any) -> list[Row]:
 def write(statement: str, **parameters: Any) -> list[Row]:
     """Run one statement that writes and return its rows.
 
-    Raises :class:`PropertyTooLargeError`, before anything is written, when a
-    parameter holds a string, or a list of scalars, above
-    :data:`MAX_PROPERTY_BYTES`.
+    A statement that names ``$prov`` is given :func:`stamp` as it, unless the
+    caller passes ``prov``. Raises :class:`PropertyTooLargeError`, before
+    anything is written, when a parameter holds a string, or a list of
+    scalars, above :data:`MAX_PROPERTY_BYTES`.
     """
     _guard(parameters, "$")
-    return graph().write(statement, parameters)
+    return graph().write(statement, _stamped(statement, parameters))
 
 
 def batches(items: Iterable[Any], size: int | None = None) -> Iterator[list[Any]]:
@@ -133,8 +194,9 @@ def write_rows(statement: str, rows: Iterable[Any], **parameters: Any) -> list[R
 
     Each batch is a statement of its own: inside ``graph_transaction()`` they
     are one unit, outside it a failure leaves the earlier batches written.
-    Raises as :func:`write` does.
+    Every batch gets the same ``$prov``. Raises as :func:`write` does.
     """
+    parameters = _stamped(statement, parameters)
     found: list[Row] = []
     for batch in batches(rows):
         found.extend(write(statement, rows=batch, **parameters))
@@ -149,10 +211,11 @@ def merge_node(
     """Create the node *values* describe, or update the one that already has
     its natural key, and return the node's id.
 
-    A new node gets *values*, the model's defaults and, when the model has a
-    parent, the ``CONTAINS`` relationship from it. An existing node keeps its
-    id and its key and takes *on_match*. One statement, so the check and the
-    write cannot come apart.
+    A new node gets *values*, the model's defaults, the write's provenance
+    and, when the model has a parent, the ``CONTAINS`` relationship from it,
+    stamped too. An existing node keeps its id and its key and takes
+    *on_match*, and the write's provenance but its ``gen`` when that changed
+    it. One statement, so the check and the write cannot come apart.
 
     Raises :class:`MissingNodeError` when the parent named in *values* does
     not exist, and relate's error when a key property is missing.
@@ -165,15 +228,27 @@ def merge_node(
         if name not in key and name != "id"
     }
     pattern = ", ".join(f"{name}: $key.{name}" for name in model.key)
+    # What the node held before, for the restamp: a MERGE cannot say whether
+    # it matched, and ON MATCH SET has already written when a WITH could look.
     lines = [
-        f"MERGE (n:{model.label} {{{pattern}}})",
-        "ON CREATE SET n += $create",
-        "ON MATCH SET n += $update",
+        f"OPTIONAL MATCH (was:{model.label} {{{pattern}}})",
+        "WITH properties(was) AS _was_n",
     ]
     if model.parent is not None:
         parent_label, parent_property = model.parent
-        lines.insert(0, f"MATCH (p:{parent_label} {{id: $key.{parent_property}}})")
-        lines.append(f"MERGE (p)-[:{graph_schema.CONTAINS}]->(n)")
+        lines.append(f"MATCH (p:{parent_label} {{id: $key.{parent_property}}})")
+    lines += [
+        f"MERGE (n:{model.label} {{{pattern}}})",
+        # One ON CREATE and one ON MATCH: relate 1.4.0 keeps only the last
+        # clause of each kind.
+        "ON CREATE SET n += $create, n += $prov",
+        "ON MATCH SET n += $update",
+        _restamp("n", "_was_n"),
+    ]
+    if model.parent is not None:
+        lines.append(
+            f"MERGE (p)-[c:{graph_schema.CONTAINS}]->(n) ON CREATE SET c += $prov"
+        )
     lines.append("RETURN n.id AS id")
     rows = write("\n".join(lines), key=key, create=create, update=update)
     if not rows:
@@ -187,7 +262,9 @@ def merge_node(
 
 def move_node(model: NodeModel, node_id: str, parent_id: str) -> bool:
     """Put the node under *parent_id*: the ``CONTAINS`` relationship and the
-    parent id the node keeps, together.
+    parent id the node keeps, together. A move to another parent restamps the
+    node and stamps the new relationship; a move to the parent it has changes
+    nothing.
 
     Returns ``False``, having written nothing, when the node does not exist.
     Raises :class:`MissingNodeError` when the node exists and the parent does
@@ -196,13 +273,17 @@ def move_node(model: NodeModel, node_id: str, parent_id: str) -> bool:
     if model.parent is None:
         raise ValueError(f"{model.label} has no parent")
     parent_label, parent_property = model.parent
+    moved = (
+        f"OPTIONAL MATCH (q:{parent_label})-[old:{graph_schema.CONTAINS}]->(n)\n"
+        "WHERE q <> p\n"
+        "DELETE old\n"
+        f"SET n.{parent_property} = $parent"
+    )
     rows = write(
         f"MATCH (n:{model.label} {{id: $id}})\n"
         f"MATCH (p:{parent_label} {{id: $parent}})\n"
-        f"OPTIONAL MATCH (:{parent_label})-[old:{graph_schema.CONTAINS}]->(n)\n"
-        "DELETE old\n"
-        f"SET n.{parent_property} = $parent\n"
-        f"MERGE (p)-[:{graph_schema.CONTAINS}]->(n)\n"
+        f"{changing('n', moved)}\n"
+        f"MERGE (p)-[c:{graph_schema.CONTAINS}]->(n) ON CREATE SET c += $prov\n"
         "RETURN n.id AS id",
         id=node_id,
         parent=parent_id,

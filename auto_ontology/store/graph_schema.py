@@ -35,6 +35,7 @@ from typing import Any
 import relate
 
 from auto_ontology.dal.types import Bounded, BoundedJSONText, JSONList, new_id, utcnow
+from auto_ontology.store import provenance
 from auto_ontology.store.context import graph
 from auto_ontology.store.errors import UnknownCheckpointError
 
@@ -132,6 +133,9 @@ class NodeModel:
     in this order, with ``None`` for the absent ones. ``extra`` are stored and
     read by name only. ``derived`` are computed from the row at every write
     that changes their source, and never returned as part of it.
+
+    The provenance names (:data:`~auto_ontology.store.provenance.PROPERTIES`)
+    are the store's: a model that declares one raises ``ValueError``.
     """
 
     label: str
@@ -144,6 +148,15 @@ class NodeModel:
     derived: Mapping[str, tuple[str, Callable[[Any], Any]]] = field(
         default_factory=dict
     )
+
+    def __post_init__(self) -> None:
+        declared = {p.name for p in (*self.properties, *self.extra)} | set(self.derived)
+        reserved = sorted(declared & set(provenance.PROPERTIES))
+        if reserved:
+            raise ValueError(
+                f"{self.label} declares {', '.join(reserved)}: every node "
+                "carries the provenance properties, which the store writes"
+            )
 
     @property
     def names(self) -> tuple[str, ...]:

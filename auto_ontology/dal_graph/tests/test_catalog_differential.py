@@ -9,11 +9,16 @@ every step the test compares what the step returned or raised, the whole
 graph and every public read. A difference is reported with the step's name
 and the lines that differ; the test goes on to the next step, so one run shows
 every difference.
+
+On relate each step is an operation of its own, and after it the provenance
+gate (:class:`~.differential.ProvenanceGate`) checks every node and
+relationship.
 """
 
 from __future__ import annotations
 
 import os
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -70,7 +75,10 @@ class Run:
         self._graph: dict[str, Any] | None = None
         self._public: dict[str, Any] = {}
 
-    def step(self, step: scenario.Step, data: dict[str, Any]) -> dict[str, Any]:
+    def step(
+        self, step: scenario.Step, data: dict[str, Any], operation: str
+    ) -> dict[str, Any]:
+        started = datetime.now(UTC)
         with self.impl.routed():
             try:
                 returned = step.run(self.impl, self.names, data)
@@ -80,6 +88,7 @@ class Run:
             self.steps_run += 1
             self.failures += failure is not None
             graph = self.impl.read_graph(self.impl.statements)
+            gate = self.impl.gate.check(operation, started) if self.impl.gate else []
             self.binder.bind_new(graph.identities)
             try:
                 normalised = normalise_graph(graph, self.normaliser)
@@ -107,6 +116,7 @@ class Run:
             "fails_as_declared": (failure is not None) == step.fails,
             "graph": normalised,
             "public": self._public,
+            "provenance": gate,
         }
 
 
@@ -122,12 +132,20 @@ def test_the_catalog_group_answers_alike_on_rondb_and_relate(
     differences: list[str] = []
     try:
         with (
-            support.graph_job(tmp_path),
+            support.graph_job(tmp_path) as job,
             mock.patch.object(dal_types, "datetime", SimpleNamespace(now=clock.now)),
         ):
             for index, step in enumerate(scenario.STEPS, start=1):
                 clock.advance()
-                expected, actual = (run.step(step, catalogs) for run in runs)
+                job.operation_id = f"step-{index}"
+                expected, actual = (
+                    run.step(step, catalogs, job.operation_id) for run in runs
+                )
+                if actual["provenance"]:
+                    differences.append(
+                        f"step {index} {step.name}: provenance on relate\n"
+                        + "\n".join(actual["provenance"][:40])
+                    )
                 for run, record in zip(runs, (expected, actual), strict=True):
                     if not record["fails_as_declared"]:
                         differences.append(

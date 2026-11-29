@@ -65,6 +65,7 @@ from typing import Any, TypeVar
 
 import relate
 
+from auto_ontology.dal.types import new_id
 from auto_ontology.store import history, manifest
 from auto_ontology.store import lease as leases
 from auto_ontology.store.checkout import verify_copy
@@ -325,7 +326,7 @@ class Write:
         base: Head,
         candidate: Path,
         lease: Lease,
-        operation_id: str | None,
+        operation_id: str,
         steps: dict[str, float],
     ) -> None:
         self.base = base
@@ -557,7 +558,8 @@ class GraphService:
         Takes the write mutex and the lease, waiting ``deadline_seconds`` for
         both together, then serves the head if another writer published
         meanwhile, so the write starts from it. ``operation_id`` goes into the
-        history row and the manifest. Not reentrant: a write inside a write
+        history row and the manifest, and is :attr:`Write.operation_id`; a
+        write given none gets a fresh one. Not reentrant: a write inside a write
         waits for itself.
 
         When the block ends cleanly the transaction is committed, and if it
@@ -603,7 +605,9 @@ class GraphService:
                             **self._lease_timings,
                         )
                     )
-                write = self._begin(lease, operation_id, steps)
+                write = self._begin(
+                    lease, new_id() if operation_id is None else operation_id, steps
+                )
                 try:
                     with steps.time("transaction"):
                         yield write
@@ -728,7 +732,7 @@ class GraphService:
                 exc_info=True,
             )
 
-    def _begin(self, lease: Lease, operation_id: str | None, steps: _Steps) -> Write:
+    def _begin(self, lease: Lease, operation_id: str, steps: _Steps) -> Write:
         store = self._lineage.store
         with steps.time("bring_up"):
             head = history.head(store)

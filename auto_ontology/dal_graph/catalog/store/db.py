@@ -63,7 +63,8 @@ def update_node_property(
     if not values:
         return
     cypher.write(
-        f"MATCH (n:{spec.label} {{id: $id}}) SET n += $values",
+        f"MATCH (n:{spec.label} {{id: $id}})\n"
+        + cypher.changing("n", "SET n += $values"),
         id=node_id,
         values=spec.model.stored(values),
     )
@@ -177,7 +178,10 @@ def update_properties_in_graph_batch(items: list[dict]) -> None:
         cypher.write_rows(
             "UNWIND $rows AS row\n"
             f"MATCH (n:{label} {{id: row.id}})\n"
-            "SET n += row.props\n"
-            "SET n.description = coalesce(n.description, row.description)",
+            + cypher.changing(
+                "n",
+                "SET n += row.props\n"
+                "SET n.description = coalesce(n.description, row.description)",
+            ),
             rows,
         )

@@ -32,11 +32,10 @@ from auto_ontology.dal_graph.catalog.store.db import (
 )
 from auto_ontology.dal_graph.catalog.store.indexes import add_indices
 from auto_ontology.dal_graph.catalog.store.schemas import (
+    _replace_pks,
     add_fks,
-    add_pks,
     delete_old_fks,
     get_schemas_ids_and_names,
-    reset_pks,
 )
 from auto_ontology.store.context import carry, graph_transaction
 
@@ -182,8 +181,7 @@ def populate_pks(pks: pd.DataFrame | None, database_name: str) -> None:
     failure in between would leave every table without one."""
     logger.info("Adding PKs.")
     with graph_transaction():
-        reset_pks(database_name)
-        add_pks(pks, database_name)
+        _replace_pks(pks, database_name)
 
 
 def _update_schema(schema: Schema, latest_timestamp: datetime) -> None:

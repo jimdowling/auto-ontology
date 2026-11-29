@@ -22,7 +22,7 @@ from auto_ontology.dal_graph import datasources as ds
 from auto_ontology.dal_graph.catalog.store import db as catalog_db
 from auto_ontology.dal_graph.catalog.store import queries, schemas
 from auto_ontology.dal_graph.tests import support
-from auto_ontology.store import cypher, graph_schema
+from auto_ontology.store import cypher, graph_schema, provenance
 from auto_ontology.store.context import graph, graph_transaction
 from auto_ontology.store.errors import UnknownCheckpointError
 from auto_ontology.store.writer import Writer
@@ -62,7 +62,7 @@ def _shop() -> dict[str, str]:
                 )
         cypher.write(
             "MATCH (a:Column {id: $a}) MATCH (b:Column {id: $b})\n"
-            "CREATE (a)-[:FOREIGN_KEY {last_seen: $at}]->(b)",
+            "CREATE (a)-[r:FOREIGN_KEY {last_seen: $at}]->(b) SET r += $prov",
             a=ids[f"{schema}.orders.customer_id"],
             b=ids[f"{schema}.customers.id"],
             at=datetime(2026, 1, 1, tzinfo=UTC),
@@ -296,10 +296,13 @@ def test_an_imported_foreign_key_without_a_stamp_survives_the_sweep(
     job: Writer,
 ) -> None:
     ids = _shop()
-    graph().write(
-        "MATCH (a:Column {id: $a}) MATCH (b:Column {id: $b}) CREATE (a)-[:FOREIGN_KEY]->(b)",
-        {"a": ids["public.orders.note"], "b": ids["public.customers.name"]},
-    )
+    with provenance.source(provenance.Source.IMPORT, "model.yaml"):
+        cypher.write(
+            "MATCH (a:Column {id: $a}) MATCH (b:Column {id: $b})\n"
+            "CREATE (a)-[r:FOREIGN_KEY]->(b) SET r += $prov",
+            a=ids["public.orders.note"],
+            b=ids["public.customers.name"],
+        )
     schemas.delete_old_fks(datetime(2026, 3, 1, tzinfo=UTC), "shop")
     left = graph().read("MATCH ()-[r:FOREIGN_KEY]->() RETURN r.last_seen AS at")
     assert [row["at"] for row in left] == [None]

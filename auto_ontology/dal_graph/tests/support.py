@@ -126,9 +126,9 @@ def lineage_at(root: Path) -> Lineage:
 
 @contextlib.contextmanager
 def graph_job(base: Path) -> Iterator[Writer]:
-    """A new, empty ontology store with the graph schema, written by a job of
-    its own: the history is emptied, generation 1 published, and the writer's
-    candidate bound for the block.
+    """A new, empty ontology store with the graph schema, written by an ingest
+    job of its own: the history is emptied, generation 1 published, and the
+    writer's candidate bound for the block.
 
     Needs the migrated RonDB test store, which holds the history and the lease.
     """
@@ -140,7 +140,7 @@ def graph_job(base: Path) -> Iterator[Writer]:
     history.ensure_generation_zero("graph")
     lineage = lineage_at(base / "root")
     first_start(lineage, base / "first", graph_schema.initialise, **QUICK)
-    with writer(lineage, base / "writer", **QUICK) as job, context.job(job):
+    with writer(lineage, base / "writer", **QUICK) as job, context.job(job, "ingest"):
         yield job
 
 
@@ -173,7 +173,12 @@ class _Recording:
     def __init__(self, job: Writer) -> None:
         self._job = job
         self.transaction = job.transaction
+        self.lease = job.lease
         self.statements: list[tuple[str, dict[str, Any] | None]] = []
+
+    @property
+    def operation_id(self) -> str:
+        return self._job.operation_id
 
     def execute(
         self, query: str, parameters: dict[str, Any] | None = None
@@ -204,7 +209,7 @@ def scans(job: Writer, call: Callable[[], Any]) -> list[str]:
     answer says the lookups seek, not that the statement is fast.
     """
     recording = _Recording(job)
-    with context.job(recording):  # type: ignore[arg-type]
+    with context.job(recording, "ingest"):  # type: ignore[arg-type]
         call()
     found: list[str] = []
     for query, parameters in recording.statements:

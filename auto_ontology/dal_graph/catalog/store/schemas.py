@@ -15,6 +15,7 @@ from __future__ import annotations
 import logging
 from datetime import datetime
 from threading import Lock
+from typing import Any
 
 import pandas as pd
 
@@ -307,8 +308,8 @@ def add_fks(
         "UNWIND $rows AS row\n"
         "MATCH (a:Column {id: row.source})\n"
         "MATCH (b:Column {id: row.target})\n"
-        f"MERGE (a)-[r:{graph_schema.FOREIGN_KEY}]->(b)\n"
-        "SET r.last_seen = $last_seen",
+        f"MERGE (a)-[r:{graph_schema.FOREIGN_KEY}]->(b) ON CREATE SET r += $prov\n"
+        + cypher.changing("r", "SET r.last_seen = $last_seen"),
         rows,
         last_seen=last_seen,
     )
@@ -331,7 +332,10 @@ def delete_old_fks(last_seen: datetime, database_name: str) -> None:
 
 def reset_pks(database_name: str) -> None:
     """Clear the primary key of every table in *database_name*."""
-    cypher.write(_TABLES_OF_DATABASE + "SET t.pk = null", database_name=database_name)
+    cypher.write(
+        _TABLES_OF_DATABASE + cypher.changing("t", "SET t.pk = null"),
+        database_name=database_name,
+    )
 
 
 def add_pks(pks_df: pd.DataFrame | None, database_name: str) -> None:
@@ -344,9 +348,33 @@ def add_pks(pks_df: pd.DataFrame | None, database_name: str) -> None:
     """
     if pks_df is None or pks_df.empty:
         return
+    keys = _keys(pks_df, _table_ids_by_name(database_name))
+    _write_pks([{"id": table_id, "pk": pk} for table_id, pk in keys.items()])
 
+
+def _replace_pks(pks_df: pd.DataFrame | None, database_name: str) -> None:
+    """What :func:`reset_pks` and then :func:`add_pks` leave, written once per
+    table: a table whose key is what it was keeps its provenance, which the
+    two would restamp."""
     ids = _table_ids_by_name(database_name)
+    keys = {} if pks_df is None or pks_df.empty else _keys(pks_df, ids)
+    _write_pks(
+        [{"id": table_id, "pk": keys.get(table_id)} for table_id in ids.values()]
+    )
 
+
+def _write_pks(rows: list[dict[str, Any]]) -> None:
+    cypher.write_rows(
+        "UNWIND $rows AS row\nMATCH (t:Table {id: row.id})\n"
+        + cypher.changing("t", "SET t.pk = row.pk"),
+        rows,
+    )
+
+
+def _keys(
+    pks_df: pd.DataFrame, ids: dict[tuple[str, str], str]
+) -> dict[str, list[str]]:
+    """Each named table's stored ``pk``, by table id."""
     if "ordinal_position" in pks_df.columns:
         pks_df = pks_df.assign(
             _key_position=pd.to_numeric(pks_df["ordinal_position"], errors="coerce")
@@ -360,13 +388,7 @@ def add_pks(pks_df: pd.DataFrame | None, database_name: str) -> None:
         parts.setdefault(table_id, []).append(row["column_name"])
 
     encode = graph_schema.node(graph_schema.TABLE).property("pk").encode
-    cypher.write_rows(
-        "UNWIND $rows AS row\nMATCH (t:Table {id: row.id})\nSET t.pk = row.pk",
-        [
-            {"id": table_id, "pk": encode(key_columns)}
-            for table_id, key_columns in parts.items()
-        ],
-    )
+    return {table_id: encode(key_columns) for table_id, key_columns in parts.items()}
 
 
 def _table_ids_by_name(database_name: str) -> dict[tuple[str, str], str]:

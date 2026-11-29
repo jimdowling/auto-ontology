@@ -17,7 +17,9 @@ The scenario (:mod:`.catalog_scenario`) runs each step on both, and the test
 compares what each step returned or raised, the graph after it and what the
 public reads answer after it, under the write golden's normaliser: an id is a
 token bound by natural key, ordered results compare in order and the rest as
-multisets, timestamps by rule.
+multisets, timestamps by rule. The provenance properties, which RonDB does not
+have, are left out of the comparison; :class:`ProvenanceGate` checks them on
+relate after every step instead.
 """
 
 from __future__ import annotations
@@ -29,6 +31,7 @@ import math
 import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime
 from types import ModuleType
 from typing import Any
 
@@ -114,6 +117,8 @@ class Implementation:
     overlay: Any
     #: Statement texts the scenario wrote, for the RonDB reader's scope.
     statements: set[str] = field(default_factory=set)
+    #: Checks the provenance after each step; relate only.
+    gate: ProvenanceGate | None = None
 
 
 def _modules(prefix: str) -> dict[str, ModuleType]:
@@ -567,8 +572,8 @@ _CONTAINS = {("Database", "Schema"), ("Schema", "Table"), ("Table", "Column")}
 
 
 def _relate_graph(statements: set[str]) -> Graph:
-    """Every node and relationship of the bound graph."""
-    from auto_ontology.store import cypher, graph_schema
+    """Every node and relationship of the bound graph, without provenance."""
+    from auto_ontology.store import cypher, graph_schema, provenance
 
     nodes: dict[str, list[Row]] = {}
     unexpected_nodes: list[str] = []
@@ -605,7 +610,11 @@ def _relate_graph(statements: set[str]) -> Graph:
         if found is None:
             unexpected.append((row["source"], row["target"], {"type": row["type"]}))
             continue
-        props = dict(row["p"])
+        props = {
+            name: value
+            for name, value in row["p"].items()
+            if name not in provenance.PROPERTIES
+        }
         if found[0] == "TABLE_JOIN":
             props["join_columns"] = graph_schema.decode_join_columns(
                 props.get("join_columns")
@@ -626,16 +635,21 @@ def _relate_graph(statements: set[str]) -> Graph:
 
 
 class RelateOverlay:
-    """Nodes of other groups on relate, in the graph schema document's shape."""
+    """Nodes of other groups on relate, in the graph schema document's shape,
+    stamped as those groups will stamp them: as a model's, which is not the
+    binding's default."""
 
     def __init__(self) -> None:
         self.created_tags: list[str] = []
 
     def _create(self, label: str, props: Row) -> str:
-        from auto_ontology.store import cypher
+        from auto_ontology.store import cypher, provenance
 
         props = {"id": str(uuid.uuid4()), **props}
-        cypher.write(f"CREATE (n:{label}) SET n = $props", props=props)
+        with provenance.source(provenance.Source.MODEL, "port-overlay"):
+            cypher.write(
+                f"CREATE (n:{label}) SET n = $props SET n += $prov", props=props
+            )
         return props["id"]
 
     def _link(
@@ -645,15 +659,17 @@ class RelateOverlay:
         target: tuple[str, str],
         props: Row | None = None,
     ) -> None:
-        from auto_ontology.store import cypher
+        from auto_ontology.store import cypher, provenance
 
-        rows = cypher.write(
-            f"MATCH (a:{source[0]} {{id: $a}}) MATCH (b:{target[0]} {{id: $b}})\n"
-            f"CREATE (a)-[r:{kind}]->(b) SET r = $props RETURN count(r) AS n",
-            a=source[1],
-            b=target[1],
-            props=props or {},
-        )
+        with provenance.source(provenance.Source.MODEL, "port-overlay"):
+            rows = cypher.write(
+                f"MATCH (a:{source[0]} {{id: $a}}) MATCH (b:{target[0]} {{id: $b}})\n"
+                f"CREATE (a)-[r:{kind}]->(b) SET r = $props SET r += $prov\n"
+                "RETURN count(r) AS n",
+                a=source[1],
+                b=target[1],
+                props=props or {},
+            )
         assert rows and rows[0]["n"] == 1, (source, kind, target)
 
     def term(self, name: str, description: str | None) -> str:
@@ -744,6 +760,74 @@ class RelateOverlay:
         )
 
 
+class ProvenanceGate:
+    """The provenance of the whole bound graph, step by step: what every
+    group's port of the data-access layer inherits.
+
+    :meth:`check` after a step that ran as operation *operation* from
+    *started* on holds that every node but ``Ontology``, and every
+    relationship, carries the five properties with their types; that a new
+    one has the step's ``gen`` and an ``at`` from the step; that one that was
+    there keeps its ``gen``; that one whose other properties the step changed
+    has an ``at`` from the step; and that one the step did not change has the
+    five it had. A relationship is known by its type and its two ends.
+    """
+
+    def __init__(self) -> None:
+        self._seen: dict[str, Row] = {}
+
+    def check(self, operation: str, started: datetime) -> list[str]:
+        """What is wrong, one line per node or relationship; empty when
+        nothing is."""
+        from auto_ontology.store import cypher, provenance
+
+        current: dict[str, Row] = {}
+        for row in cypher.read(
+            "MATCH (n) WHERE NOT n:Ontology\n"
+            "RETURN labels(n)[0] AS label, n.id AS id, properties(n) AS p"
+        ):
+            current[f"({row['label']} {row['id']})"] = row["p"]
+        for row in cypher.read(
+            "MATCH (a)-[r]->(b)\n"
+            "RETURN type(r) AS type, a.id AS a, b.id AS b, properties(r) AS p"
+        ):
+            current[f"({row['a']})-[{row['type']}]->({row['b']})"] = row["p"]
+
+        def stamp(props: Row) -> Row:
+            return {name: props.get(name) for name in provenance.PROPERTIES}
+
+        def facts(props: Row) -> Row:
+            return {k: v for k, v in props.items() if k not in provenance.PROPERTIES}
+
+        found: list[str] = []
+        for key, props in sorted(current.items()):
+            wrong = provenance.problems(props)
+            if wrong:
+                found.append(f"{key}: {'; '.join(wrong)}")
+                continue
+            before = self._seen.get(key)
+            if before is None:
+                if props["gen"] != operation or props["at"] < started:
+                    found.append(
+                        f"{key} is new and stamped {stamp(props)}, not by "
+                        f"operation {operation} from {started}"
+                    )
+            elif props["gen"] != before.get("gen"):
+                found.append(
+                    f"{key} gen went from {before.get('gen')} to {props['gen']}"
+                )
+            elif facts(props) != facts(before):
+                if props["at"] < started:
+                    found.append(f"{key} changed and kept its stamp {stamp(props)}")
+            elif stamp(props) != stamp(before):
+                found.append(
+                    f"{key} did not change and was restamped from "
+                    f"{stamp(before)} to {stamp(props)}"
+                )
+        self._seen = current
+        return found
+
+
 def relate() -> Implementation:
     from auto_ontology.dal_graph import datasources
     from auto_ontology.dal_graph.tests import support
@@ -756,5 +840,6 @@ def relate() -> Implementation:
         transaction=graph_transaction,
         read_graph=_relate_graph,
         overlay=RelateOverlay(),
+        gate=ProvenanceGate(),
         **_modules("auto_ontology.dal_graph"),
     )

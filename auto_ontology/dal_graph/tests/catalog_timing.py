@@ -181,21 +181,23 @@ def _load_relate(catalog: dict[str, list[dict[str, Any]]]) -> None:
         statement = "UNWIND $rows AS row\n"
         if parent is not None:
             statement += f"MATCH (p:{parent[0]} {{id: row.{parent[1]}}})\n"
-        statement += f"CREATE (n:{label}) SET n = row\n"
+        statement += f"CREATE (n:{label}) SET n = row SET n += $prov\n"
         if parent is not None:
-            statement += "CREATE (p)-[:CONTAINS]->(n)"
+            statement += "CREATE (p)-[c:CONTAINS]->(n) SET c += $prov"
         cypher.write_rows(statement, [model.created(row) for row in catalog[key]])
     support.index_foreign_lookups()
     cypher.write_rows(
-        "UNWIND $rows AS row CREATE (g:Tag) SET g = row",
+        "UNWIND $rows AS row CREATE (g:Tag) SET g = row SET g += $prov",
         [{**tag, "name_key": tag["name"]} for tag in catalog["tags"]],
     )
     cypher.write_rows(
-        "UNWIND $rows AS row CREATE (m:Term) SET m = row", catalog["terms"]
+        "UNWIND $rows AS row CREATE (m:Term) SET m = row SET m += $prov",
+        catalog["terms"],
     )
     cypher.write_rows(
         "UNWIND $rows AS row MATCH (m:Term {id: row.term_id})\n"
-        "CREATE (a:ColumnAttribute) SET a = row CREATE (a)-[:PROPERTY_OF]->(m)",
+        "CREATE (a:ColumnAttribute) SET a = row SET a += $prov\n"
+        "CREATE (a)-[r:PROPERTY_OF]->(m) SET r += $prov",
         catalog["attributes"],
     )
     for key, source, kind, target in (
@@ -209,13 +211,14 @@ def _load_relate(catalog: dict[str, list[dict[str, Any]]]) -> None:
     ):
         cypher.write_rows(
             f"UNWIND $rows AS row MATCH (a:{source} {{id: row.source}})\n"
-            f"MATCH (b:{target} {{id: row.target}}) CREATE (a)-[:{kind}]->(b)",
+            f"MATCH (b:{target} {{id: row.target}})\n"
+            f"CREATE (a)-[r:{kind}]->(b) SET r += $prov",
             catalog[key],
         )
     for key, label in (("tagged_tables", "Table"), ("tagged_columns", "Column")):
         cypher.write_rows(
             f"UNWIND $rows AS row MATCH (a:{label} {{id: row.item}})\n"
-            "MATCH (g:Tag {id: row.tag}) CREATE (a)-[:TAGGED]->(g)",
+            "MATCH (g:Tag {id: row.tag}) CREATE (a)-[r:TAGGED]->(g) SET r += $prov",
             catalog[key],
         )
 

@@ -38,13 +38,19 @@ class MemoryVDB:
 
     @classmethod
     def clear(cls) -> None:
+        """Empty every collection. The stores stay the ones handed out, so a
+        holder of one (``shared_vdb`` caches them) sees later writes."""
         with cls._lock:
-            cls._collections.clear()
+            for vdb in cls._collections.values():
+                vdb.rows.clear()
 
     def create_index(self, **_: Any) -> str:
         return self.collection_name
 
-    def write_to_index(self, records: list, batch_size: int = 500, **_: Any) -> int:
+    def write_to_index(
+        self, records: list, batch_size: int = 500, *, upsert: bool = False, **_: Any
+    ) -> int:
+        """Always an upsert by id, as the feature-group store's is."""
         written = 0
         for record in _flatten(records):
             metadata = dict(record.get("metadata") or {})
@@ -62,8 +68,8 @@ class MemoryVDB:
             written += 1
         return written
 
-    def run(self, records: list) -> int:
-        return self.write_to_index(records)
+    def run(self, records: list, *, upsert: bool = False) -> int:
+        return self.write_to_index(records, upsert=upsert)
 
     def split_changed(
         self, rows: list[dict[str, Any]]
@@ -111,6 +117,26 @@ class MemoryVDB:
 
     def delete_by_id(self, node_id: str) -> int:
         return 1 if self.rows.pop(node_id, None) is not None else 0
+
+    def delete_by_conversation(self, database_name: str, conversation_id: str) -> int:
+        ids = [
+            node_id
+            for node_id, row in self.rows.items()
+            if row["metadata"].get("database_name") == database_name
+            and str(row["metadata"].get("conversation_id")) == str(conversation_id)
+        ]
+        for node_id in ids:
+            del self.rows[node_id]
+        return len(ids)
+
+    def ids_with_content_containing(
+        self, node_ids: list[str], fragment: str
+    ) -> list[str]:
+        return [
+            node_id
+            for node_id in dict.fromkeys(node_ids)
+            if node_id in self.rows and fragment in self.rows[node_id]["text"]
+        ]
 
     def _matches(self, metadata: dict[str, Any], where: dict[str, Any] | None) -> bool:
         for key, value in (where or {}).items():

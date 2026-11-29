@@ -46,6 +46,7 @@ from auto_ontology.dal.datasources import fetch_col_table_contexts
 from auto_ontology.dal.ops import chunks, upsert
 from auto_ontology.dal.session import store, write_transaction
 from auto_ontology.dal.tags import TARGET_COLUMN_ATTRIBUTE, TARGET_TERM, fetch_tags_map
+from auto_ontology.dal.term_families import attribute_family_prefix
 from auto_ontology.dal.types import new_id, utcnow
 from auto_ontology.dal.users import resolve_accessible_catalog_ids
 from auto_ontology.dal.zones import fetch_table_zones_map, zone_covers_table
@@ -376,6 +377,11 @@ def update_term(
         if touch:
             values["modified"] = utcnow()
             values["modified_by"] = modified_by
+            # A person who writes or certifies the description has replaced
+            # compilation's placeholder with meaning.
+            if description is not None or description_certified:
+                values["generation_status"] = "generated"
+                values["generation_note"] = None
         store().query_write(
             update(s.term).where(s.term.c.id == term_id).values(**values)
         )
@@ -411,6 +417,7 @@ def upsert_table_term(
     description: str,
     table_id: str,
     synonyms: list[str] | None = None,
+    fallback_reason: str | None = None,
 ) -> tuple[str, str] | None:
     """Upsert a compilation Term owned by one table.
 
@@ -418,7 +425,15 @@ def upsert_table_term(
     are qualified with the table's full catalog identity, keeping the global
     ``(name, source)`` constraint and name-based attribute lookups unambiguous.
     Returns ``(term_id, persisted_name)``, or ``None`` for a missing table.
+
+    *fallback_reason* marks the Term as a deterministic placeholder and records
+    why. Without it the Term is stored as ``generated``, so a later compile that
+    gets a real proposal clears an earlier placeholder.
     """
+    generation = {
+        "generation_status": "fallback" if fallback_reason else "generated",
+        "generation_note": fallback_reason,
+    }
     with write_transaction():
         tables = store().query_read(
             select(
@@ -441,6 +456,10 @@ def upsert_table_term(
             return None
 
         table = tables[0]
+        # An empty proposal would be stored as "" (never embedded, so never
+        # retrieved), and the next one as " (db.schema.table)". Use the
+        # physical table name instead.
+        name = name.strip() or table["table_name"]
         qualified_table = ".".join(
             part
             for part in (
@@ -477,7 +496,11 @@ def upsert_table_term(
                 store().query_write(
                     update(s.term)
                     .where(s.term.c.id == term_id)
-                    .values(description=description, synonyms=synonyms or [])
+                    .values(
+                        description=description,
+                        synonyms=synonyms or [],
+                        **generation,
+                    )
                 )
                 return term_id, candidate_name
             if existing:
@@ -492,6 +515,7 @@ def upsert_table_term(
                     "source": SEMANTIC_SOURCE,
                     "description": description,
                     "synonyms": synonyms or [],
+                    **generation,
                 },
                 key=["name", "source"],
                 returning=[s.term.c.id],
@@ -506,6 +530,55 @@ def upsert_table_term(
             return term_id, candidate_name
 
     raise RuntimeError(f"Could not allocate a private Term name for table {table_id}")
+
+
+def fetch_fallback_term_names(table_ids: list[str]) -> list[str]:
+    """Names of the placeholder Terms these tables represent (#533).
+
+    Read from the stored status rather than collected from compile results,
+    so a placeholder whose table failed after the Term was written is still
+    counted.
+    """
+    if not table_ids:
+        return []
+    rows = store().query_read(
+        select(s.term.c.name)
+        .select_from(s.term.join(s.table__term, s.table__term.c.term_id == s.term.c.id))
+        .where(
+            s.table__term.c.table_id.in_(table_ids),
+            s.term.c.generation_status == "fallback",
+        )
+        .distinct()
+    )
+    return sorted(row["name"] for row in rows)
+
+
+def fetch_fallback_term_names_for_database(database_name: str) -> list[str]:
+    """Names of every placeholder Term currently stored for one database."""
+    rows = store().query_read(
+        select(s.term.c.name)
+        .select_from(
+            s.term.join(s.table__term, s.table__term.c.term_id == s.term.c.id)
+            .join(
+                s.catalog_table,
+                s.catalog_table.c.id == s.table__term.c.table_id,
+            )
+            .join(
+                s.catalog_schema,
+                s.catalog_schema.c.id == s.catalog_table.c.schema_id,
+            )
+            .join(
+                s.catalog_database,
+                s.catalog_database.c.id == s.catalog_schema.c.database_id,
+            )
+        )
+        .where(
+            s.catalog_database.c.name == database_name,
+            s.term.c.generation_status == "fallback",
+        )
+        .distinct()
+    )
+    return sorted(row["name"] for row in rows)
 
 
 def fetch_term_synonyms(attr_ids: list[str]) -> dict[str, list[str]]:
@@ -657,6 +730,8 @@ def fetch_all_terms_and_attributes(
             s.column_attribute.c.term_name,
             s.column_attribute.c.source_column,
             s.catalog_column.c.name.label("column_name"),
+            s.catalog_column.c.description.label("column_description"),
+            attribute_family_prefix(s.column_attribute.c.id).label("family_prefix"),
             s.catalog_column.c.sample_values,
             s.catalog_column.c.is_unique,
             s.catalog_table.c.id.label("table_id"),
@@ -1000,6 +1075,8 @@ def _embedding_attrs_for_table(table_id: str):
             s.column_attribute.c.description,
             s.column_attribute.c.term_name,
             s.column_attribute.c.source_column,
+            s.catalog_column.c.description.label("column_description"),
+            attribute_family_prefix(s.column_attribute.c.id).label("family_prefix"),
             s.catalog_column.c.sample_values,
             s.catalog_column.c.is_unique,
             s.catalog_table.c.id.label("table_id"),
@@ -1106,6 +1183,8 @@ def fetch_term_and_column_attributes_for_embedding(
             s.column_attribute.c.description,
             s.column_attribute.c.term_name,
             s.column_attribute.c.source_column,
+            s.catalog_column.c.description.label("column_description"),
+            attribute_family_prefix(s.column_attribute.c.id).label("family_prefix"),
             s.catalog_column.c.sample_values,
             s.catalog_column.c.is_unique,
             s.catalog_table.c.id.label("table_id"),
@@ -1142,9 +1221,9 @@ def fetch_term_and_column_attributes_for_embedding(
 def fetch_column_attribute_embedding_contexts_by_column_id(
     column_id: str,
 ) -> list[tuple[dict[str, Any], list[dict[str, Any]]]]:
-    """The Term contexts a column's sample-value update invalidates.
+    """The Term contexts a column's description or sample-value update invalidates.
 
-    Sample values are part of a ColumnAttribute's embedding text, so profiling a
+    Both are part of a ColumnAttribute's embedding text, so editing either on a
     column stales every attribute on it and every term behind those.
     """
     rows = store().query_read(
@@ -1158,10 +1237,13 @@ def fetch_column_attribute_embedding_contexts_by_column_id(
             s.column_attribute.c.description,
             s.column_attribute.c.term_name,
             s.column_attribute.c.source_column,
+            s.catalog_column.c.description.label("column_description"),
+            attribute_family_prefix(s.column_attribute.c.id).label("family_prefix"),
             s.catalog_column.c.sample_values,
             s.catalog_column.c.is_unique,
             s.catalog_table.c.id.label("table_id"),
             s.catalog_table.c.name.label("table_name"),
+            s.catalog_schema.c.name.label("schema_name"),
             s.column_attribute.c.id,
         )
         .select_from(
@@ -1215,7 +1297,13 @@ def fetch_column_attribute_embedding_contexts_by_column_id(
                 "description": row["description"],
                 "term_name": row["term_name"],
                 "source_column": row["source_column"],
+                "column_description": row["column_description"],
+                "family_prefix": row["family_prefix"],
                 "sample_values": row["sample_values"],
+                "is_unique": row["is_unique"],
+                "table_id": row["table_id"],
+                "table_name": row["table_name"],
+                "schema_name": row["schema_name"],
                 "id": row["id"],
             }
         )
@@ -1381,6 +1469,33 @@ def find_column_attribute_by_column_id(column_id: str) -> str | None:
 # ---------------------------------------------------------------------------
 # Related terms
 # ---------------------------------------------------------------------------
+
+
+def fetch_semantic_coverage(
+    column_ids: list[str], table_ids: list[str]
+) -> tuple[set[str], set[str]]:
+    """``(column ids with a ColumnAttribute, table ids a semantic Term represents)``."""
+    columns: set[str] = set()
+    tables: set[str] = set()
+    if column_ids:
+        rows = store().query_read(
+            select(s.column__has_attribute.c.column_id)
+            .where(s.column__has_attribute.c.column_id.in_(column_ids))
+            .distinct()
+        )
+        columns = {str(r["column_id"]) for r in rows}
+    if table_ids:
+        rows = store().query_read(
+            select(s.table__term.c.table_id)
+            .join(s.term, s.term.c.id == s.table__term.c.term_id)
+            .where(
+                s.table__term.c.table_id.in_(table_ids),
+                s.term.c.source == SEMANTIC_SOURCE,
+            )
+            .distinct()
+        )
+        tables = {str(r["table_id"]) for r in rows}
+    return columns, tables
 
 
 def fetch_term_table_pairs(

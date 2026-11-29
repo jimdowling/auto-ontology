@@ -16,9 +16,9 @@ in foreign-key order, with the table's indexes inline, followed by
 it stopped. Creating a table is idempotent on both backends, which covers a
 table created in one RonDB region whose record never landed. An alteration is
 never edited once released; a schema change is a new one appended to the list.
-A create's text is frozen the same way: a column added later is declared in
-the schema with the id of the alteration that adds it, and stays out of the
-create. A table that needs rows from the start gets them with its create step
+A create's text is frozen the same way: a column or constraint added later is
+declared in the schema with the id of the alteration that adds it, and stays
+out of the create. A table that needs rows from the start gets them with its create step
 (:func:`_seed`).
 
 The ontology app runs :func:`migrate` at startup. It is the only writer: a
@@ -32,7 +32,7 @@ import re
 from dataclasses import dataclass
 from typing import Any, Protocol
 
-from sqlalchemy import Index, Table, select, text
+from sqlalchemy import Constraint, Index, Table, select, text
 from sqlalchemy.dialects import mysql
 from sqlalchemy.schema import CreateTable
 
@@ -60,9 +60,23 @@ class Step:
     sql: str
 
 
+def _added_name(constraint: Constraint) -> str:
+    """A constraint's name in the database: the schema's naming convention
+    applied, the table prefix included."""
+    return _DIALECT.identifier_preparer.format_constraint(constraint)
+
+
+def _added_constraint(table: Table, step_id: str) -> str:
+    """The name of the constraint the schema says step ``step_id`` adds to ``table``."""
+    return _added_name(
+        next(c for c in table.constraints if c.info.get(s.ADDED_BY) == step_id)
+    )
+
+
 #: Schema changes after the first release, appended in order and never edited.
-#: A column one of them adds carries the step's id in its ``info`` in
-#: :mod:`~auto_ontology.dal.schema`, which keeps it out of its table's create.
+#: A column or constraint one of them adds carries the step's id in its
+#: ``info`` in :mod:`~auto_ontology.dal.schema`, which keeps it out of its
+#: table's create.
 ALTERATIONS: list[Step] = [
     Step(
         id="alter:job_lease:token",
@@ -71,6 +85,37 @@ ALTERATIONS: list[Step] = [
         sql=(
             "ADD COLUMN `token` VARCHAR(64) CHARACTER SET utf8mb4 "
             "COLLATE utf8mb4_bin NULL"
+        ),
+    ),
+    Step(
+        id="alter:catalog_column:distinct_ratio",
+        table=s.catalog_column.name,
+        kind="alter",
+        sql="ADD COLUMN `distinct_ratio` DOUBLE NULL",
+    ),
+    Step(
+        id="alter:vector_row:conversation_content",
+        table=s.vector_row.name,
+        kind="alter",
+        sql=(
+            "ADD COLUMN `conversation_id` VARCHAR(191) CHARACTER SET utf8mb4 "
+            "COLLATE utf8mb4_bin NULL, "
+            "ADD COLUMN `content` MEDIUMTEXT CHARACTER SET utf8mb4 "
+            "COLLATE utf8mb4_bin NULL"
+        ),
+    ),
+    Step(
+        id="alter:term:generation_status",
+        table=s.term.name,
+        kind="alter",
+        sql=(
+            "ADD COLUMN `generation_status` VARCHAR(128) CHARACTER SET utf8mb4 "
+            "COLLATE utf8mb4_bin NOT NULL DEFAULT 'generated', "
+            "ADD COLUMN `generation_note` TEXT CHARACTER SET utf8mb4 "
+            "COLLATE utf8mb4_bin NULL, "
+            "ADD CONSTRAINT "
+            f"{_added_constraint(s.term, 'alter:term:generation_status')} "
+            "CHECK (`generation_status` IN ('generated', 'fallback'))"
         ),
     ),
 ]
@@ -121,7 +166,7 @@ def _index_clause(index: Index) -> str:
 def table_definition(table: Table) -> str:
     """The text inside ``CREATE TABLE <name> ( ... )`` for ``table``, indexes included.
 
-    Columns that an alteration adds are left out.
+    Columns and constraints that an alteration adds are left out.
     """
     create = CreateTable(table)
     create.columns = [
@@ -129,7 +174,16 @@ def table_definition(table: Table) -> str:
     ]
     ddl = str(create.compile(dialect=_DIALECT)).strip()
     body = ddl[ddl.index("(") + 1 : ddl.rindex(")")]
-    clauses = [line.strip().rstrip(",") for line in body.splitlines() if line.strip()]
+    added = tuple(
+        f"CONSTRAINT {_added_name(constraint)} "
+        for constraint in table.constraints
+        if s.ADDED_BY in constraint.info
+    )
+    clauses = [
+        clause
+        for line in body.splitlines()
+        if (clause := line.strip().rstrip(",")) and not clause.startswith(added)
+    ]
     clauses.extend(
         _index_clause(index) for index in sorted(table.indexes, key=lambda i: i.name)
     )

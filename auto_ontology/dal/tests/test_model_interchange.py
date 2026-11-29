@@ -212,6 +212,114 @@ def _document(world: World):
     )
 
 
+@pytest.mark.parametrize(
+    ("condition_column", "should_publish"),
+    [("customer_id", True), ("missing_customer_id", False)],
+    ids=["valid-control", "unresolved-column"],
+)
+def test_bound_import_does_not_publish_analysis_with_an_unresolved_column(
+    world: World,
+    monkeypatch: pytest.MonkeyPatch,
+    condition_column: str,
+    should_publish: bool,
+) -> None:
+    import psycopg
+    import yaml
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from auto_ontology.connectors.postgres import PostgresDatabase
+    from auto_ontology.server import sql_utils
+    from auto_ontology.server.model_interchange.router import router
+    from auto_ontology.server.model_interchange.schemas import ModelCustomAnalysis
+
+    # The source is the fixture Postgres, as it is for the connector tests; the
+    # catalog under test is in the store.
+    if not os.environ.get("POSTGRES_USER"):
+        pytest.skip("POSTGRES_* not set; run dev_tools.fixtures.seed_fixtures first")
+    source_url = "postgresql://{user}:{password}@{host}:{port}/{database}".format(
+        user=os.environ["POSTGRES_USER"],
+        password=os.environ["POSTGRES_PASSWORD"],
+        host=os.environ.get("POSTGRES_HOST", "localhost"),
+        port=os.environ.get("POSTGRES_PORT", "5432"),
+        database=os.environ.get("POSTGRES_DATABASE", "postgres"),
+    )
+    try:
+        source = psycopg.connect(source_url, autocommit=True, connect_timeout=3)
+    except Exception as exc:  # noqa: BLE001 -- no source, nothing to assert
+        pytest.skip(f"postgres not reachable: {exc}")
+
+    # The real Postgres source and the already-ingested catalog agree. Only the
+    # imported expression names a nonexistent column, not the catalog payload.
+    schema = f"import_680_{uuid.uuid4().hex}"
+    source.execute(f"CREATE SCHEMA {schema}")
+    try:
+        source.execute(
+            f"CREATE TABLE {schema}.orders (id integer, customer_id integer)"
+        )
+        source.execute(f"INSERT INTO {schema}.orders VALUES (1, 9), (2, 20)")
+        store().query_write(
+            s.catalog_schema.update()
+            .where(s.catalog_schema.c.id == world.schema)
+            .values(name=schema)
+        )
+        sql = (
+            f"SELECT SUM(CASE WHEN {condition_column} >= 20 THEN customer_id END) "
+            f"AS bulk_units FROM {schema}.orders"
+        )
+        # These are fixed fixture queries. The importer itself must not execute
+        # user-provided SQL to determine whether it is valid.
+        if should_publish:
+            assert source.execute(sql).fetchone()[0] == 20
+        else:
+            with pytest.raises(psycopg.errors.UndefinedColumn, match="does not exist"):
+                source.execute(sql)
+
+        document = _document(world)
+        name = f"{world.prefix}-bulk-units"
+        document.semantic_layer.custom_analyses.append(
+            ModelCustomAnalysis(
+                id=f"{world.prefix}-analysis",
+                name=name,
+                sql=sql,
+                sql_column_is=[world.customer_ref],
+            )
+        )
+        app = FastAPI()
+        app.include_router(router, prefix="/api")
+        with (
+            PostgresDatabase(source_url) as connector,
+            TestClient(app) as client,
+        ):
+            # This catalog fixture has its own logical name, and its tables are
+            # in a scratch schema of the fixture PostgreSQL database.
+            monkeypatch.setattr(connector, "_database_name", world.prefix)
+            monkeypatch.setattr(sql_utils, "get_connectors", lambda: [connector])
+            assert sql_utils.get_dialects(world.prefix) == ["postgres"]
+            response = client.post(
+                "/api/model/import?replace=false&embed=false",
+                content=yaml.safe_dump(document.model_dump()),
+                headers={"Content-Type": "application/yaml"},
+            )
+        exported = [
+            analysis.sql
+            for analysis in _document(world).semantic_layer.custom_analyses
+            if analysis.name == name
+        ]
+        if should_publish:
+            assert response.status_code == 200
+            assert exported == [sql]
+        else:
+            assert response.status_code == 422
+            detail = response.json()["detail"]
+            assert name in detail
+            assert condition_column in detail
+            assert exported == [], f"HTTP {response.status_code} published {exported}"
+    finally:
+        source.execute(f"DROP SCHEMA {schema} CASCADE")
+        source.close()
+
+
 # --------------------------------------------------------------------------
 # Bug 3 — nullability
 # --------------------------------------------------------------------------
@@ -403,6 +511,43 @@ def test_importing_an_export_into_an_empty_store_recreates_it(world) -> None:
             )
         )
         assert copied_semantic_fk == [{"use_in_join_paths": False}]
+    finally:
+        _cleanup(f"{world.prefix}-copy")
+
+
+def test_fallback_term_provenance_survives_the_round_trip(world) -> None:
+    store().query_write(
+        s.term.update()
+        .where(s.term.c.id == world.term)
+        .values(
+            generation_status="fallback",
+            generation_note="the model returned no structured result",
+        )
+    )
+    target = f"{world.prefix}-copy"
+    document = _reid(_document(world), target)
+    document.data_layer.databases[0].schemas[0].database_name = target
+    exported_term = document.semantic_layer.terms[0]
+
+    try:
+        assert exported_term.generation_status == "fallback"
+        assert (
+            exported_term.generation_note == "the model returned no structured result"
+        )
+
+        mi.apply_import_model(document, replace=False)
+
+        imported = store().query_read(
+            select(s.term.c.generation_status, s.term.c.generation_note).where(
+                s.term.c.imported_id == exported_term.id
+            )
+        )
+        assert imported == [
+            {
+                "generation_status": "fallback",
+                "generation_note": "the model returned no structured result",
+            }
+        ]
     finally:
         _cleanup(f"{world.prefix}-copy")
 

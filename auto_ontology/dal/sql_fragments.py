@@ -88,6 +88,19 @@ def column_description_expr(column=s.catalog_column) -> ColumnElement:
     )
 
 
+def column_distinct_values_expr(column=s.catalog_column) -> ColumnElement:
+    """A column's stored ``distinct_values``, ``NULL`` when it has none.
+
+    They are kept in ``catalog_column_values``. Takes the table or alias, for
+    the same reason as :func:`column_description_expr`.
+    """
+    return (
+        select(s.catalog_column_values.c.distinct_values)
+        .where(s.catalog_column_values.c.column_id == column.c.id)
+        .scalar_subquery()
+    )
+
+
 def table_description_expr(table=s.catalog_table) -> ColumnElement:
     """A table's description, falling back to the Term it represents.
 

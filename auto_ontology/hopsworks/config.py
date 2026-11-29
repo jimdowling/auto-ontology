@@ -64,6 +64,22 @@ class OntologyConfig:
     #: features of a table when it is mounted. It is sent a preview of the
     #: table's rows.
     describe_tables: bool = False
+    #: The conversation tiers' feature groups. Optional in ``ontology.yaml``:
+    #: left out, they are named after ``data_objects_fg`` and created by the
+    #: first conversation ingest.
+    conversation_fg: str = ""
+    conversation_semantic_fg: str = ""
+    one_hop_paths_fg: str = ""
+
+    def __post_init__(self) -> None:
+        stem = self.data_objects_fg.removesuffix("_data_objects")
+        for attribute, suffix in (
+            ("conversation_fg", "conversation"),
+            ("conversation_semantic_fg", "conversation_semantic"),
+            ("one_hop_paths_fg", "one_hop_paths"),
+        ):
+            if not getattr(self, attribute):
+                object.__setattr__(self, attribute, f"{stem}_{suffix}")
 
 
 class ConfigError(ValueError):
@@ -167,6 +183,9 @@ def parse(document: dict[str, Any]) -> OntologyConfig:
             semantic_compilation=bool(document.get("semantic_compilation", True)),
             mount_tables=mount_tables,
             describe_tables=describe_tables,
+            conversation_fg=groups.get("conversation") or "",
+            conversation_semantic_fg=groups.get("conversation_semantic") or "",
+            one_hop_paths_fg=groups.get("one_hop_paths") or "",
         )
     except KeyError as missing:
         raise ConfigError(f"ontology.yaml is missing {missing}") from None

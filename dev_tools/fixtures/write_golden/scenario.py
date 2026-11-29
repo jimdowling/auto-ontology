@@ -644,28 +644,6 @@ def _(c: Context) -> Any:
     )
 
 
-@step("semantic_fk.delete")
-def _(c: Context) -> Any:
-    from auto_ontology.dal import attributes
-
-    return c.call(
-        attributes.delete_semantic_fk,
-        c.column("pagila.public.film_actor.actor_id"),
-        c.attribute("Actor", "actor id"),
-    )
-
-
-@step("semantic_fk.delete.again")
-def _(c: Context) -> Any:
-    from auto_ontology.dal import attributes
-
-    return c.call(
-        attributes.delete_semantic_fk,
-        c.column("pagila.public.film_actor.actor_id"),
-        c.attribute("Actor", "actor id"),
-    )
-
-
 # ---------------------------------------------------------------------------
 # Catalog nodes
 # ---------------------------------------------------------------------------

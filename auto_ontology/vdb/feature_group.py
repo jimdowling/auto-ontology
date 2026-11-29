@@ -14,8 +14,13 @@ remove vectors.
 
 The vector index can only be searched by similarity, so what each feature
 group holds is also recorded in the ``vector_row`` table; deletes by database
-read their ids from it, and reconciliation compares its text hashes with the
-ontology's current text.
+or by conversation read their ids from it, reconciliation compares its text
+hashes with the ontology's current text, and a search of the stored text
+(:meth:`FeatureGroupVDB.ids_with_content_containing`) reads its copy.
+
+A write always replaces the vector stored under the record's id: the feature
+group is keyed by it, so upstream's append-unless-``upsert`` does not exist
+here and the ``upsert`` argument is accepted and ignored.
 
 Online writes go through Kafka and OnlineFS. :meth:`write_to_index` waits for
 the online ingestion and counts a batch as written only when no row FAILED or
@@ -31,11 +36,12 @@ import hashlib
 import json
 import logging
 import math
+import uuid
 from collections.abc import Iterable, Sequence
 from typing import Any
 
 import numpy as np
-from sqlalchemy import select, text
+from sqlalchemy import func, or_, select, text
 
 from auto_ontology.dal import ops
 from auto_ontology.dal import schema as s
@@ -92,6 +98,25 @@ def filter_key(value: Any) -> str:
     the analyzer keeps as it is.
     """
     return text_hash(str(value))[:32]
+
+
+#: Namespace for the row keys of record ids too long to be one.
+_ROW_KEY_NAMESPACE = uuid.UUID("6f1d3c52-8e0a-4b7e-9a51-2c4f0d7b9e13")
+#: The longest id stored as it is: ``vector_row.id``'s length.
+_ROW_KEY_LENGTH = 64
+
+
+def row_key(node_id: Any) -> str:
+    """The feature group's key for a record id.
+
+    The id itself, exactly as given, or a uuid derived from it when it is
+    longer than a key may be: a conversation path's id names both its ends.
+    Hits still carry the id in their metadata.
+    """
+    key = str(node_id)
+    if len(key) <= _ROW_KEY_LENGTH:
+        return key
+    return str(uuid.uuid5(_ROW_KEY_NAMESPACE, key))
 
 
 def _flatten(records: Iterable[Any]) -> Iterable[dict[str, Any]]:
@@ -205,7 +230,9 @@ class FeatureGroupVDB:
                     f"{self.collection_name}: embedding of {len(embedding)} dimensions, "
                     f"the feature group holds {self.dimension}"
                 )
-            row = {"id": str(node_id), "text": text}
+            row = {"id": row_key(node_id), "text": text}
+            conversation = metadata.get("conversation_id")
+            row["conversation_id"] = None if conversation is None else str(conversation)
             for key in PROMOTED:
                 value = metadata.get(key)
                 row[key] = None if value is None else str(value)
@@ -227,11 +254,15 @@ class FeatureGroupVDB:
                 f"{self.collection_name}: online ingestion {ingestion.id} ended {sorted(statuses)}"
             )
 
-    def write_to_index(self, records: list, batch_size: int = 500, **_: Any) -> int:
+    def write_to_index(
+        self, records: list, batch_size: int = 500, *, upsert: bool = False, **_: Any
+    ) -> int:
         """Upsert the records' vectors by id; returns how many were written.
 
-        Raises :class:`VectorIngestionError` when a batch's online ingestion
-        reports failed or ignored rows; the batches before it stay written.
+        Always an upsert, whatever ``upsert`` says: the feature group has one
+        row per id. Raises :class:`VectorIngestionError` when a batch's online
+        ingestion reports failed or ignored rows; the batches before it stay
+        written.
         """
         import pandas as pd
 
@@ -243,7 +274,7 @@ class FeatureGroupVDB:
         for batch in ops.chunks(rows, batch_size):
             keyed = [
                 {
-                    **row,
+                    **{k: v for k, v in row.items() if k != "conversation_id"},
                     **{
                         key: filter_key(row[key])
                         for key in KEYED
@@ -270,6 +301,8 @@ class FeatureGroupVDB:
                         "database_name": row["database_name"],
                         "label": row["label"],
                         "text_hash": row_hash(row["text"]),
+                        "conversation_id": row["conversation_id"],
+                        "content": row["text"],
                     }
                     for row in batch
                 ],
@@ -278,6 +311,8 @@ class FeatureGroupVDB:
                     "database_name": new.database_name,
                     "label": new.label,
                     "text_hash": new.text_hash,
+                    "conversation_id": new.conversation_id,
+                    "content": new.content,
                     "written_at": text("CURRENT_TIMESTAMP(6)"),
                 },
             )
@@ -335,7 +370,7 @@ class FeatureGroupVDB:
                 ids.append(str(node_id))
                 texts[str(node_id)] = text
         stored: dict[str, str] = {}
-        for batch in ops.chunks(ids):
+        for batch in ops.chunks([row_key(node_id) for node_id in ids]):
             for hit in store().query_read(
                 select(s.vector_row.c.id, s.vector_row.c.text_hash).where(
                     s.vector_row.c.collection == self.collection_name,
@@ -347,7 +382,7 @@ class FeatureGroupVDB:
             row
             for row in rows
             if (node_id := str((row.get("metadata") or {}).get("id") or "")) in texts
-            and stored.get(node_id) != row_hash(texts[node_id])
+            and stored.get(row_key(node_id)) != row_hash(texts[node_id])
         ]
         return changed, ids
 
@@ -359,7 +394,7 @@ class FeatureGroupVDB:
     ) -> int:
         """Remove the database's vectors whose ids are not in ``keep``, only of
         ``labels`` when given; returns how many."""
-        kept = set(keep)
+        kept = {row_key(node_id) for node_id in keep}
         conditions = [s.vector_row.c.database_name == database_name]
         if labels:
             conditions.append(s.vector_row.c.label.in_(list(labels)))
@@ -375,7 +410,47 @@ class FeatureGroupVDB:
         return self._remove(self._ids())
 
     def delete_by_id(self, node_id: str) -> int:
-        return self._remove(self._ids(s.vector_row.c.id == node_id))
+        return self._remove(self._ids(s.vector_row.c.id == row_key(node_id)))
+
+    def delete_by_conversation(self, database_name: str, conversation_id: str) -> int:
+        """Remove one transcript's vectors in ``database_name``; returns how many.
+
+        Narrower than :meth:`delete_by_database`, which would take every other
+        transcript sharing the database with it.
+        """
+        return self._remove(
+            self._ids(
+                s.vector_row.c.database_name == database_name,
+                s.vector_row.c.conversation_id == str(conversation_id),
+            )
+        )
+
+    def ids_with_content_containing(
+        self, node_ids: list[str], fragment: str
+    ) -> list[str]:
+        """Those of ``node_ids`` whose stored text holds ``fragment``, literally.
+
+        Read from ``vector_row``'s copy of the text. A vector written before
+        that copy was kept has none and is reported as holding the fragment:
+        the caller then rewrites it, which records its text.
+        """
+        by_key = {row_key(node_id): node_id for node_id in node_ids}
+        found: list[str] = []
+        for batch in ops.chunks(list(by_key)):
+            found.extend(
+                by_key[row["id"]]
+                for row in store().query_read(
+                    select(s.vector_row.c.id).where(
+                        s.vector_row.c.collection == self.collection_name,
+                        s.vector_row.c.id.in_(batch),
+                        or_(
+                            s.vector_row.c.content.is_(None),
+                            func.locate(fragment, s.vector_row.c.content) > 0,
+                        ),
+                    )
+                )
+            )
+        return found
 
     def _filter(self, fg: Any, where: dict[str, Any] | None) -> Any:
         condition = None
@@ -430,9 +505,9 @@ class FeatureGroupVDB:
             results.append(converted[:top_k])
         return results
 
-    def run(self, records: list) -> int:
+    def run(self, records: list, *, upsert: bool = False) -> int:
         self.create_index()
-        return self.write_to_index(records)
+        return self.write_to_index(records, upsert=upsert)
 
     def close(self) -> None:
         """Nothing to release: the hopsworks client is process-wide."""

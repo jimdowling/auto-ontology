@@ -75,6 +75,13 @@ class FakeStore:
     def get_feature_groups(self) -> list[Any]:
         return list(self.groups)
 
+    def get_external_feature_group(self, name: str, version: int) -> Any:
+        return next(
+            group
+            for group in self.groups
+            if (group.name, group.version) == (name, version)
+        )
+
     def create_external_feature_group(self, **fields: Any) -> FakeFeatureGroup:
         return FakeFeatureGroup(self, **fields)
 
@@ -121,7 +128,15 @@ class FakeSource:
         return list(self.tables)
 
     def get_feature_groups(self) -> list[Any]:
-        return [group for group in self._store.groups if group.data_source is not None]
+        # As the client lists them: enough to know a feature group by, and
+        # not a handle it can be changed through.
+        return [
+            SimpleNamespace(
+                name=group.name, version=group.version, data_source=group.data_source
+            )
+            for group in self._store.groups
+            if group.data_source is not None
+        ]
 
 
 def inferred(

@@ -177,9 +177,17 @@ class Mounter:
         if self._reading is None:
             self._reading = list(self._data_source.get_feature_groups())
         existing = next((fg for fg in self._reading if _reads(fg, table)), None)
-        if existing is not None:
-            return self._extend(existing, table)
-        return self._create(table)
+        if existing is None:
+            return self._create(table)
+        # What the data source lists is fetched again by name: the client
+        # hands an external feature group back from that listing as an
+        # ordinary one, and the server refuses a change made through it.
+        return self._extend(
+            self._feature_store.get_external_feature_group(
+                existing.name, existing.version
+            ),
+            table,
+        )
 
     def _source_table(self, table: Table) -> Any:
         if self._tables is None:

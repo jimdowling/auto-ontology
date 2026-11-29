@@ -7976,7 +7976,7 @@
     },
     "/api/graph": {
       "get": {
-        "description": "Where the graph is published and what it holds: the publish time, the\ngraph model version, and the count of each label and relationship type.\n\n``published`` is false, with no counts, before the graph job first ran.",
+        "description": "Where the graph is published and what it holds: the checkpoint, the\npublish time, the graph model version, and the count of each label and\nrelationship type.\n\n``published`` is false, with no counts, before the graph job first ran.",
         "operationId": "get_graph_api_graph_get",
         "responses": {
           "200": {

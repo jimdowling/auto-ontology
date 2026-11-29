@@ -103,10 +103,14 @@ def test_the_published_graph_holds_the_ontology(catalog: None, tmp_path: Path) -
     assert counts["Column"] == 4
     assert counts["CONTAINS"] == 1 + 2 + 4
 
+    [checkpoint] = list(target.iterdir())
+    assert checkpoint.name.startswith("checkpoint-")
+
     db = open_graph(target)
     try:
         facts = describe(db)
         assert facts["name"] == "sales-ontology"
+        assert facts["checkpoint"] == checkpoint.name
         assert facts["graph_model"] == 1
         assert facts["nodes"]["Term"] == 1
         assert facts["relationships"]["FOREIGN_KEY"] == 1
@@ -147,9 +151,9 @@ def test_the_published_graph_holds_the_ontology(catalog: None, tmp_path: Path) -
     finally:
         db.close()
 
-    # One checkpoint with an empty log: each segment is its 8-byte header alone.
-    assert [segment.stat().st_size for segment in (target / "wal").glob("*.log")] == [8]
-    assert not list(tmp_path.glob(".relate.db.*"))
+    # An empty log: each segment is its 8-byte header alone.
+    wal = (checkpoint / "wal").glob("*.log")
+    assert [segment.stat().st_size for segment in wal] == [8]
 
 
 def test_a_new_publish_replaces_the_graph_and_open_readers_keep_theirs(
@@ -162,6 +166,7 @@ def test_a_new_publish_replaces_the_graph_and_open_readers_keep_theirs(
 
     target = tmp_path / "relate.db"
     publish("sales-ontology", target)
+    [first] = list(target.iterdir())
     before = open_graph(target)
     try:
         store().query_write(
@@ -177,4 +182,6 @@ def test_a_new_publish_replaces_the_graph_and_open_readers_keep_theirs(
             after.close()
     finally:
         before.close()
-    assert not list(tmp_path.glob(".relate.db.*"))
+    # A new name, never the old path: a HopsFS mount keeps the old files' sizes.
+    [second] = list(target.iterdir())
+    assert second.name > first.name

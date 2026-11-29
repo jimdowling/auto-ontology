@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import shutil
 import stat
 from pathlib import Path
 
@@ -15,21 +16,28 @@ import relate
 from auto_ontology.graph import publish, reader
 
 
-def _published(path: Path) -> Path:
-    db = relate.connect(str(path))
+def _published(
+    directory: Path, checkpoint: str = "checkpoint-20261128T000000000000Z-a"
+) -> Path:
+    db = relate.connect(str(directory / checkpoint))
     db.execute(
         "CREATE (:Ontology {name: 'sales', published_at: '2026-11-28T00:00:00', "
         "graph_model: 1})-[:ABOUT]->(:Term {name: 'Customer'})"
     )
     db.close()
-    return path
+    return directory
 
 
-def test_a_published_graph_opens_read_only(tmp_path: Path) -> None:
-    db = reader.open_graph(_published(tmp_path / "relate.db"))
+def test_the_newest_checkpoint_opens_read_only(tmp_path: Path) -> None:
+    directory = tmp_path / "relate.db"
+    (directory / "checkpoint-20261127T000000000000Z-z").mkdir(parents=True)
+    _published(directory)
+    assert reader.latest_checkpoint(directory).name.endswith("Z-a")
+    db = reader.open_graph(directory)
     try:
         assert reader.describe(db) == {
             "name": "sales",
+            "checkpoint": None,
             "published_at": "2026-11-28T00:00:00",
             "graph_model": 1,
             "nodes": {"Ontology": 1, "Term": 1},
@@ -47,23 +55,46 @@ def test_nothing_published_is_reported_without_waiting(
     monkeypatch.setattr(reader.time, "sleep", pytest.fail)
     with pytest.raises(reader.GraphNotPublishedError):
         reader.open_graph(tmp_path / "relate.db")
+    (tmp_path / "relate.db").mkdir()
+    with pytest.raises(reader.GraphNotPublishedError):
+        reader.open_graph(tmp_path / "relate.db")
 
 
-def test_a_reader_retries_while_a_publish_swaps_the_graph(
+def test_a_reader_retries_when_a_publish_replaces_its_checkpoint(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    target = tmp_path / "relate.db"
-    (tmp_path / ".relate.db.old-1").mkdir()
-    sleeps: list[float] = []
+    directory = tmp_path / "relate.db"
+    old = "checkpoint-20261128T000000000000Z-a"
+    _published(directory, old)
+    connect = relate.connect
+    opened: list[str] = []
 
-    def publish_finishes(seconds: float) -> None:
-        sleeps.append(seconds)
-        if len(sleeps) == 2:
-            _published(target)
+    def publish_during_open(path: str, **kwargs):
+        if not kwargs.get("read_only"):
+            return connect(path, **kwargs)
+        opened.append(Path(path).name)
+        if Path(path).name == old:
+            _published(directory, "checkpoint-20261128T000001000000Z-b")
+            shutil.rmtree(directory / old)
+            raise relate.OperationalError(
+                "read-only open requires an existing database"
+            )
+        return connect(path, **kwargs)
 
-    monkeypatch.setattr(reader.time, "sleep", publish_finishes)
-    reader.open_graph(target).close()
-    assert len(sleeps) == 2
+    monkeypatch.setattr(reader.relate, "connect", publish_during_open)
+    monkeypatch.setattr(reader.time, "sleep", lambda seconds: None)
+    reader.open_graph(directory).close()
+    assert opened == [old, "checkpoint-20261128T000001000000Z-b"]
+
+
+def test_a_broken_checkpoint_is_not_retried(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    directory = tmp_path / "relate.db"
+    (directory / "checkpoint-20261128T000000000000Z-a").mkdir(parents=True)
+    monkeypatch.setattr(reader.time, "sleep", pytest.fail)
+    with pytest.raises(relate.OperationalError):
+        reader.open_graph(directory)
 
 
 def _fake_cli(directory: Path, version: str) -> None:

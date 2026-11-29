@@ -24,8 +24,9 @@ router = APIRouter()
 
 @router.get("/graph")
 def get_graph() -> dict[str, Any]:
-    """Where the graph is published and what it holds: the publish time, the
-    graph model version, and the count of each label and relationship type.
+    """Where the graph is published and what it holds: the checkpoint, the
+    publish time, the graph model version, and the count of each label and
+    relationship type.
 
     ``published`` is false, with no counts, before the graph job first ran.
     """

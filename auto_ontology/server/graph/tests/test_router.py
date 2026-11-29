@@ -35,7 +35,9 @@ def test_before_the_first_publish_the_graph_is_not_published(
 
 
 def test_a_published_graph_is_described(client: TestClient, tmp_path: Path) -> None:
-    db = relate.connect(str(tmp_path / "relate.db"))
+    db = relate.connect(
+        str(tmp_path / "relate.db" / "checkpoint-20261128T000000000000Z-a")
+    )
     db.execute(
         "CREATE (:Ontology {name: 'sales', published_at: '2026-11-28T00:00:00', "
         "graph_model: 1})"

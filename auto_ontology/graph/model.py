@@ -35,6 +35,10 @@ from auto_ontology.semantic.constants import (
 #: before relying on a label or property.
 GRAPH_MODEL = 1
 
+#: The published directory holds one ``checkpoint-<UTC time>-<id>`` store;
+#: names sort by publish time.
+CHECKPOINT_PREFIX = "checkpoint-"
+
 ONTOLOGY = "Ontology"
 TAG = "Tag"
 ACRONYM = "Acronym"

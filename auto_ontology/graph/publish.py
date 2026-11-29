@@ -6,8 +6,9 @@
 
 The graph job is the graph's only writer. It writes a fresh relate store on the
 container's own disk, so the write-ahead log never touches HopsFS; clones it
-with ``relate clone``, which leaves a store whose log is empty; and puts that
-clone in place of the published one. Readers open the published store
+with ``relate clone``, which leaves a store whose log is empty; and adds that
+clone to the published directory as a new ``checkpoint-<UTC time>-<id>``
+directory, removing the one before. Readers open the newest checkpoint
 read-only (:mod:`auto_ontology.graph.reader`).
 """
 
@@ -30,6 +31,7 @@ import relate
 from auto_ontology.dal.session import store
 from auto_ontology.dal.types import utcnow
 from auto_ontology.graph import model
+from auto_ontology.graph.model import CHECKPOINT_PREFIX
 
 logger = logging.getLogger(__name__)
 
@@ -61,7 +63,9 @@ def _batches(rows: list[dict[str, Any]]) -> Iterable[list[dict[str, Any]]]:
         yield rows[start : start + BATCH_ROWS]
 
 
-def write_graph(db: relate.Connection, name: str) -> dict[str, int]:
+def write_graph(
+    db: relate.Connection, name: str, checkpoint: str, published_at: str
+) -> dict[str, int]:
     """Write the whole graph into ``db``, which must be empty.
 
     Returns the count written per label and relationship type. Relationships
@@ -104,10 +108,12 @@ def write_graph(db: relate.Connection, name: str) -> dict[str, int]:
         counts[edges.type] = counts.get(edges.type, 0) + written
     db.execute(
         f"CREATE (:{model.ONTOLOGY} "
-        "{name: $name, published_at: $published_at, graph_model: $graph_model})",
+        "{name: $name, checkpoint: $checkpoint, published_at: $published_at, "
+        "graph_model: $graph_model})",
         {
             "name": name,
-            "published_at": utcnow().isoformat(),
+            "checkpoint": checkpoint,
+            "published_at": published_at,
             "graph_model": model.GRAPH_MODEL,
         },
     )
@@ -150,28 +156,37 @@ def _copy_tree(source: Path, target: Path) -> None:
             shutil.copyfile(Path(directory) / file, target / relative / file)
 
 
-def _replace(stage: Path, target: Path) -> None:
-    """Put ``stage`` at ``target``, leaving no window in which a half-copied
-    store is readable there. A reader that opens during the two renames finds
-    nothing and retries."""
-    parent = target.parent
-    if not parent.is_dir():
-        raise GraphPublishError(f"{parent} does not exist")
-    # Leftovers of a run killed mid-publish: only the graph job writes here.
-    for leftover in parent.glob(f".{target.name}.*"):
-        shutil.rmtree(leftover, ignore_errors=True)
-    token = uuid.uuid4().hex[:12]
-    incoming = parent / f".{target.name}.tmp-{token}"
-    outgoing = parent / f".{target.name}.old-{token}"
+def _install(stage: Path, target: Path, checkpoint: str) -> Path:
+    """Add ``stage`` to ``target`` as ``checkpoint`` and remove everything else
+    there; returns the checkpoint's path.
+
+    A checkpoint never takes a name a reader has opened before: a HopsFS mount
+    keeps the sizes of the files it has read under a path, so a store replaced
+    under the same name reads back corrupt in a pod that read the old one.
+    The rename is what makes a half-copied store invisible to readers.
+    """
+    if not target.parent.is_dir():
+        raise GraphPublishError(f"{target.parent} does not exist")
+    target.mkdir(exist_ok=True)
+    incoming = target / f".tmp-{checkpoint}"
+    published = target / checkpoint
     _copy_tree(stage, incoming)
-    if target.exists():
-        target.rename(outgoing)
-    incoming.rename(target)
-    shutil.rmtree(outgoing, ignore_errors=True)
+    incoming.rename(published)
+    # Only the graph job writes here: the previous checkpoint, and whatever a
+    # run killed mid-publish left behind.
+    for other in target.iterdir():
+        if other == published:
+            continue
+        if other.is_dir():
+            shutil.rmtree(other, ignore_errors=True)
+        else:
+            other.unlink(missing_ok=True)
+    return published
 
 
 def publish(name: str, target: Path) -> dict[str, int]:
-    """Rebuild the graph from the store and publish it at ``target``.
+    """Rebuild the graph from the store and publish it as a new checkpoint in
+    the directory ``target``.
 
     Returns the counts :func:`write_graph` wrote. Raises
     :class:`GraphPublishError` when the CLI is missing or mismatched, the clone
@@ -179,6 +194,8 @@ def publish(name: str, target: Path) -> dict[str, int]:
     graph is then left as it was.
     """
     cli = relate_cli()
+    now = utcnow()
+    checkpoint = f"{CHECKPOINT_PREFIX}{now:%Y%m%dT%H%M%S%fZ}-{uuid.uuid4().hex[:8]}"
     work = _work_dir(name)
     shutil.rmtree(work, ignore_errors=True)
     work.mkdir(parents=True)
@@ -186,7 +203,7 @@ def publish(name: str, target: Path) -> dict[str, int]:
     try:
         db = relate.connect(str(local))
         try:
-            counts = write_graph(db, name)
+            counts = write_graph(db, name, checkpoint, now.isoformat())
         finally:
             db.close()
         clone = subprocess.run(
@@ -207,8 +224,8 @@ def publish(name: str, target: Path) -> dict[str, int]:
             raise GraphPublishError(
                 f"the clone holds {cloned} nodes, {written} were written"
             )
-        _replace(stage, target)
+        published = _install(stage, target, checkpoint)
     finally:
         shutil.rmtree(work, ignore_errors=True)
-    logger.info("Published the ontology graph at %s: %s", target, counts)
+    logger.info("Published the ontology graph at %s: %s", published, counts)
     return counts

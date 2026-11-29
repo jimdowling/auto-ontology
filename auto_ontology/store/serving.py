@@ -14,10 +14,17 @@ One :class:`GraphService` per app process and store. Under its local ``base``:
                    writer thread only
 
 **Reads** come from an accepted generation, so nothing a request reads can be
-an edit that is later refused, and no read waits behind a write. A request
-pins one generation for all its calls (:meth:`GraphService.reading`). While a
-pin on an older generation is alive, that generation's handles and directory
-stay; they go when its last pin is released.
+an edit that is later refused, and no read waits for a write's lock or behind
+its transaction. A request pins one generation for all its calls
+(:meth:`GraphService.reading`). While a pin on an older generation is alive,
+that generation's handles and directory stay; they go when its last pin is
+released.
+
+What a read does wait for, with relate 1.4.0, is every open and close of a
+handle anywhere in the process: ``relate.connect`` and ``Connection.close``
+keep the interpreter lock for their whole length, which grows with the store,
+where ``execute`` gives it up. A write opens and closes its candidate, its
+publish opens the upload to count it, and the swap opens a handle per reader.
 
 **A write** (:meth:`GraphService.writing`) holds the service's write mutex and
 the lease, works on a fresh copy of the accepted generation in one relate
@@ -356,7 +363,8 @@ class GraphService:
 
     Nothing is opened before :meth:`start`. The first start also sets
     ``RELATE_LOAD_THREADS=1`` in the process's environment unless it is set:
-    relate otherwise loads a store on a thread per core, and keeps them.
+    relate 1.4.0 otherwise loads a store on a pool of threads, 20 on a
+    machine of 20 cores, that stays after the open.
     """
 
     def __init__(
@@ -638,12 +646,16 @@ class GraphService:
     def _unpin(self, snapshot: _Snapshot) -> None:
         with self._lock:
             snapshot.pins -= 1
-            # Not in _snapshots any more: stop() closed it.
+            # Not in _snapshots any more: stop() closed it. A service started
+            # again has another snapshot there, of the same id if the head
+            # did not move.
             idle = (
                 snapshot.pins == 0
                 and snapshot is not self._current
-                and self._snapshots.pop(snapshot.head.id, None) is not None
+                and self._snapshots.get(snapshot.head.id) is snapshot
             )
+            if idle:
+                del self._snapshots[snapshot.head.id]
         if idle:
             self._retire(snapshot)
 

@@ -143,6 +143,9 @@ def test_a_generation_nobody_reads_goes_at_the_swap(
 
 
 def test_a_read_does_not_wait_behind_a_long_write(service: GraphService) -> None:
+    # On a store of a few nodes: no read waits for the write's locks or behind
+    # its transaction. What the opens and closes of a write cost a read at
+    # the reference size is measured by serving_timing.
     sleep = 2.0
     in_the_body = threading.Event()
 
@@ -374,7 +377,7 @@ def test_the_head_check_serves_what_a_job_publishes_and_never_an_older_generatio
 
 
 @pytest.mark.parametrize("failing", ["install", "swap"])
-def test_a_failure_after_acceptance_leaves_the_edit_accepted_and_the_head_check_serves_it(
+def test_an_edit_accepted_and_then_not_installed_stands_and_the_head_check_serves_it(
     started: Lineage, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failing: str
 ) -> None:
     owner, name = {
@@ -452,6 +455,16 @@ def test_stop_leaves_no_thread_and_no_open_handle(
     # The one that was stopped starts again, on what the other published.
     assert service.start() == more.head
     assert _served(service) == ["kept", "more"]
+    # A request that outlives a stop and a start releases nothing of the
+    # service that runs now, which serves the same generation.
+    with service.reading() as outliving:
+        service.stop()
+        service.start()
+    with pytest.raises(ServiceStoppedError):
+        outliving.read("RETURN 1")
+    with service.writing("after-the-restart") as tx:
+        _add(tx, "last")
+    assert _served(service) == ["kept", "last", "more"]
     service.stop()
     assert _threads() == []
     assert all(db.closed for _, _, db in opened)
@@ -600,9 +613,11 @@ def test_what_an_earlier_process_left_under_the_base_is_cleared_at_the_start(
 
 
 def test_the_timing_report_has_every_step_of_a_write(service: GraphService) -> None:
-    samples = serving_timing.measure(service, edits=2)
+    with serving_timing.reads_meanwhile(service) as waits:
+        samples = serving_timing.measure(service, edits=2)
 
     assert set(samples) == set(serving_timing.STEPS)
     assert {len(values) for values in samples.values()} == {2}
     report = serving_timing.report(samples)
     assert all(label in report for label in serving_timing.STEPS.values())
+    assert waits and "during" in serving_timing.report_reads("during", waits)

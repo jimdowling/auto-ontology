@@ -19,6 +19,7 @@ from auto_ontology.store import lease as leases
 from auto_ontology.store.errors import (
     HeadMovedError,
     HistoryMissingError,
+    LeaseLostError,
     NotUploadingError,
 )
 from auto_ontology.store.lineage import Counts
@@ -211,3 +212,44 @@ def test_the_table_refuses_a_duplicate_generation_and_an_unknown_state(
         )
     with pytest.raises(DBAPIError, match="state_value"):
         store().query_write(s.ontology_checkpoint.update().values(state="published"))
+
+
+@pytest.mark.database
+def test_marking_lost_takes_accepted_generations_below_the_head_only(
+    clean_history: None,
+) -> None:
+    zero = history.head("graph")
+    with leases.held(**support.QUICK) as lease:
+        history.register(lease, "graph", "c1", parent=zero)
+        one = _accept(lease, "c1", zero)
+        history.register(lease, "graph", "c2", parent=one)
+        two = _accept(lease, "c2", one)
+        history.register(lease, "graph", "c3", parent=two)
+        named = ["c1", "c2", "c3", zero.id, "nobody"]
+
+        assert history.mark_lost(lease, "vectors", named) == ()
+        assert history.mark_lost(lease, "graph", named) == ("c1",)
+        assert history.mark_lost(lease, "graph", named) == ()
+
+    assert _generations() == [
+        (zero.id, 0, history.ACCEPTED),
+        ("c1", 1, history.LOST),
+        ("c2", 2, history.ACCEPTED),
+        ("c3", None, history.UPLOADING),
+    ]
+    assert history.head("graph") == two
+
+
+@pytest.mark.database
+def test_a_holder_whose_lease_was_released_marks_nothing_lost(
+    clean_history: None,
+) -> None:
+    zero = history.head("graph")
+    with leases.held(**support.QUICK) as lease:
+        history.register(lease, "graph", "c1", parent=zero)
+        one = _accept(lease, "c1", zero)
+        history.register(lease, "graph", "c2", parent=one)
+        _accept(lease, "c2", one)
+    with pytest.raises(LeaseLostError):
+        history.mark_lost(lease, "graph", ["c1"])
+    assert history.state("c1") == history.ACCEPTED

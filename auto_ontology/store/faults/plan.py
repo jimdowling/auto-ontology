@@ -15,10 +15,7 @@ beyond its entry here:
    ``<control>/<barrier>.json`` instead, kill that role from outside, and
    expect neither an exit status of 0 nor a result from it.
 4. Afterwards every ``<results>/<role>.json`` but a killed role's says
-   ``"ok": true``, and every role started and not killed has one. A scenario
-   with a ``gap`` is the exception: it states what the plan requires and the
-   library does not do yet, so it is expected to fail, in the way its gap
-   says, until the library closes it.
+   ``"ok": true``, and every role started and not killed has one.
 
 The roles of a phase order themselves through barriers, so a driver never
 sequences inside a phase. Importing this module touches neither the database
@@ -54,8 +51,6 @@ class Scenario:
     #: have to share its local disk. A driver never starts them. One that its
     #: parent does not kill leaves a result like any other role.
     children: tuple[str, ...] = ()
-    #: What the plan requires here that the library does not do yet.
-    gap: str | None = None
 
     @property
     def roles(self) -> tuple[str, ...]:
@@ -71,7 +66,6 @@ class Scenario:
             if self.kill is None
             else {"role": self.kill.role, "barrier": self.kill.barrier},
             "children": list(self.children),
-            "gap": self.gap,
         }
 
 
@@ -168,11 +162,16 @@ _ALL = (
             "a head is there again, and the history says which generation is lost"
         ),
         phases=(("restorer",), ("reader",)),
-        gap=(
-            "D12, recovery epoch: a restore has to mark the rows whose directory "
-            "is gone as lost. restore() marks nothing, so the history still calls "
-            "the lost generation accepted"
+    ),
+    Scenario(
+        name="reference-size",
+        shows=(
+            "a store of the reference size, 36,000 nodes and 87,500 "
+            "relationships, published, edited ten times on one check-out and "
+            "ten times on a check-out each, and read: what a publish, an edit "
+            "and a check-out cost at that size"
         ),
+        phases=(("writer",), ("reader",)),
     ),
 )
 

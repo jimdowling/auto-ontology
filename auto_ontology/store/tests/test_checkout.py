@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import shutil
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -22,6 +23,7 @@ from auto_ontology.store.errors import (
     HeadCorruptError,
     NotInitialisedError,
     RetiredWhileCopyingError,
+    UnknownCheckpointError,
 )
 from auto_ontology.store.files import CHECKPOINT_PREFIX, LocalFileStore
 from auto_ontology.store.history import Head
@@ -191,3 +193,19 @@ def test_two_publishes_while_a_reader_is_copying(
     latest = checkout(started, tmp_path / "latest")
     assert latest.head == third
     assert support.tables(latest.path) == ["first", "second", "third"]
+
+
+def test_a_head_of_another_graph_model_is_refused_at_once(
+    started: Lineage, tmp_path: Path
+) -> None:
+    head = _publish(started, tmp_path / "w0", "first")
+    reading = support.Hooked(LocalFileStore(_root(started)), "fetch")
+    newer_build = dataclasses.replace(started, files=reading, model=started.model + 1)
+
+    with pytest.raises(UnknownCheckpointError, match="graph model"):
+        checkout(newer_build, tmp_path / "copy")
+
+    # Verified, refused, and not tried again: waiting does not change a model.
+    assert reading.calls == [head.id]
+    assert not (tmp_path / "copy").exists()
+    assert support.tables(checkout(started, tmp_path / "copy").path) == ["first"]

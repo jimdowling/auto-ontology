@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import os
 import threading
 import time
@@ -15,7 +16,11 @@ from pathlib import Path
 import pytest
 
 from auto_ontology.store import history, manifest
-from auto_ontology.store.errors import CheckpointCorruptError, NotInitialisedError
+from auto_ontology.store.errors import (
+    CheckpointCorruptError,
+    NotInitialisedError,
+    UnknownCheckpointError,
+)
 from auto_ontology.store.files import CHECKPOINT_PREFIX, LocalFileStore
 from auto_ontology.store.history import Head
 from auto_ontology.store.installer import STALE_STAGING_SECONDS, Installer
@@ -185,3 +190,18 @@ def test_a_new_process_finds_what_is_installed_and_clears_stale_staging(
     assert restarted.install().checkpoint_id == head.id
     assert counting.calls == []
     assert history.head("graph") == head
+
+
+def test_a_generation_of_another_graph_model_is_not_installed(
+    started: Lineage, tmp_path: Path
+) -> None:
+    _publish(started, tmp_path / "w", "orders")
+    older_build = dataclasses.replace(started, model=started.model - 1)
+    installer = Installer(older_build, tmp_path / "app")
+
+    with pytest.raises(UnknownCheckpointError):
+        installer.install()
+
+    assert installer.current() is None
+    assert _accepted(tmp_path / "app") == []
+    assert list((tmp_path / "app" / "staging").iterdir()) == []

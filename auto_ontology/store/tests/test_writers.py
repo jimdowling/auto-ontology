@@ -25,6 +25,7 @@ from auto_ontology.store.checkout import checkout
 from auto_ontology.store.errors import (
     LeaseHeldError,
     LeaseLostError,
+    LegacyStoreError,
     NotInitialisedError,
 )
 from auto_ontology.store.files import CHECKPOINT_PREFIX, LocalFileStore
@@ -58,6 +59,30 @@ def test_a_job_finds_generation_zero_not_initialised(
             pass
     # The refused writer gave the lease back.
     assert first_start(lineage, tmp_path / "base", support.schema).generation == 1
+
+
+def test_a_system_of_the_earlier_layout_is_not_started_as_an_empty_store(
+    lineage: Lineage, tmp_path: Path
+) -> None:
+    legacy = tmp_path / "system" / "relate.db"
+    legacy.mkdir(parents=True)
+
+    with pytest.raises(LegacyStoreError, match="relate.db"):
+        first_start(lineage, tmp_path / "base", support.schema, legacy_store=legacy)
+
+    assert history.head("graph").generation == 0
+    assert not _root(lineage).exists()
+    # The refusal took no lease, and a system without the directory starts.
+    legacy.rmdir()
+    started = first_start(
+        lineage, tmp_path / "base", support.schema, legacy_store=legacy
+    )
+    assert started.generation == 1
+    # Once the store has a generation, what is in the system directory beside
+    # it no longer matters.
+    legacy.mkdir()
+    again = first_start(lineage, tmp_path / "base", support.schema, legacy_store=legacy)
+    assert again == started
 
 
 def test_the_second_writer_cannot_accept_while_the_first_holds_the_lease(

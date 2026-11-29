@@ -23,16 +23,22 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 import relate
+from packaging.version import InvalidVersion, Version
 
 from auto_ontology.store.errors import (
     CheckpointCorruptError,
     CheckpointIncompleteError,
     CheckpointMissingError,
+    UnknownCheckpointError,
 )
 from auto_ontology.store.lineage import Counts
 
 MANIFEST_NAME = "publication.json"
 MANIFEST_VERSION = 1
+
+#: The store formats the pinned relate is known to open, from opening real
+#: checkpoints: relate's version and its store format move separately.
+KNOWN_STORE_FORMATS = frozenset({5})
 
 _RELATE_MANIFEST = "manifest.json"
 _READ_BYTES = 1 << 20
@@ -250,6 +256,41 @@ def verify(directory: Path, digest: str | None = None) -> Manifest:
                 f"{directory / entry.name} does not have the manifest's sha256"
             )
     return document
+
+
+def check_known(document: Manifest, model: int) -> None:
+    """Refuse a checkpoint that this process does not know how to read.
+
+    ``model`` is the graph model the caller reads and writes. Raises
+    :class:`UnknownCheckpointError` when the checkpoint was written for another
+    graph model, by a newer relate than the one installed, or in a store
+    format outside :data:`KNOWN_STORE_FORMATS`. A checkpoint of an older relate
+    in a known format passes: an upgrade has to open it.
+    """
+    name = f"checkpoint {document.checkpoint_id} (generation {document.generation})"
+    if document.model != model:
+        raise UnknownCheckpointError(
+            f"{name} has graph model {document.model}, this build reads and "
+            f"writes {model}"
+        )
+    try:
+        newer = Version(document.relate_version) > Version(relate.__version__)
+    except InvalidVersion as exc:
+        raise UnknownCheckpointError(
+            f"{name} was written by relate {document.relate_version!r}, which "
+            f"cannot be compared with the installed {relate.__version__}"
+        ) from exc
+    if newer:
+        raise UnknownCheckpointError(
+            f"{name} was written by relate {document.relate_version}, newer "
+            f"than the installed {relate.__version__}"
+        )
+    if document.store_format not in KNOWN_STORE_FORMATS:
+        raise UnknownCheckpointError(
+            f"{name} is in store format {document.store_format}, and relate "
+            f"{relate.__version__} is known to open "
+            f"{', '.join(map(str, sorted(KNOWN_STORE_FORMATS)))}"
+        )
 
 
 def count_open(db: relate.Connection) -> Counts:

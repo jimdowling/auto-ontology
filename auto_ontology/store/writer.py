@@ -41,7 +41,7 @@ import relate
 from auto_ontology.store import history, manifest
 from auto_ontology.store import lease as leases
 from auto_ontology.store.checkout import CHECKOUT_SECONDS, checkout
-from auto_ontology.store.errors import CandidateDiscardedError
+from auto_ontology.store.errors import CandidateDiscardedError, LegacyStoreError
 from auto_ontology.store.history import Head
 from auto_ontology.store.lease import (
     LEASE_SECONDS,
@@ -430,22 +430,33 @@ def first_start(
     renew_seconds: float = RENEW_SECONDS,
     poll_seconds: float = POLL_SECONDS,
     lease_name: str = PIPELINE_LEASE,
+    legacy_store: Path | None = None,
 ) -> Head:
     """Publish generation 1, an empty store with ``schema`` applied, unless
     the lineage already has a generation; returns the head either way.
 
     ``schema`` is called on the calling thread with the new store's
     connection. The head is read again under the lease, so of two callers that
-    both saw generation 0 the second publishes nothing.
+    both saw generation 0 the second publishes nothing. ``legacy_store`` is
+    where the earlier layout published its graph, ``relate.db`` in the system
+    directory.
 
     Raises :class:`~auto_ontology.store.errors.HistoryMissingError` when the
-    history has no row for the store, which is never treated as an empty
-    ontology, :class:`~auto_ontology.store.errors.LeaseHeldError`, and what
+    history has no row for the store, and
+    :class:`~auto_ontology.store.errors.LegacyStoreError` at generation 0 when
+    ``legacy_store`` exists: neither is treated as an empty ontology. Also
+    :class:`~auto_ontology.store.errors.LeaseHeldError`, and what
     :func:`auto_ontology.store.publish.publish` raises.
     """
     head = history.head(lineage.store)
     if head.initialised:
         return head
+    if legacy_store is not None and legacy_store.exists():
+        raise LegacyStoreError(
+            f"{legacy_store} exists: the system was built with the earlier "
+            "layout and keeps its ontology in RonDB tables. It is not started "
+            f"as an empty {lineage.store} store"
+        )
     with leases.held(
         lease_name,
         holder,

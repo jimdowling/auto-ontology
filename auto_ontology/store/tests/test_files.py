@@ -166,6 +166,25 @@ def test_hopsfs_writes_through_the_mount_and_verifies_through_the_dataset_api(
     assert files.checkpoint_ids() == []
 
 
+def test_a_download_that_fails_fails_the_independent_fetch(
+    closed_store: Path, tmp_path: Path
+) -> None:
+    project = tmp_path / "hopsfs"
+    api = FakeDatasetApi(project, page=1000)
+    files = HopsworksFileStore(project / "graph", "graph", api)
+    files.upload(closed_store, "c1")
+    download = api.download
+
+    def refuse_the_manifest(path: str, *args: Any, **kwargs: Any) -> str:
+        if path.endswith("/manifest.json"):
+            raise ConnectionError("the dataset API closed the connection")
+        return download(path, *args, **kwargs)
+
+    api.download = refuse_the_manifest
+    with pytest.raises(ConnectionError):
+        files.fetch_independent("c1", tmp_path / "downloaded")
+
+
 def test_hopsfs_takes_the_dataset_api_from_the_process_login(
     closed_store: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -1,0 +1,324 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
+# All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Source tables as external feature groups, and their ``pii`` keyword.
+
+Mounting a table creates an external feature group over it in the project's
+feature store: a definition that reads the source, with no copy of its data.
+With ``describe`` the cluster's Platform Intelligence model proposes a readable
+name, a type and a description for every column, a description for the table,
+a key and an event time; without it the feature group takes the source's own
+column names and comments. A feature keeps the source's column name beside its
+own, so SQL against the source still uses the physical names.
+
+A feature group that already reads the table is reused, whoever made it, and
+nothing in it is overwritten: once a table is mounted, its descriptions are
+edited in Hopsworks and read from there. A column the source gained since is
+appended.
+
+Everything here takes the feature store and the data source as objects of the
+``hopsworks`` client and imports nothing from it, so it runs wherever a caller
+has them.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import re
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
+from typing import Any
+
+#: What Hopsworks accepts as the name of a feature group or a feature.
+NAME_LIMIT = 63
+DESCRIPTION_LIMIT = 256
+PII_KEYWORD = "pii"
+
+_NOT_NAME = re.compile(r"[^a-z0-9_]+")
+_HASH_LENGTH = 8
+
+
+@dataclass(frozen=True)
+class Column:
+    name: str
+    comment: str | None = None
+
+
+@dataclass(frozen=True)
+class Table:
+    """A table of the source, as the catalog knows it."""
+
+    schema: str | None
+    name: str
+    columns: tuple[Column, ...]
+    #: The key the source declares. It wins over a suggested one.
+    primary_key: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class Mount:
+    """The feature group a table is read through."""
+
+    name: str
+    version: int
+    #: False when a feature group that already read the table was reused.
+    created: bool
+    #: Feature name by source column name.
+    features: dict[str, str]
+
+
+def valid_name(text: str, qualified: str | None = None) -> str:
+    """``text`` as a feature group or feature name: lower case, letters,
+    digits and underscores, starting with a letter, at most
+    :data:`NAME_LIMIT` characters.
+
+    A name that had to be cut ends in a hash of ``qualified``, by default of
+    ``text``, so two long names that share a beginning stay apart.
+    """
+    name = _NOT_NAME.sub("_", text.strip().lower()).strip("_")
+    if not name or not name[0].isalpha():
+        name = f"t_{name}" if name else "t"
+    if len(name) <= NAME_LIMIT:
+        return name
+    digest = hashlib.sha256((qualified or text).encode()).hexdigest()[:_HASH_LENGTH]
+    return f"{name[: NAME_LIMIT - _HASH_LENGTH - 1].rstrip('_')}_{digest}"
+
+
+def feature_group_name(table: Table, taken: Iterable[str]) -> str:
+    """The name ``table`` is mounted under: its own when no feature group has
+    it, else ``<schema>_<table>``, else that with a hash of the qualified name."""
+    used = set(taken)
+    qualified = f"{table.schema}.{table.name}" if table.schema else table.name
+    candidates = [valid_name(table.name, qualified)]
+    if table.schema:
+        candidates.append(valid_name(f"{table.schema}_{table.name}", qualified))
+    for candidate in candidates:
+        if candidate not in used:
+            return candidate
+    digest = hashlib.sha256(qualified.encode()).hexdigest()[:_HASH_LENGTH]
+    return f"{candidates[-1][: NAME_LIMIT - _HASH_LENGTH - 1].rstrip('_')}_{digest}"
+
+
+def cut(text: str | None) -> str | None:
+    """``text`` within the length Hopsworks allows a description, cut at a word."""
+    if text is None:
+        return None
+    text = " ".join(text.split())
+    if len(text) <= DESCRIPTION_LIMIT:
+        return text or None
+    kept = text[: DESCRIPTION_LIMIT - 3]
+    return f"{kept[: kept.rfind(' ')] if ' ' in kept else kept}..."
+
+
+def _feature_names(
+    wanted: dict[str, str | None], taken: Iterable[str] = ()
+) -> dict[str, str]:
+    """A valid feature name of its own for every source column: the wanted
+    one where it is free, else the column's own, else that with a number.
+    ``taken`` are the names the feature group has already."""
+    names: dict[str, str] = {}
+    used = set(taken)
+    for column, preferred in wanted.items():
+        own = valid_name(column)
+        name = valid_name(preferred) if preferred else own
+        if name in used:
+            name = own
+        number = 2
+        while name in used:
+            suffix = f"_{number}"
+            name = f"{own[: NAME_LIMIT - len(suffix)]}{suffix}"
+            number += 1
+        names[column] = name
+        used.add(name)
+    return names
+
+
+def _reads(feature_group: Any, table: Table) -> bool:
+    source = getattr(feature_group, "data_source", None)
+    if source is None or getattr(source, "table", None) != table.name:
+        return False
+    return (getattr(source, "group", None) or None) == (table.schema or None)
+
+
+class Mounter:
+    """Mounts the tables of one data source in one feature store.
+
+    ``feature`` builds a feature of the ``hopsworks`` client from ``name``,
+    ``type``, ``description``, ``primary`` and ``column_name``; pass
+    ``hsfs.feature.Feature``. With ``describe`` every table that is created, or
+    gains a column, costs one call to the Platform Intelligence model, which is
+    sent a preview of the table's rows.
+    """
+
+    def __init__(
+        self,
+        feature_store: Any,
+        data_source: Any,
+        feature: Callable[..., Any],
+        *,
+        describe: bool,
+    ) -> None:
+        self._feature_store = feature_store
+        self._data_source = data_source
+        self._feature = feature
+        self._describe = describe
+        self._tables: dict[tuple[str | None, str], Any] | None = None
+        self._reading: list[Any] | None = None
+        self._taken: set[str] | None = None
+
+    def mount(self, table: Table) -> Mount:
+        """The feature group ``table`` is read through, created when none
+        reads it yet.
+
+        Raises ``LookupError`` when the data source does not list the table,
+        and what the client raises: a table whose description failed is not
+        mounted, and is mounted by a later call.
+        """
+        if self._reading is None:
+            self._reading = list(self._data_source.get_feature_groups())
+        existing = next((fg for fg in self._reading if _reads(fg, table)), None)
+        if existing is not None:
+            return self._extend(existing, table)
+        return self._create(table)
+
+    def _source_table(self, table: Table) -> Any:
+        if self._tables is None:
+            self._tables = {
+                (found.group or None, found.table): found
+                for found in self._data_source.get_tables()
+            }
+        try:
+            return self._tables[(table.schema or None, table.name)]
+        except KeyError:
+            raise LookupError(
+                f"the data source does not list the table {table.schema}.{table.name}"
+            ) from None
+
+    def _proposed(
+        self, source_table: Any, columns: Iterable[Column]
+    ) -> tuple[dict[str, dict[str, str | None]], Any]:
+        """What to create features from, by source column, and the model's
+        answer: the source's own type and comment, and with ``describe`` the
+        model's name, type and description over them."""
+        preview = source_table.get_data()
+        types = {found.name: found.type for found in preview.features}
+        proposed = {
+            column.name: {
+                "name": None,
+                "type": types.get(column.name),
+                "description": cut(column.comment),
+            }
+            for column in columns
+        }
+        inferred = None
+        if self._describe:
+            inferred = source_table.infer_metadata(preview_data=preview)
+            for found in inferred.features:
+                target = proposed.get(found.original_name)
+                if target is None:
+                    continue
+                target["name"] = found.new_name
+                target["type"] = found.type or target["type"]
+                target["description"] = cut(found.description) or target["description"]
+        return proposed, inferred
+
+    def _create(self, table: Table) -> Mount:
+        source_table = self._source_table(table)
+        columns, inferred = self._proposed(source_table, table.columns)
+        names = _feature_names({name: found["name"] for name, found in columns.items()})
+
+        key = [names[column] for column in table.primary_key if column in names]
+        event_time = description = None
+        if inferred is not None:
+            # The model names the key by its own suggestions, which only the
+            # columns that got their suggested name still answer to.
+            suggested = {
+                found["name"]: names[column]
+                for column, found in columns.items()
+                if found["name"] and names[column] == valid_name(found["name"])
+            }
+            wanted = list(inferred.suggested_primary_key)
+            if not key and all(name in suggested for name in wanted):
+                key = [suggested[name] for name in wanted]
+            event_time = suggested.get(inferred.suggested_event_time)
+            description = cut(inferred.suggested_description)
+
+        if self._taken is None:
+            self._taken = {fg.name for fg in self._feature_store.get_feature_groups()}
+        name = feature_group_name(table, self._taken)
+        feature_group = self._feature_store.create_external_feature_group(
+            name=name,
+            version=1,
+            description=description or "",
+            primary_key=key,
+            event_time=event_time,
+            data_source=source_table,
+            features=[
+                self._feature(
+                    name=names[column],
+                    type=found["type"],
+                    description=found["description"],
+                    primary=names[column] in key,
+                    column_name=column,
+                )
+                for column, found in columns.items()
+            ],
+            statistics_config=False,
+        )
+        feature_group.save()
+        self._taken.add(name)
+        self._reading.append(feature_group)
+        return Mount(name, 1, True, names)
+
+    def _extend(self, feature_group: Any, table: Table) -> Mount:
+        """Append the columns the feature group does not have, and touch
+        nothing it has."""
+        features = {
+            getattr(found, "column_name", None) or found.name: found.name
+            for found in feature_group.features
+        }
+        added = [column for column in table.columns if column.name not in features]
+        if added:
+            proposal, _ = self._proposed(self._source_table(table), added)
+            names = _feature_names(
+                {name: found["name"] for name, found in proposal.items()},
+                features.values(),
+            )
+            feature_group.append_features(
+                [
+                    self._feature(
+                        name=names[column],
+                        type=found["type"],
+                        description=found["description"],
+                        primary=False,
+                        column_name=column,
+                    )
+                    for column, found in proposal.items()
+                ]
+            )
+            features.update(names)
+        return Mount(feature_group.name, feature_group.version, False, features)
+
+
+def mark_pii(feature_group: Any, tagged: bool, ours: bool) -> bool:
+    """Keep the feature group's ``pii`` keyword in step with the ontology.
+
+    ``tagged`` says whether a column of the table is tagged as personal data,
+    ``ours`` whether the ontology set the keyword earlier. Returns the new
+    ``ours``. The keyword is added when a column is tagged and removed when
+    none is any more, but only a keyword the ontology set: one a person set
+    stays, and the other keywords are never touched.
+    """
+    keywords = list(feature_group.get_keywords())
+    present = PII_KEYWORD in keywords
+    if tagged:
+        if present:
+            return ours
+        feature_group.set_keywords([*keywords, PII_KEYWORD])
+        return True
+    if present and ours:
+        feature_group.set_keywords(
+            [keyword for keyword in keywords if keyword != PII_KEYWORD]
+        )
+    return False

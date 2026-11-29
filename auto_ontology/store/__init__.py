@@ -18,7 +18,8 @@ anything in the store root:
   writer     the writer context: lease, disposable candidate, owner thread
   garbage    retention, and deletion in two steps
   installer  accepted generations on a reader's disk
-  restore    an old checkpoint published again, as a new epoch
+  restore    an old checkpoint published again, as a new epoch, and the
+             generations whose checkpoint is gone marked lost
   faults     the fault scenarios of all of the above, run as cooperating
              processes or pods (``python -m auto_ontology.store.faults``)
 

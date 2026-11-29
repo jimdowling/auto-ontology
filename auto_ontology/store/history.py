@@ -6,10 +6,10 @@
 
 One row per checkpoint id. A row is ``uploading`` from its registration,
 ``accepted`` once the complete, verified checkpoint was given a generation, and
-ends ``abandoned`` (never accepted) or ``retired`` (accepted, then past
-retention). Nothing leaves the last two states, and a row outlives its
-directory, so "accepted and since pruned" is never mistaken for "never
-accepted". The head of a store is its accepted row with the highest
+ends ``abandoned`` (never accepted), ``retired`` (accepted, then past
+retention) or ``lost`` (accepted, and a recovery found its checkpoint gone).
+Nothing leaves the last three states, and a row outlives its directory, so
+"accepted and since pruned" is never mistaken for "never accepted". The head of a store is its accepted row with the highest
 (epoch, generation), and readers take the id, the generation and the manifest's
 digest from that one row. Nobody learns the head from a directory listing,
 which shows unaccepted uploads too.
@@ -42,7 +42,7 @@ from auto_ontology.store.errors import (
 from auto_ontology.store.lease import Lease, lock_row
 from auto_ontology.store.lineage import Counts
 
-UPLOADING, ACCEPTED, ABANDONED, RETIRED = s.CHECKPOINT_STATES
+UPLOADING, ACCEPTED, ABANDONED, RETIRED, LOST = s.CHECKPOINT_STATES
 
 #: The stores a system has, each with a lineage of its own.
 STORES = ("graph", "vectors")
@@ -391,5 +391,48 @@ def mark(
                     .values(state=RETIRED)
                 )
             return Marked(tuple(uploads), tuple(retire))
+
+    return _db.retrying(transaction)
+
+
+def mark_lost(
+    lease: Lease, store_name: str, checkpoint_ids: Collection[str]
+) -> tuple[str, ...]:
+    """Mark accepted generations of the store as lost, in one transaction
+    under the live lease; returns the ids marked.
+
+    For a recovery that found their checkpoints gone from the store root. The
+    head is never marked, whatever is passed: a store whose head is gone gets
+    a head again first, from a restore. Ids that are not accepted generations
+    of the store are skipped. Raises
+    :class:`~auto_ontology.store.errors.LeaseLostError` unless ``lease`` is
+    live.
+    """
+    checkpoint = s.ontology_checkpoint
+
+    def transaction() -> tuple[str, ...]:
+        with write_transaction():
+            lease.lock()
+            current = _head_row(store_name)
+            lost = [
+                found["id"]
+                for batch in chunks(sorted(checkpoint_ids))
+                for found in store().query_read(
+                    select(checkpoint.c.id).where(
+                        checkpoint.c.id.in_(batch),
+                        checkpoint.c.store == store_name,
+                        checkpoint.c.state == ACCEPTED,
+                        checkpoint.c.generation > 0,
+                    )
+                )
+                if current is None or found["id"] != current["id"]
+            ]
+            for batch in chunks(lost):
+                store().query_write(
+                    checkpoint.update()
+                    .where(checkpoint.c.id.in_(batch), checkpoint.c.state == ACCEPTED)
+                    .values(state=LOST)
+                )
+            return tuple(lost)
 
     return _db.retrying(transaction)

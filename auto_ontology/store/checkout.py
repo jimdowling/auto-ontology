@@ -7,7 +7,9 @@
 Nobody opens a checkpoint in the store root. A reader or writer copies it to
 its own disk and verifies the copy against the manifest the history names
 before opening it, so it can never be handed a store that retention is deleting
-underneath it: a copy that fails makes it resolve the head again.
+underneath it: a copy that fails makes it resolve the head again. A copy that
+verifies and was written for another graph model, by a newer relate or in a
+store format this build does not know is refused, never opened.
 """
 
 from __future__ import annotations
@@ -61,6 +63,22 @@ def fetch_verified(lineage: Lineage, head: Head, target: Path) -> manifest.Manif
     return document
 
 
+def fetch_known(lineage: Lineage, head: Head, target: Path) -> manifest.Manifest:
+    """:func:`fetch_verified`, for a copy that is going to be opened.
+
+    Raises beyond it :class:`~auto_ontology.store.errors.UnknownCheckpointError`
+    when this build does not know the checkpoint's graph model, relate version
+    or store format, and leaves no ``target`` behind then either.
+    """
+    document = fetch_verified(lineage, head, target)
+    try:
+        manifest.check_known(document, lineage.model)
+    except BaseException:
+        shutil.rmtree(target, ignore_errors=True)
+        raise
+    return document
+
+
 def checkout(
     lineage: Lineage,
     target: Path,
@@ -80,8 +98,10 @@ def checkout(
     Raises :class:`NotInitialisedError` at generation 0,
     :class:`~auto_ontology.store.errors.HistoryMissingError` when the history
     names no head, :class:`RetiredWhileCopyingError` when at the deadline the
-    last checkpoint tried had been retired during its copy, and
-    :class:`HeadCorruptError` when it is still accepted and does not verify.
+    last checkpoint tried had been retired during its copy,
+    :class:`HeadCorruptError` when it is still accepted and does not verify,
+    and :class:`~auto_ontology.store.errors.UnknownCheckpointError`, at once,
+    when the head verifies and this build does not know how to read it.
     """
     give_up = time.monotonic() + deadline_seconds
     while True:
@@ -91,7 +111,7 @@ def checkout(
                 f"the {lineage.store} store of {lineage.system} is at generation 0"
             )
         try:
-            return Checkout(target, head, fetch_verified(lineage, head, target))
+            return Checkout(target, head, fetch_known(lineage, head, target))
         except CheckpointError as problem:
             retired = history.state(head.id) != ACCEPTED
             if time.monotonic() >= give_up:

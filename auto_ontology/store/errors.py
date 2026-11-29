@@ -94,6 +94,16 @@ class HeadCorruptError(CheckoutError):
     """The head's directory fails verification although the history still accepts it."""
 
 
+class UnknownCheckpointError(StoreError):
+    """The checkpoint was written for a graph model, by a relate version or in
+    a store format that this process does not know."""
+
+
+class LegacyStoreError(StoreError):
+    """The system directory holds the graph of the earlier layout, so the
+    system has an ontology already and is not a new one."""
+
+
 class ForeignCheckpointError(StoreError):
     """The checkpoint was published by another system, or for another store."""
 

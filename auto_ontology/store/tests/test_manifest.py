@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import shutil
 from datetime import UTC, datetime
@@ -19,6 +20,7 @@ from auto_ontology.store.errors import (
     CheckpointCorruptError,
     CheckpointIncompleteError,
     CheckpointMissingError,
+    UnknownCheckpointError,
 )
 from auto_ontology.store.tests import support
 
@@ -173,3 +175,37 @@ def test_a_file_that_is_not_a_manifest_is_corrupt(checkpoint: tuple[Path, str]) 
     (directory / manifest.MANIFEST_NAME).write_text('{"manifest_version": 99}')
     with pytest.raises(CheckpointCorruptError, match="manifest_version"):
         manifest.verify(directory)
+
+
+def test_a_checkpoint_of_this_build_is_known(checkpoint: tuple[Path, str]) -> None:
+    directory, digest = checkpoint
+    document = manifest.verify(directory, digest)
+
+    # What the installed relate really writes: a bump that changes it has to
+    # come with an open test and a new entry.
+    assert document.store_format in manifest.KNOWN_STORE_FORMATS
+    manifest.check_known(document, support.MODEL)
+    manifest.check_known(
+        dataclasses.replace(document, relate_version="1.0.0"), support.MODEL
+    )
+
+
+@pytest.mark.parametrize(
+    ("change", "says"),
+    [
+        ({"model": support.MODEL + 1}, "graph model"),
+        ({"model": support.MODEL - 1}, "graph model"),
+        ({"relate_version": "999.0.0"}, "newer than the installed"),
+        ({"relate_version": "nightly build"}, "cannot be compared"),
+        ({"store_format": 999}, "store format 999"),
+        ({"store_format": None}, "store format None"),
+    ],
+)
+def test_a_checkpoint_this_build_does_not_know_is_refused(
+    checkpoint: tuple[Path, str], change: dict[str, object], says: str
+) -> None:
+    directory, digest = checkpoint
+    document = dataclasses.replace(manifest.verify(directory, digest), **change)
+
+    with pytest.raises(UnknownCheckpointError, match=says):
+        manifest.check_known(document, support.MODEL)

@@ -120,6 +120,10 @@ NAME = String(191)
 SHORT = String(128)
 #: Server-side default for creation timestamps.
 _NOW = text("CURRENT_TIMESTAMP(6)")
+#: ``Column.info`` key naming the alteration step that adds the column. Such a
+#: column is declared here like any other, and left out of its table's create
+#: step, whose text was recorded before the column existed.
+ADDED_BY = "added_by"
 
 
 def _name(table: str) -> str:
@@ -1261,11 +1265,53 @@ conversation_analytics = _table(
 
 # Pipeline jobs take a lease before they touch the catalog, so a scheduled run
 # and one started from the app never overlap. A lease nobody renews expires.
+# `expires_at` is written and compared with the database's UTC clock only
+# (auto_ontology.store.lease), never a pod's.
 job_lease = _table(
     "job_lease",
     Column("name", SHORT, primary_key=True),
     Column("holder", String(255), nullable=False),
     Column("expires_at", UTCDateTime, nullable=False),
+    # New on every acquisition, so two acquisitions under one holder
+    # description are still two leases. Null on a row an older build wrote.
+    Column("token", ID, nullable=True, info={ADDED_BY: "alter:job_lease:token"}),
+)
+
+# The accepted history of the relate stores (auto_ontology.store.history): one
+# row per checkpoint id, which outlives the checkpoint's directory. The head of
+# a store is its accepted row with the highest (epoch, generation). The unique
+# key is the last line of defence behind the lease: two writers can never both
+# hold the same generation.
+CHECKPOINT_STATES = ("uploading", "accepted", "abandoned", "retired")
+
+ontology_checkpoint = _table(
+    "ontology_checkpoint",
+    Column("id", ID, primary_key=True),
+    Column("store", SHORT, nullable=False),
+    Column("state", SHORT, nullable=False),
+    # Raised by a restore, so a reader can tell a restored generation from a
+    # later one of the lineage it replaced.
+    Column("epoch", Integer, nullable=False),
+    # Null until accepted. Generation 0 is the "not initialised" row.
+    Column("generation", BigInteger, nullable=True),
+    Column("parent_id", ID, nullable=True),
+    Column("operation_id", Bounded(255), nullable=True),
+    Column("publisher", Bounded(255), nullable=True),
+    Column("lease_token", ID, nullable=True),
+    Column("registered_at", UTCDateTime, nullable=False),
+    Column("accepted_at", UTCDateTime, nullable=True),
+    Column("node_count", BigInteger, nullable=True),
+    Column("relationship_count", BigInteger, nullable=True),
+    Column("counts", JSONValue(), nullable=True),
+    # sha256 of the checkpoint's publication manifest, in hex.
+    Column("manifest_digest", String(64), nullable=True),
+    # Where a restored generation came from.
+    Column("origin", Bounded(1024), nullable=True),
+    CheckConstraint(
+        "state IN ({})".format(", ".join(f"'{state}'" for state in CHECKPOINT_STATES)),
+        name="state_value",
+    ),
+    UniqueConstraint("store", "generation", name="uq_ontology_checkpoint_generation"),
 )
 
 # The source of truth for which migration steps have landed; see
@@ -1292,6 +1338,11 @@ Index(
     messages.c.created_at,
 )
 Index("ix_conversation_analytics_user_id", conversation_analytics.c.user_id)
+Index(
+    "ix_ontology_checkpoint_store_state",
+    ontology_checkpoint.c.store,
+    ontology_checkpoint.c.state,
+)
 
 Index("ix_catalog_schema_database_id", catalog_schema.c.database_id)
 Index("ix_catalog_table_schema_id", catalog_table.c.schema_id)
@@ -1366,6 +1417,7 @@ __all__ = [
     "conversations",
     "job_lease",
     "messages",
+    "ontology_checkpoint",
     "prompts",
     "schema_version",
     "vector_row",

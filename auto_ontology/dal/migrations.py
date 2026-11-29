@@ -16,6 +16,10 @@ in foreign-key order, with the table's indexes inline, followed by
 it stopped. Creating a table is idempotent on both backends, which covers a
 table created in one RonDB region whose record never landed. An alteration is
 never edited once released; a schema change is a new one appended to the list.
+A create's text is frozen the same way: a column added later is declared in
+the schema with the id of the alteration that adds it, and stays out of the
+create. A table that needs rows from the start gets them with its create step
+(:func:`_seed`).
 
 The ontology app runs :func:`migrate` at startup. It is the only writer: a
 Hopsworks app has one replica, and jobs only check :func:`schema_state`.
@@ -57,7 +61,19 @@ class Step:
 
 
 #: Schema changes after the first release, appended in order and never edited.
-ALTERATIONS: list[Step] = []
+#: A column one of them adds carries the step's id in its ``info`` in
+#: :mod:`~auto_ontology.dal.schema`, which keeps it out of its table's create.
+ALTERATIONS: list[Step] = [
+    Step(
+        id="alter:job_lease:token",
+        table=s.job_lease.name,
+        kind="alter",
+        sql=(
+            "ADD COLUMN `token` VARCHAR(64) CHARACTER SET utf8mb4 "
+            "COLLATE utf8mb4_bin NULL"
+        ),
+    ),
+]
 
 
 class DDL(Protocol):
@@ -103,8 +119,15 @@ def _index_clause(index: Index) -> str:
 
 
 def table_definition(table: Table) -> str:
-    """The text inside ``CREATE TABLE <name> ( ... )`` for ``table``, indexes included."""
-    ddl = str(CreateTable(table).compile(dialect=_DIALECT)).strip()
+    """The text inside ``CREATE TABLE <name> ( ... )`` for ``table``, indexes included.
+
+    Columns that an alteration adds are left out.
+    """
+    create = CreateTable(table)
+    create.columns = [
+        column for column in create.columns if s.ADDED_BY not in column.element.info
+    ]
+    ddl = str(create.compile(dialect=_DIALECT)).strip()
     body = ddl[ddl.index("(") + 1 : ddl.rindex(")")]
     clauses = [line.strip().rstrip(",") for line in body.splitlines() if line.strip()]
     clauses.extend(
@@ -139,6 +162,20 @@ def applied_steps() -> set[str]:
         return set(connection.execute(select(s.schema_version.c.step)).scalars())
 
 
+def _seed(table: str) -> None:
+    """Write the rows ``table`` holds from its creation on.
+
+    Part of the table's create step and run before that step is recorded, so a
+    run interrupted in between seeds again: every seed is idempotent.
+    """
+    if table == s.ontology_checkpoint.name:
+        # Imported here: the store package is built on this one.
+        from auto_ontology.store import history
+
+        for store_name in history.STORES:
+            history.ensure_generation_zero(store_name)
+
+
 def migrate(ddl: DDL) -> list[str]:
     """Apply every unrecorded step through ``ddl``; return the ids applied.
 
@@ -155,6 +192,7 @@ def migrate(ddl: DDL) -> list[str]:
         logger.info("Schema step %s", step.id)
         if step.kind == "create":
             ddl.create_table(step.table, step.sql)
+            _seed(step.table)
         else:
             ddl.alter_table(step.table, step.sql)
         with get_engine().begin() as connection:

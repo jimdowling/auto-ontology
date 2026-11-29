@@ -1,0 +1,133 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
+# All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Installing accepted generations on a reader's own disk.
+
+``<base>/accepted/<id>/`` is a verified copy of the accepted checkpoint ``id``.
+Nothing writes it once it is there, so any number of threads and processes of
+the pod open it read-only. A generation gets there one way only, whoever asks:
+copied and verified under ``<base>/staging``, then renamed into place, once
+per id.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import shutil
+import threading
+from collections.abc import Collection
+from dataclasses import dataclass
+from pathlib import Path
+
+from auto_ontology.store import history, manifest
+from auto_ontology.store.checkout import fetch_verified
+from auto_ontology.store.errors import CheckpointError, NotInitialisedError
+from auto_ontology.store.history import Head
+from auto_ontology.store.lineage import Lineage, new_checkpoint_id
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class Installed:
+    path: Path
+    checkpoint_id: str
+    epoch: int
+    generation: int
+
+    @property
+    def position(self) -> tuple[int, int]:
+        return (self.epoch, self.generation)
+
+
+class Installer:
+    """The accepted generations under one local ``base``, for one process.
+
+    Safe to call from several threads. One installer per ``base``: creating
+    one empties ``<base>/staging``.
+    """
+
+    def __init__(self, lineage: Lineage, base: Path) -> None:
+        self._lineage = lineage
+        self._accepted = base / "accepted"
+        self._staging = base / "staging"
+        self._lock = threading.Lock()
+        shutil.rmtree(self._staging, ignore_errors=True)
+        self._accepted.mkdir(parents=True, exist_ok=True)
+        self._staging.mkdir(parents=True)
+
+    def current(self) -> Installed | None:
+        """The installed generation with the highest (epoch, generation)."""
+        return max(self._installed(), key=lambda found: found.position, default=None)
+
+    def install(self, head: Head | None = None) -> Installed:
+        """Install ``head``, by default the history's head, and return the
+        generation to serve.
+
+        That is ``head`` unless a generation with a higher
+        (epoch, generation) is installed already: an older one is never
+        installed over a newer, so a slow copy cannot take a reader back.
+        Concurrent calls for one id copy it once.
+
+        Raises :class:`NotInitialisedError` at generation 0, and a
+        :class:`~auto_ontology.store.errors.CheckpointError` when the copy does
+        not verify, which leaves what is installed as it was.
+        """
+        if head is None:
+            head = history.head(self._lineage.store)
+        if not head.initialised:
+            raise NotInitialisedError(
+                f"the {self._lineage.store} store of {self._lineage.system} "
+                "is at generation 0"
+            )
+        with self._lock:
+            newest = self.current()
+            if newest is not None and newest.position >= head.position:
+                return newest
+            target = self._accepted / head.id
+            stage = self._staging / f"{head.id}-{new_checkpoint_id()}"
+            fetch_verified(self._lineage, head, stage)
+            try:
+                os.rename(stage, target)
+            except OSError:
+                # Another process of the pod renamed the same id into place first.
+                shutil.rmtree(stage, ignore_errors=True)
+                if not target.is_dir():
+                    raise
+            return Installed(target, head.id, head.epoch, head.generation)
+
+    def prune(self, referenced: Collection[str]) -> list[str]:
+        """Delete every installed generation but the current one and those in
+        ``referenced``; returns the ids deleted.
+
+        ``referenced`` has to name every id something still has open or is
+        about to open: only the caller knows its handles.
+        """
+        with self._lock:
+            installed = self._installed()
+            newest = max(installed, key=lambda found: found.position, default=None)
+            removed = []
+            for found in installed:
+                if found is newest or found.checkpoint_id in referenced:
+                    continue
+                # Renamed away first, so no opener meets a half-deleted store.
+                gone = self._staging / f"gone-{new_checkpoint_id()}"
+                os.rename(found.path, gone)
+                shutil.rmtree(gone, ignore_errors=True)
+                removed.append(found.checkpoint_id)
+            return removed
+
+    def _installed(self) -> list[Installed]:
+        found = []
+        for entry in self._accepted.iterdir():
+            try:
+                document, _ = manifest.read(entry)
+            except CheckpointError:
+                logger.warning("Ignoring %s: it has no readable manifest", entry)
+                continue
+            found.append(
+                Installed(entry, entry.name, document.epoch, document.generation)
+            )
+        return found

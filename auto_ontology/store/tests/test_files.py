@@ -107,6 +107,7 @@ class FakeDatasetApi:
         self._page = page
         self.downloads: list[str] = []
         self.listings: list[tuple[str, int]] = []
+        self.asked: list[str] = []
 
     def exists(self, path: str) -> bool:
         return (self._project / path).exists()
@@ -117,6 +118,7 @@ class FakeDatasetApi:
         return [f"{path}/{name}" for name in entries[offset : offset + limit]]
 
     def get(self, path: str) -> dict[str, Any]:
+        self.asked.append(path)
         return {"attributes": {"path": path, "dir": (self._project / path).is_dir()}}
 
     def download(
@@ -164,6 +166,40 @@ def test_hopsfs_writes_through_the_mount_and_verifies_through_the_dataset_api(
     assert files.checkpoint_ids() == ["c1"]
     files.remove("c1")
     assert files.checkpoint_ids() == []
+
+
+def test_expected_files_are_not_asked_about_and_everything_is_still_copied(
+    closed_store: Path, tmp_path: Path
+) -> None:
+    project = tmp_path / "hopsfs"
+    api = FakeDatasetApi(project, page=1000)
+    files = HopsworksFileStore(project / "graph", "graph", api)
+    files.upload(closed_store, "c1")
+    checkpoint = project / "graph" / "checkpoint-c1"
+    (checkpoint / "stray.txt").write_text("not the publisher's")
+    (checkpoint / "extra" / "deep").mkdir(parents=True)
+    (checkpoint / "extra" / "deep" / "file").write_text("nor this")
+    names = sorted(_files(closed_store))
+    assert any("/" in name for name in names)
+
+    files.fetch_independent("c1", tmp_path / "hinted", [*names, "gone/missing"])
+
+    # Only what the caller did not expect is asked about, the directories
+    # that hold expected files excepted.
+    assert sorted(api.asked) == [
+        "graph/checkpoint-c1/extra",
+        "graph/checkpoint-c1/extra/deep",
+        "graph/checkpoint-c1/extra/deep/file",
+        "graph/checkpoint-c1/stray.txt",
+    ]
+    assert _files(tmp_path / "hinted") == _files(checkpoint)
+    assert not (tmp_path / "hinted" / "gone").exists()
+
+    api.asked.clear()
+    files.fetch_independent("c1", tmp_path / "plain")
+    assert _files(tmp_path / "plain") == _files(checkpoint)
+    # Without the hint every file and directory is asked about, once.
+    assert len(api.asked) == len(set(api.asked)) == len(list(checkpoint.rglob("*")))
 
 
 def test_a_download_that_fails_fails_the_independent_fetch(

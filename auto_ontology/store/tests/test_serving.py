@@ -436,7 +436,9 @@ def test_the_head_check_serves_what_a_job_publishes_and_never_an_older_generatio
             published = job.result(60)
         support.wait_for(lambda: service.head == published)
         assert _served(service) == ["from-a-job"]
-        assert _entries(accepted) == [published.id]
+        # The swap serves the new head first and then retires the old
+        # generation, deleting its directory (GraphService._serve).
+        support.wait_for(lambda: _entries(accepted) == [published.id])
 
         # A head check that is answered with an older head.
         monkeypatch.setattr(history, "head", lambda store: first)

@@ -83,10 +83,16 @@ def _dev_caller() -> Caller | None:
     return Caller(username=user, role=os.environ.get("ONTOLOGY_DEV_ROLE", "admin"))
 
 
+def _holds_sample_values(key: str) -> bool:
+    return key == "sample_values" or key.endswith("_sample_values")
+
+
 def _strip_sample_values(value: Any) -> Any:
     if isinstance(value, dict):
         return {
-            k: _strip_sample_values(v) for k, v in value.items() if k != "sample_values"
+            k: _strip_sample_values(v)
+            for k, v in value.items()
+            if not _holds_sample_values(k)
         }
     if isinstance(value, list):
         return [_strip_sample_values(item) for item in value]

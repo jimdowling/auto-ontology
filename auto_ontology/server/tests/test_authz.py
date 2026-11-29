@@ -76,7 +76,17 @@ def client(monkeypatch: pytest.MonkeyPatch) -> TestClient:
 
     @api.get("/columns/{table_id}")
     def columns(table_id: str) -> dict:
-        return {"data": [{"name": "email", "sample_values": '["a@b"]'}]}
+        return {
+            "data": [
+                {
+                    "name": "email",
+                    "sample_values": '["a@b"]',
+                    "links": [
+                        {"source_sample_values": ["1"], "target_sample_values": ["2"]}
+                    ],
+                }
+            ]
+        }
 
     @api.get("/tags")
     def tags() -> dict:
@@ -131,7 +141,11 @@ def test_readers_never_see_sample_values(client: TestClient) -> None:
     reader = client.get("/api/columns/t1", headers=_signed("observer")).json()
     editor = client.get("/api/columns/t1", headers=_signed("scientist")).json()
     assert "sample_values" not in reader["data"][0]
+    assert reader["data"][0]["links"] == [{}]
     assert editor["data"][0]["sample_values"] == '["a@b"]'
+    assert editor["data"][0]["links"] == [
+        {"source_sample_values": ["1"], "target_sample_values": ["2"]}
+    ]
 
 
 def test_the_dev_caller_is_refused_once_an_identity_key_is_set(

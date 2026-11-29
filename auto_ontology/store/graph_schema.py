@@ -1,0 +1,436 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
+# All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""The graph schema of the ontology's relate store.
+
+Three things a relational schema declared and a property graph does not:
+
+  node models   which properties a label has, what a write does to each value
+                (the bounds the SQL column types applied), which get a value
+                at creation, and which are derived from others
+  ownership     which nodes a delete takes with it (the foreign keys to a
+                parent row that cascaded)
+  steps         uniqueness constraints, node keys and indexes, applied in
+                order and recorded on the ``Ontology`` node with
+                :data:`GRAPH_MODEL`
+
+Each group of the data-access layer owns a section: its node models, its
+entries in :data:`OWNED`, and its steps, appended to :data:`STEPS`. Only the
+catalog group's section exists so far.
+
+A natural key is a node key: ``Schema``, ``Table`` and ``Column`` are unique
+by name within their parent, so a child keeps its parent's id as a property
+beside the ``CONTAINS`` relationship from the parent.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from typing import Any
+
+import relate
+
+from auto_ontology.dal.types import Bounded, BoundedJSONText, JSONList, new_id, utcnow
+from auto_ontology.store.context import graph
+from auto_ontology.store.errors import UnknownCheckpointError
+
+#: Version of the labels, relationship types and properties below. Revision 4's
+#: projection (``auto_ontology.graph.model``) was 1. A renamed or removed
+#: label, type or property bumps it; a new step alone does not.
+GRAPH_MODEL = 2
+
+ONTOLOGY_ID = "ontology"
+
+Row = dict[str, Any]
+Execute = Callable[[str, dict[str, Any] | None], Any]
+
+
+def _unchanged(value: Any) -> Any:
+    return value
+
+
+def _text(length: int) -> Callable[[Any], Any]:
+    bound = Bounded(length)
+    return lambda value: bound.process_bind_param(value, None)
+
+
+def _json_text(length: int) -> Callable[[Any], Any]:
+    bound = BoundedJSONText(length)
+    return lambda value: bound.process_bind_param(value, None)
+
+
+def _string_list(length: int, keep: str = "first") -> Callable[[Any], Any]:
+    bound = JSONList(length, keep=keep)
+
+    def encode(value: Any) -> Any:
+        encoded = bound.process_bind_param(value, None)
+        return None if encoded is None else json.loads(encoded)
+
+    return encode
+
+
+def _json(length: int | None = None) -> Callable[[Any], Any]:
+    def encode(value: Any) -> Any:
+        if value is None:
+            return None
+        encoded = value if isinstance(value, str) else json.dumps(value)
+        if length is not None and len(encoded) > length:
+            raise ValueError(
+                f"JSON value of {len(encoded)} characters exceeds the "
+                f"property's {length}"
+            )
+        return encoded
+
+    return encode
+
+
+def _from_json(value: Any) -> Any:
+    return None if value is None else json.loads(value)
+
+
+def _integer(value: Any) -> Any:
+    return None if value is None else int(value)
+
+
+def _number(value: Any) -> Any:
+    return None if value is None else float(value)
+
+
+def _boolean(value: Any) -> Any:
+    return None if value is None else bool(value)
+
+
+def md5_hex(text: str) -> str:
+    """The value MySQL's ``md5()`` gave for *text* stored as utf8mb4."""
+    return hashlib.md5(text.encode("utf-8"), usedforsecurity=False).hexdigest()
+
+
+@dataclass(frozen=True)
+class Property:
+    """One property of a label.
+
+    ``encode`` is applied to a value on its way into the store and ``decode``
+    on its way out. ``default`` is the value a new node gets when none is
+    given: a constant, or a callable for one made per node.
+    """
+
+    name: str
+    encode: Callable[[Any], Any] = _unchanged
+    decode: Callable[[Any], Any] = _unchanged
+    default: Any = None
+
+
+@dataclass(frozen=True)
+class NodeModel:
+    """What a label stores.
+
+    ``properties`` are the node's row: what a read of the whole node returns,
+    in this order, with ``None`` for the absent ones. ``extra`` are stored and
+    read by name only. ``derived`` are computed from the row at every write
+    that changes their source, and never returned as part of it.
+    """
+
+    label: str
+    properties: tuple[Property, ...]
+    #: The natural key, enforced by a node key or a uniqueness constraint.
+    key: tuple[str, ...]
+    #: ``(parent label, property holding the parent's id)``.
+    parent: tuple[str, str] | None = None
+    extra: tuple[Property, ...] = ()
+    derived: Mapping[str, tuple[str, Callable[[Any], Any]]] = field(
+        default_factory=dict
+    )
+
+    @property
+    def names(self) -> tuple[str, ...]:
+        return tuple(p.name for p in self.properties)
+
+    def property(self, name: str) -> Property:
+        """The stored property *name*. Raises ``KeyError`` for an unknown one."""
+        for candidate in (*self.properties, *self.extra):
+            if candidate.name == name:
+                return candidate
+        raise KeyError(f"{self.label} has no property {name!r}")
+
+    def stored(self, values: Mapping[str, Any]) -> Row:
+        """*values* as the store holds them: unknown names dropped, each value
+        encoded, and every derived property whose source is among them added.
+
+        A ``None`` stays ``None``, which removes the property when written.
+        """
+        known = {p.name: p for p in (*self.properties, *self.extra)}
+        out = {
+            name: known[name].encode(value)
+            for name, value in values.items()
+            if name in known
+        }
+        for name, (source, derive) in self.derived.items():
+            if source in out:
+                out[name] = None if out[source] is None else derive(out[source])
+        return out
+
+    def created(self, values: Mapping[str, Any]) -> Row:
+        """:meth:`stored` plus the defaults of every property not given, or
+        given as ``None``, and a fresh ``id`` when there is none."""
+        out = self.stored(values)
+        for candidate in self.properties:
+            if out.get(candidate.name) is None and candidate.default is not None:
+                default = candidate.default
+                out[candidate.name] = default() if callable(default) else default
+        return {name: value for name, value in out.items() if value is not None}
+
+    def row(self, stored: Mapping[str, Any]) -> Row:
+        """The node's row from its stored properties, decoded, absent ones
+        ``None``."""
+        return {p.name: p.decode(stored.get(p.name)) for p in self.properties}
+
+
+@dataclass(frozen=True)
+class Step:
+    """One schema change: statements that are safe to run again."""
+
+    id: str
+    statements: tuple[str, ...]
+
+
+# ---------------------------------------------------------------------------
+# Catalog group: Database -> Schema -> Table -> Column, and Sql
+# ---------------------------------------------------------------------------
+
+DATABASE = "Database"
+SCHEMA = "Schema"
+TABLE = "Table"
+COLUMN = "Column"
+SQL = "Sql"
+
+_ID = Property("id", default=new_id)
+_CERTIFIED = Property("description_certified", encode=_boolean, default=False)
+
+_CATALOG_MODELS = (
+    NodeModel(
+        DATABASE,
+        (
+            _ID,
+            Property("name"),
+            Property("connection", encode=_json(), decode=_from_json),
+            Property("dialect"),
+            Property("description"),
+            _CERTIFIED,
+            Property("imported_id"),
+            Property("owner_id"),
+            Property("created", default=utcnow),
+            Property("pulled"),
+        ),
+        key=("name",),
+    ),
+    NodeModel(
+        SCHEMA,
+        (
+            _ID,
+            Property("database_id"),
+            Property("name"),
+            Property("description", encode=_text(2000)),
+            _CERTIFIED,
+            Property("imported_id"),
+            Property("owner_id"),
+        ),
+        key=("database_id", "name"),
+        parent=(DATABASE, "database_id"),
+    ),
+    NodeModel(
+        TABLE,
+        (
+            _ID,
+            Property("schema_id"),
+            Property("name"),
+            Property("description", encode=_text(1500)),
+            _CERTIFIED,
+            Property("owner_id"),
+            Property("pk", encode=_string_list(1000)),
+            Property("table_type"),
+            Property("is_junction_table", encode=_boolean, default=False),
+            Property("imported_id"),
+        ),
+        key=("schema_id", "name"),
+        parent=(SCHEMA, "schema_id"),
+        # The case-insensitive lookups by table name read an index on this.
+        derived={"name_lower": ("name", str.lower)},
+    ),
+    NodeModel(
+        COLUMN,
+        (
+            _ID,
+            Property("table_id"),
+            Property("name"),
+            Property("description", encode=_text(1500)),
+            _CERTIFIED,
+            Property("data_type", encode=_text(512)),
+            Property("sample_values", encode=_json_text(800)),
+            Property("format"),
+            Property("is_unique", encode=_boolean),
+            Property("distinct_ratio", encode=_number),
+            Property("is_nullable", encode=_boolean),
+            Property("ordinal_position", encode=_integer),
+            Property("pii_processed", encode=_boolean, default=False),
+            Property("imported_id"),
+        ),
+        key=("table_id", "name"),
+        parent=(TABLE, "table_id"),
+        # Was the table ``catalog_column_values``, apart only for NDB's row size.
+        extra=(Property("distinct_values", encode=_json_text(3000)),),
+    ),
+    NodeModel(
+        SQL,
+        (
+            _ID,
+            Property("sql_full_query"),
+            Property("query_count", encode=_integer, default=0),
+            Property("created", default=utcnow),
+            Property("last_seen"),
+            Property("total_counter", encode=_integer, default=0),
+            Property("last_query_timestamp"),
+            Property("nodes_count", encode=_integer),
+            Property("join_count", encode=_integer, default=0),
+            Property("union_count", encode=_integer, default=0),
+        ),
+        key=("sql_hash",),
+        derived={"sql_hash": ("sql_full_query", md5_hex)},
+    ),
+)
+
+#: The catalog group's relationship types are
+#: ``auto_ontology.catalog.constants.Edges``. These two the store's own
+#: helpers write.
+CONTAINS = "CONTAINS"
+FOREIGN_KEY = "FOREIGN_KEY"
+
+#: ``refs`` of a column ``JOIN`` or ``UNION``: the newest references are kept
+#: when the list outgrows what the SQL column held.
+encode_refs = _string_list(3000, keep="last")
+#: ``join_columns`` of a table ``JOIN``, stored as JSON text.
+encode_join_columns = _json(3000)
+decode_join_columns = _from_json
+
+_CATALOG_OWNED: dict[str, tuple[tuple[str, str], ...]] = {
+    DATABASE: ((CONTAINS, SCHEMA),),
+    SCHEMA: ((CONTAINS, TABLE),),
+    TABLE: ((CONTAINS, COLUMN),),
+}
+
+
+def _unique(name: str, label: str, prop: str) -> str:
+    return (
+        f"CREATE CONSTRAINT {name} IF NOT EXISTS "
+        f"FOR (n:{label}) REQUIRE n.{prop} IS UNIQUE"
+    )
+
+
+def _node_key(name: str, label: str, *props: str) -> str:
+    key = ", ".join(f"n.{prop}" for prop in props)
+    return (
+        f"CREATE CONSTRAINT {name} IF NOT EXISTS "
+        f"FOR (n:{label}) REQUIRE ({key}) IS NODE KEY"
+    )
+
+
+def _index(name: str, label: str, prop: str) -> str:
+    return f"CREATE INDEX {name} IF NOT EXISTS FOR (n:{label}) ON (n.{prop})"
+
+
+_CATALOG_STEPS = (
+    Step(
+        "catalog-1",
+        (
+            _unique("ontology_id", "Ontology", "id"),
+            _unique("database_id", DATABASE, "id"),
+            _node_key("database_key", DATABASE, "name"),
+            _unique("schema_id", SCHEMA, "id"),
+            _node_key("schema_key", SCHEMA, "database_id", "name"),
+            _unique("table_id", TABLE, "id"),
+            _node_key("table_key", TABLE, "schema_id", "name"),
+            _index("table_name_lower", TABLE, "name_lower"),
+            _unique("column_id", COLUMN, "id"),
+            _node_key("column_key", COLUMN, "table_id", "name"),
+            _unique("sql_id", SQL, "id"),
+            _node_key("sql_key", SQL, "sql_hash"),
+        ),
+    ),
+)
+
+# ---------------------------------------------------------------------------
+# All groups
+# ---------------------------------------------------------------------------
+
+MODELS: dict[str, NodeModel] = {model.label: model for model in _CATALOG_MODELS}
+
+#: Deleting a node of the key label deletes the nodes it owns: for each
+#: ``(relationship type, label)``, the nodes of that label at the end of its
+#: outgoing relationships of that type. Every relationship of a deleted node
+#: goes with it. Nothing else does: a node reached by a relationship that is
+#: not listed survives. A group whose nodes hang off another group's adds to
+#: that label's entry.
+OWNED: dict[str, tuple[tuple[str, str], ...]] = {**_CATALOG_OWNED}
+
+STEPS: tuple[Step, ...] = (*_CATALOG_STEPS,)
+
+
+def node(label: str) -> NodeModel:
+    """The model of *label*. Raises ``KeyError`` for a label no group declared."""
+    return MODELS[label]
+
+
+def _apply(execute: Execute) -> list[str]:
+    found = list(
+        execute(
+            "MATCH (o:Ontology {id: $id}) "
+            "RETURN o.graph_model AS graph_model, o.schema_steps AS steps",
+            {"id": ONTOLOGY_ID},
+        )
+    )
+    stored = dict(found[0]) if found else {"graph_model": None, "steps": None}
+    if stored["graph_model"] is not None and stored["graph_model"] > GRAPH_MODEL:
+        raise UnknownCheckpointError(
+            f"the store is at graph model {stored['graph_model']} and this "
+            f"code writes {GRAPH_MODEL}"
+        )
+    done = list(stored["steps"] or [])
+    applied: list[str] = []
+    for step in STEPS:
+        if step.id in done:
+            continue
+        for statement in step.statements:
+            execute(statement, None)
+        applied.append(step.id)
+        # Recorded step by step, so a run that dies resumes after the last
+        # whole one.
+        execute(
+            "MERGE (o:Ontology {id: $id}) SET o.schema_steps = $steps",
+            {"id": ONTOLOGY_ID, "steps": [*done, *applied]},
+        )
+    if applied or stored["graph_model"] != GRAPH_MODEL:
+        execute(
+            "MERGE (o:Ontology {id: $id}) SET o.graph_model = $model",
+            {"id": ONTOLOGY_ID, "model": GRAPH_MODEL},
+        )
+    return applied
+
+
+def initialise(db: relate.Connection) -> None:
+    """Apply every step to a new store: the ``schema`` argument of
+    :func:`auto_ontology.store.writer.first_start`."""
+    _apply(db.execute)
+
+
+def migrate() -> list[str]:
+    """Apply the steps the bound graph lacks, in order, and return their ids.
+
+    For a job: each statement commits by itself, so call it outside any
+    transaction block. Raises
+    :class:`~auto_ontology.store.errors.UnknownCheckpointError` when the store
+    was written for a newer graph model than :data:`GRAPH_MODEL`.
+    """
+    return _apply(graph().write)

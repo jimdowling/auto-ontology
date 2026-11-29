@@ -22,6 +22,11 @@ anything in the store root:
              write a candidate published and installed
   context    the graph that data-access code reaches, bound per request or
              per job
+  graph_schema
+             what each label stores, which nodes a delete takes with it, and
+             the constraints and indexes as ordered steps
+  cypher     what a data-access statement needs around it: batches, the
+             natural-key merge, the owned-node delete, pages, the size guard
   restore    an old checkpoint published again, as a new epoch, and the
              generations whose checkpoint is gone marked lost
   faults     the fault scenarios of all of the above, run as cooperating

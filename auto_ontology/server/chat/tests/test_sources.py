@@ -198,6 +198,47 @@ def test_a_saved_query_run_names_its_semantic_project_and_build() -> None:
     }
 
 
+def test_the_entity_resolutions_and_a_skip_are_part_of_the_record() -> None:
+    resolution = {
+        "mention": "I.B.M.",
+        "term_id": "term-1",
+        "term": "Customer",
+        "entity_id": "e-1",
+        "canonical_name": None,
+        "method": "embedding",
+        "score": 0.91,
+        "spellings": [
+            {
+                "database": "crm",
+                "schema_name": None,
+                "table": "accounts",
+                "column": "name",
+                "values": ["IBM", "I.B.M."],
+            }
+        ],
+        "omitted": 0,
+    }
+
+    record = sources.build_sources(
+        question="Orders of I.B.M.?",
+        started_at=ASKED,
+        finished_at=ANSWERED,
+        entity_resolutions=[resolution],
+        entity_resolution_skipped="names were not looked up by embedding: timeout",
+    )
+
+    stored = record.model_dump(mode="json")
+    assert stored["entity_resolutions"] == [resolution]
+    assert stored["entity_resolution_skipped"].startswith("names were not looked up")
+    assert AnswerSources.model_validate(stored) == record
+    assert (
+        sources.build_sources(
+            question="q", started_at=ASKED, finished_at=ANSWERED
+        ).model_dump()["entity_resolutions"]
+        == []
+    )
+
+
 def test_the_record_survives_json_as_it_is_stored() -> None:
     record = sources.build_sources(
         question="q",

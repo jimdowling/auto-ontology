@@ -49,6 +49,10 @@ _TAG_ERROR = "error"
 # Inbound message tags (parent → worker).
 _MSG_ASK = "ask"
 
+#: The event carrying the first phase's part of the answer's sources: the
+#: router keeps it for the sources record and streams it to nobody.
+ENTITY_RESOLUTION_EVENT = "entity_resolution"
+
 # How often events() polls the outbound queue. Doubles as the heartbeat
 # cadence the router uses to write SSE comments.
 _QUEUE_POLL_S = 0.25
@@ -95,11 +99,15 @@ def _worker_loop(
             fetch_acronyms,
             fetch_custom_prompts,
         )
+        from auto_ontology.server.chat.entity_phase import (
+            configured as configured_entity_phase,
+        )
 
         # Eagerly build the heavyweights so they're hot before the first ask.
         data_retriever = get_data_objects_retriever()
         semantic_retriever = get_semantic_objects_retriever()
         connectors = get_connectors()
+        entity_phase = configured_entity_phase()
         try:
             follow_up_llm = get_non_reasoning_llm_client(max_tokens=1024)
         except Exception:
@@ -135,7 +143,14 @@ def _worker_loop(
         if tag != _MSG_ASK:
             continue
 
-        question, prediction, target_db, conversation_history, evidence = payload
+        (
+            question,
+            prediction,
+            target_db,
+            conversation_history,
+            evidence,
+            read_personal,
+        ) = payload
         try:
             # Connections are resolved once at worker init. If that
             # lookup came back empty — the store not yet reachable when this
@@ -161,6 +176,19 @@ def _worker_loop(
                 processing_question,
             )
             custom_prompts = fetch_custom_prompts()
+            resolved = entity_phase.run(
+                processing_question,
+                read_personal=read_personal,
+                database=target_db
+                or (
+                    getattr(connectors[0], "database_name", None)
+                    if len(connectors) == 1
+                    else None
+                ),
+            )
+            out_q.put(
+                (_TAG_EVENT, {"type": ENTITY_RESOLUTION_EVENT, **resolved.record()})
+            )
 
             agent_payload = {
                 "question": question,
@@ -175,6 +203,8 @@ def _worker_loop(
             }
             if target_db:
                 agent_payload["target_db"] = target_db
+            if resolved.anchors:
+                agent_payload["value_anchors"] = resolved.anchors
             for event in stream_agent_response(agent_payload):
                 out_q.put((_TAG_EVENT, event))
         except BaseException as exc:  # noqa: BLE001 — surface to parent
@@ -232,6 +262,7 @@ class PrewarmedWorker:
         target_db: str | None = None,
         conversation_history: list[dict[str, str | None]] | None = None,
         evidence: str | None = None,
+        read_personal: bool = False,
     ) -> None:
         """Ask *question*, optionally forcing the prediction/SQL branch.
 
@@ -239,7 +270,9 @@ class PrewarmedWorker:
         classification step, None classifies as usual.
         *target_db* scopes the run to one connected database when set.
         *evidence* is optional authoritative evidence kept separate from
-        the question.
+        the question. *read_personal* is whether the asking member may read
+        the values of columns tagged ``PII``, which the names in the
+        question are then also resolved against.
 
         A worker whose startup failed has no child reading the input pipe, so
         nothing is queued. ``events()`` then reports the startup error.
@@ -255,6 +288,7 @@ class PrewarmedWorker:
                     target_db,
                     conversation_history or [],
                     evidence,
+                    read_personal,
                 ),
             )
         )

@@ -50,6 +50,7 @@ from auto_ontology.server.sql_attributes.router import router as sql_attributes_
 from auto_ontology.server.users.router import router as users_router  # noqa: E402
 from auto_ontology.server.tags.router import router as tags_router  # noqa: E402
 from auto_ontology.server.terms.router import router as terms_router  # noqa: E402
+from auto_ontology.server.entities.router import router as entities_router  # noqa: E402
 from auto_ontology.server.model_interchange.router import (  # noqa: E402
     router as model_interchange_router,
 )
@@ -137,6 +138,7 @@ def create_app() -> FastAPI:
     app.include_router(tags_router, prefix="/api", tags=["tags"])
     app.include_router(rules_router, prefix="/api", tags=["rules"])
     app.include_router(terms_router, prefix="/api", tags=["terms"])
+    app.include_router(entities_router, prefix="/api", tags=["entities"])
     app.include_router(
         model_interchange_router, prefix="/api", tags=["model-interchange"]
     )

@@ -15,7 +15,8 @@ admin-only, so a new route is closed until someone lists it.
 Readers (Observers and feature-store-restricted members) cannot preview data
 sources in Hopsworks, so ``sample_values`` -- profiled values from those
 sources -- are removed from every JSON response they get, whichever endpoint
-carries them.
+carries them. :func:`may_read_values` is that rule for any other value a
+response or a prompt would carry.
 
 Rows store the username of whoever created, modified or tagged them; on the
 routes in :data:`AUTHOR_PATHS` each such row also gets ``created_by_user``,
@@ -83,6 +84,19 @@ def _dev_caller() -> Caller | None:
     return Caller(username=user, role=os.environ.get("ONTOLOGY_DEV_ROLE", "admin"))
 
 
+def may_read_values(caller: Caller, *, personal: bool) -> bool:
+    """Whether ``caller`` may read the values a source column holds;
+    ``personal`` when the column is tagged ``PII``.
+
+    A reader may not: Observers cannot preview data sources in Hopsworks. Nobody
+    reads a ``PII`` column's values through the app: they are withheld from the
+    catalog and the semantic VDB from the moment it is tagged
+    (:mod:`auto_ontology.semantic.pii_values`). Zones narrow nothing on
+    Hopsworks: every router reads with ``zone_ids=None``.
+    """
+    return not personal and caller.role != "reader"
+
+
 def _holds_sample_values(key: str) -> bool:
     return key == "sample_values" or key.endswith("_sample_values")
 
@@ -141,7 +155,7 @@ class IdentityMiddleware(BaseHTTPMiddleware):
                 return JSONResponse({"detail": str(exc)}, status_code=status)
         request.state.caller = caller
         response = await call_next(request)
-        strip = caller.role == "reader"
+        strip = not may_read_values(caller, personal=False)
         authors = request.url.path.startswith(AUTHOR_PATHS)
         if not (strip or authors) or not response.headers.get(
             "content-type", ""

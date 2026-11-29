@@ -14,16 +14,17 @@ column".
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 
-from auto_ontology.entities.aliases import AliasRow, AliasStore, EntityType
+from auto_ontology.entities.aliases import AliasLookup, AliasRow, EntityType
 from auto_ontology.entities.normalize import normalise
 
 #: Least cosine similarity of an alias found by embedding.
 MIN_SIMILARITY = 0.85
 
-#: ``text -> its vector, or None``.
+#: ``normalised text -> its vector, or None``, embedded as the resolve job
+#: embeds the stored names: as a passage.
 EmbedQuery = Callable[[str], Sequence[float] | None]
 
 
@@ -68,52 +69,66 @@ def _alias(row: AliasRow) -> EntityAlias:
     )
 
 
+def by_entity(rows: Iterable[AliasRow]) -> dict[str, list[AliasRow]]:
+    """``rows`` by entity id, each entity's as :func:`spellings` gives them."""
+    grouped: dict[str, list[AliasRow]] = defaultdict(list)
+    for row in rows:
+        grouped[row.canonical_id].append(row)
+    return {
+        canonical_id: spellings(members) for canonical_id, members in grouped.items()
+    }
+
+
+def spellings(rows: Iterable[AliasRow]) -> list[AliasRow]:
+    """One row per spelling of an entity, ordered by database, schema, table,
+    column and spelling."""
+    # A person's row stays under a table's name after the table is mounted,
+    # beside its copy under the feature group: one spelling.
+    unique: dict[tuple[str, str | None, str, str, str], AliasRow] = {}
+    for row in sorted(rows, key=lambda row: -row.source_version):
+        unique.setdefault(row.location, row)
+    return sorted(
+        unique.values(),
+        key=lambda row: (
+            row.database_name,
+            row.schema_name or "",
+            row.table_name,
+            row.column_name,
+            row.raw_value,
+        ),
+    )
+
+
+def entity_name(rows: Sequence[AliasRow]) -> str:
+    """An entity's name: that of its row decided last. ``rows`` is not empty."""
+    return max(rows, key=lambda row: row.decided_at).canonical_name
+
+
 def _entities(
-    store: AliasStore,
+    store: AliasLookup,
     entity_type: EntityType,
     scores: dict[str, float],
     matched_by: str,
 ) -> list[Entity]:
-    rows = store.by_canonical(entity_type, list(scores))
-    by_entity: dict[str, list[AliasRow]] = defaultdict(list)
-    for row in rows:
-        by_entity[row.canonical_id].append(row)
-    entities = []
-    for canonical_id, members in by_entity.items():
-        latest = max(members, key=lambda row: row.decided_at)
-        # A person's row stays under a table's name after the table is
-        # mounted, beside its copy under the feature group: one alias.
-        unique: dict[tuple[str, str | None, str, str, str], AliasRow] = {}
-        for row in sorted(members, key=lambda row: -row.source_version):
-            unique.setdefault(row.location, row)
-        aliases = [_alias(row) for row in unique.values()]
-        entities.append(
-            Entity(
-                canonical_id=canonical_id,
-                canonical_name=latest.canonical_name,
-                entity_type=entity_type.name,
-                aliases=tuple(
-                    sorted(
-                        aliases,
-                        key=lambda a: (
-                            a.database_name,
-                            a.schema_name or "",
-                            a.table_name,
-                            a.column_name,
-                            a.raw_value,
-                        ),
-                    )
-                ),
-                matched_by=matched_by,
-                score=scores[canonical_id],
-            )
+    entities = [
+        Entity(
+            canonical_id=canonical_id,
+            canonical_name=entity_name(members),
+            entity_type=entity_type.name,
+            aliases=tuple(_alias(row) for row in members),
+            matched_by=matched_by,
+            score=scores[canonical_id],
         )
+        for canonical_id, members in by_entity(
+            store.by_canonical(entity_type, list(scores))
+        ).items()
+    ]
     entities.sort(key=lambda entity: (-entity.score, entity.canonical_name))
     return entities
 
 
 def resolve(
-    store: AliasStore,
+    store: AliasLookup,
     entity_type: EntityType,
     mention: str,
     *,
@@ -124,9 +139,10 @@ def resolve(
     """The entities of ``entity_type`` that ``mention`` names, best first.
 
     Empty when none does; two or more when the mention is ambiguous, which the
-    caller asks the member about. ``embed`` is only called when no spelling
-    has the mention's normalised form; without it, such a mention resolves to
-    nothing.
+    caller asks the member about. ``embed`` is called with the mention's
+    normalised form, the text the stored names were embedded from, and only
+    when no spelling has that form; without it, such a mention resolves to
+    nothing. Raises what the store or ``embed`` raises.
     """
     value = normalise(mention)
     if not value:
@@ -141,7 +157,7 @@ def resolve(
         )
     if embed is None:
         return []
-    vector = embed(mention)
+    vector = embed(value)
     if not vector:
         return []
     scores: dict[str, float] = {}

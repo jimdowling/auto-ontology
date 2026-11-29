@@ -13,8 +13,10 @@ several ways ("IBM", "I.B.M." and "International Business Machines").
 * :mod:`~auto_ontology.entities.engine`: the entities of one type;
 * :mod:`~auto_ontology.entities.aliases`: the alias rows and their store;
 * :mod:`~auto_ontology.entities.decisions`: a person's merge and split;
-* :mod:`~auto_ontology.entities.lookup`: the entities a mention names.
+* :mod:`~auto_ontology.entities.lookup`: the entities a mention names;
+* :mod:`~auto_ontology.entities.mentions`: the mentions in a question.
 
 Nothing here reads a store or calls a model or an embedder on its own: the
-job (:mod:`auto_ontology.jobs.resolve`) hands those in.
+job (:mod:`auto_ontology.jobs.resolve`) and the chat
+(:mod:`auto_ontology.server.chat.entity_phase`) hand those in.
 """

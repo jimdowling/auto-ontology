@@ -30,6 +30,7 @@ from auto_ontology.retrieval.text_to_sql.react.provenance import tables_read
 from auto_ontology.server.models import (
     AnswerSources,
     SourceAnalysis,
+    SourceEntityResolution,
     SourceFeatureGroup,
     SourceModels,
     SourceSemanticQuery,
@@ -61,6 +62,8 @@ def build_sources(
     models: SourceModels | None = None,
     connections: Mapping[str, str] | None = None,
     find_mount: MountFinder | None = None,
+    entity_resolutions: Sequence[Mapping[str, Any]] = (),
+    entity_resolution_skipped: str | None = None,
 ) -> AnswerSources:
     """The record of one answer.
 
@@ -70,7 +73,9 @@ def build_sources(
     ``connections`` maps a database to the data source it is read through;
     a table is looked up with ``find_mount`` only on a database that has one,
     and a lookup that fails leaves the table's mount ``unknown`` instead of
-    failing the record.
+    failing the record. ``entity_resolutions`` and
+    ``entity_resolution_skipped`` are the chat's first phase
+    (:mod:`auto_ontology.server.chat.entity_phase`).
     """
     return AnswerSources(
         question=question,
@@ -81,6 +86,11 @@ def build_sources(
         semantic_query=semantic_query,
         analyses_used=[SourceAnalysis.model_validate(a) for a in analyses_used or ()],
         models=models or SourceModels(),
+        entity_resolutions=[
+            SourceEntityResolution.model_validate(resolution)
+            for resolution in entity_resolutions
+        ],
+        entity_resolution_skipped=entity_resolution_skipped,
         started_at=started_at,
         finished_at=finished_at,
     )

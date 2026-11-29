@@ -8,6 +8,8 @@ import { Icon, IconName } from '@/common/icons';
 import { SqlBlock } from '@/common/SqlBlock';
 import type {
 	AnswerSources,
+	SourceEntityResolution,
+	SourceEntitySpelling,
 	SourceModels,
 	SourceStatement,
 	SourceTable,
@@ -57,6 +59,43 @@ const modelsText = (models: SourceModels): string => {
 	].filter(Boolean);
 	return named.length > 0 ? named.join(', ') : 'none';
 };
+
+const METHODS: Record<string, string> = {
+	normalised: 'matched a stored spelling',
+	embedding: 'nearest stored name',
+};
+
+const spellingText = (spelling: SourceEntitySpelling): string => {
+	const where = [spelling.database, spelling.schema_name, spelling.table, spelling.column]
+		.filter(Boolean)
+		.join('.');
+	return `${where}: ${spelling.values.map((value) => `'${value}'`).join(', ')}`;
+};
+
+const resolutionText = (resolution: SourceEntityResolution): string => {
+	const entity = resolution.canonical_name
+		? `${resolution.term} "${resolution.canonical_name}"`
+		: `a ${resolution.term} (name withheld: personal data)`;
+	const method = METHODS[resolution.method] ?? resolution.method;
+	const score = resolution.method === 'embedding' ? `, similarity ${resolution.score}` : '';
+	return `"${resolution.mention}" is ${entity}, ${method}${score}.`;
+};
+
+const Resolution = ({ resolution }: { resolution: SourceEntityResolution }) => (
+	<li>
+		{resolutionText(resolution)}
+		{(resolution.spellings.length > 0 || resolution.omitted > 0) && (
+			<ul className="list-disc pl-5">
+				{resolution.spellings.map((spelling) => (
+					<li key={`${spelling.database}.${spelling.table}.${spelling.column}`}>
+						<span className="font-mono">{spellingText(spelling)}</span>
+					</li>
+				))}
+				{resolution.omitted > 0 && <li>{resolution.omitted} more spellings not given</li>}
+			</ul>
+		)}
+	</li>
+);
 
 const Row = ({ label, children }: { label: string; children: ReactNode }) => (
 	<div>
@@ -156,8 +195,21 @@ export const AnswerSourcesSection = ({ sources, className }: AnswerSourcesSectio
 							{sources.entity_resolutions.length === 0
 								? 'none'
 								: `${sources.entity_resolutions.length} applied`}
+							{sources.entity_resolution_skipped
+								? `; skipped: ${sources.entity_resolution_skipped}`
+								: ''}
 						</Row>
 					</dl>
+					{sources.entity_resolutions.length > 0 && (
+						<ul aria-label="Entity resolutions" className="list-disc space-y-1 pl-5">
+							{sources.entity_resolutions.map((resolution) => (
+								<Resolution
+									key={`${resolution.mention}-${resolution.entity_id}`}
+									resolution={resolution}
+								/>
+							))}
+						</ul>
+					)}
 					{statements.length > 0 ? (
 						<ul className="space-y-3">
 							{statements.map((statement, index) => (

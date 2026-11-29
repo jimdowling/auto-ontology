@@ -37,6 +37,15 @@ EXTRA: dict[str, list[str]] = {
     "POST /api/custom-analyses/{}/run": ["chat:use"],
     "POST /api/custom-analyses/{}/certify": ["analysis:manage"],
     "POST /api/custom-analyses/{}/reject": ["analysis:manage"],
+    # Writes check the Term's edit rule (catalog:edit or its owner) in the
+    # route, as PATCH /api/terms/{} does.
+    "GET /api/terms/{}/entity-columns": ["catalog:read"],
+    "POST /api/terms/{}/entity-columns": ["catalog:read"],
+    "POST /api/terms/{}/entity-columns/{}/certify": ["catalog:read"],
+    "POST /api/terms/{}/entity-columns/{}/reject": ["catalog:read"],
+    "GET /api/terms/{}/entities": ["catalog:read"],
+    "POST /api/terms/{}/entities/merge": ["catalog:read"],
+    "POST /api/terms/{}/entities/{}/split": ["catalog:read"],
 }
 
 #: Routes upstream had that the Hopsworks app does not serve.

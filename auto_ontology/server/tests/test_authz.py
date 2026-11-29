@@ -179,3 +179,22 @@ def test_a_failed_member_lookup_costs_only_the_author_name(
     response = client.get("/api/tags", headers=_signed("owner"))
     assert response.status_code == 200
     assert response.json()["data"][0]["created_by_user"] is None
+
+
+@pytest.mark.parametrize(
+    ("role", "personal", "readable"),
+    [
+        ("admin", False, True),
+        ("editor", False, True),
+        ("reader", False, False),
+        ("admin", True, False),
+        ("editor", True, False),
+        ("reader", True, False),
+    ],
+)
+def test_who_may_read_a_columns_values(
+    role: str, personal: bool, readable: bool
+) -> None:
+    caller = identity.Caller(username="m", role=role)
+
+    assert authz.may_read_values(caller, personal=personal) is readable

@@ -2,17 +2,24 @@
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""A model and an embedder that record what they are given."""
+"""A model and an embedder that record what they are given, and a small
+store of resolved aliases."""
 
 from __future__ import annotations
 
 import hashlib
 import math
 from collections.abc import Mapping, Sequence
+from datetime import UTC, datetime
 
 from auto_ontology.entities.adjudicate import Candidate
+from auto_ontology.entities.aliases import AliasRow, EntityType, MemoryAliasStore
+from auto_ontology.entities.normalize import normalise
 
 DIMENSION = 64
+
+CUSTOMER = EntityType("term-1", "Customer")
+CONTACT = EntityType("term-2", "Contact")
 
 
 def trigram_vector(text: str) -> list[float]:
@@ -63,3 +70,85 @@ class RecordingModel:
             "same" if self.truth.get(c.left) == self.truth.get(c.right) else "different"
             for c in candidates
         ]
+
+
+def alias_row(
+    raw: str,
+    entity: str,
+    name: str,
+    *,
+    database: str = "crm",
+    table: str = "accounts",
+    column: str = "name",
+    kind: str = "Customer",
+    pii: bool = False,
+) -> AliasRow:
+    """A resolved spelling in ``database.public.table``, embedded with
+    :func:`trigram_vector` unless it is personal data."""
+    form = normalise(raw)
+    return AliasRow(
+        source=f"{database}.public.{table}",
+        source_version=0,
+        column_name=column,
+        raw_value=raw,
+        database_name=database,
+        schema_name="public",
+        table_name=table,
+        entity_type=kind,
+        canonical_id=entity,
+        canonical_name=name,
+        normalized_value=form,
+        method="normalised",
+        score=1.0,
+        pii=pii,
+        src="entity_resolution",
+        decided_at=datetime(2026, 11, 30, tzinfo=UTC),
+        decided_by="test",
+        embedding=None if pii else tuple(trigram_vector(form)),
+    )
+
+
+def sample_aliases() -> MemoryAliasStore:
+    """:data:`CUSTOMER`: IBM spelled two ways in two databases, Tailspin Toys
+    and Apple Inc. :data:`CONTACT`: Jo Smith, spelled so in a column of
+    personal data and as ``J. Smith`` in one that is not."""
+    store = MemoryAliasStore()
+    store.write(
+        CUSTOMER,
+        [
+            alias_row("IBM", "ibm", "IBM"),
+            alias_row(
+                "International Business Machines Corp.",
+                "ibm",
+                "IBM",
+                database="billing",
+                table="customers",
+                column="company",
+            ),
+            alias_row("Tailspin Toys", "tailspin", "Tailspin Toys"),
+            alias_row("Apple Inc", "apple", "Apple Inc"),
+        ],
+    )
+    store.write(
+        CONTACT,
+        [
+            alias_row(
+                "Jo Smith",
+                "jo",
+                "Jo Smith",
+                table="contacts",
+                column="full_name",
+                kind="Contact",
+                pii=True,
+            ),
+            alias_row(
+                "J. Smith",
+                "jo",
+                "Jo Smith",
+                table="orders",
+                column="contact",
+                kind="Contact",
+            ),
+        ],
+    )
+    return store

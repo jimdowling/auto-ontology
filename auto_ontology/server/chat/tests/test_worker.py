@@ -9,6 +9,7 @@ from typing import Any
 from pytest import MonkeyPatch
 
 from auto_ontology.server.chat import worker as worker_module
+from auto_ontology.server.chat.entity_phase import Outcome
 
 
 class _FakeQueue:
@@ -28,11 +29,28 @@ class _FakeQueue:
         self.puts.append(item)
 
 
+class _Phase:
+    """The first phase, answering with ``outcome`` and recording its calls."""
+
+    def __init__(self, outcome: Outcome) -> None:
+        self.outcome = outcome
+        self.calls: list[tuple[str, bool, str | None]] = []
+
+    def run(
+        self, question: str, *, read_personal: bool, database: str | None
+    ) -> Outcome:
+        self.calls.append((question, read_personal, database))
+        return self.outcome
+
+
 def _run_loop(
     monkeypatch: MonkeyPatch,
     connector_batches: list[list[str]],
     *,
     evidence: str | None = None,
+    phase: _Phase | None = None,
+    read_personal: bool = False,
+    out_q: "_FakeQueue | None" = None,
 ) -> dict:
     """Drive one ASK through ``_worker_loop`` and return the agent payload it built.
 
@@ -80,8 +98,15 @@ def _run_loop(
         "auto_ontology.retrieval.text_to_sql.main.stream_agent_response", fake_stream
     )
 
-    in_q = _FakeQueue([(worker_module._MSG_ASK, ("q", None, None, [], evidence))])
-    worker_module._worker_loop(in_q, _FakeQueue())
+    monkeypatch.setattr(
+        "auto_ontology.server.chat.entity_phase.configured",
+        lambda: phase or _Phase(Outcome()),
+    )
+
+    in_q = _FakeQueue(
+        [(worker_module._MSG_ASK, ("q", None, None, [], evidence, read_personal))]
+    )
+    worker_module._worker_loop(in_q, out_q or _FakeQueue())
     return captured
 
 
@@ -122,6 +147,50 @@ def test_worker_forwards_evidence_without_changing_question(
     assert payload["question"] == "q"
     assert payload["processing_question"] == "q"
     assert payload["evidence"] == "status means accounts.status"
+
+
+def test_the_entities_the_question_names_reach_the_agent_and_the_record(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    anchor = {
+        "phrase": "IBM",
+        "kind": "entity",
+        "tbl": "accounts",
+        "col": "name",
+        "stored_value": "I.B.M.",
+        "entity": 'Customer "IBM"',
+    }
+    phase = _Phase(
+        Outcome(anchors=[anchor], resolutions=[{"mention": "IBM"}], skipped=None)
+    )
+    out_q = _FakeQueue()
+    connector = type("Connector", (), {"database_name": "crm"})()
+
+    payload = _run_loop(
+        monkeypatch,
+        connector_batches=[[connector]],
+        phase=phase,
+        read_personal=True,
+        out_q=out_q,
+    )
+
+    assert payload["value_anchors"] == [anchor]
+    # The standalone question, the member's right, and the only database.
+    assert phase.calls == [("q", True, "crm")]
+    assert (
+        worker_module._TAG_EVENT,
+        {
+            "type": worker_module.ENTITY_RESOLUTION_EVENT,
+            "entity_resolutions": [{"mention": "IBM"}],
+            "entity_resolution_skipped": None,
+        },
+    ) in out_q.puts
+
+
+def test_a_question_naming_no_entity_gets_no_anchors(monkeypatch: MonkeyPatch) -> None:
+    payload = _run_loop(monkeypatch, connector_batches=[["a", "b"]])
+
+    assert "value_anchors" not in payload
 
 
 class _FakeProc:

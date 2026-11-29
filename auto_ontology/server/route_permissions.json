@@ -166,6 +166,12 @@
   "GET /api/terms/{}/column-attributes": [
     "catalog:read"
   ],
+  "GET /api/terms/{}/entities": [
+    "catalog:read"
+  ],
+  "GET /api/terms/{}/entity-columns": [
+    "catalog:read"
+  ],
   "GET /api/terms/{}/sql-attributes": [
     "catalog:read"
   ],
@@ -272,6 +278,21 @@
     "tag:manage"
   ],
   "POST /api/tags/{}/targets": [
+    "catalog:read"
+  ],
+  "POST /api/terms/{}/entities/merge": [
+    "catalog:read"
+  ],
+  "POST /api/terms/{}/entities/{}/split": [
+    "catalog:read"
+  ],
+  "POST /api/terms/{}/entity-columns": [
+    "catalog:read"
+  ],
+  "POST /api/terms/{}/entity-columns/{}/certify": [
+    "catalog:read"
+  ],
+  "POST /api/terms/{}/entity-columns/{}/reject": [
     "catalog:read"
   ],
   "PUT /api/configurations/distinct-value-probing": [

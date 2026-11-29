@@ -367,6 +367,37 @@ def test_row_counts_are_dropped_between_columns_of_one_table() -> None:
     assert "stored nowhere" not in section
 
 
+def test_the_spellings_of_one_entity_are_listed_together_per_column() -> None:
+    def anchor(table: str, column: str, value: str) -> dict[str, str]:
+        return {
+            "phrase": "I.B.M.",
+            "kind": "entity",
+            "tbl": table,
+            "col": column,
+            "stored_value": value,
+            "entity": 'Customer "IBM"',
+        }
+
+    section = prompts.value_anchors_section(
+        [
+            anchor("public.accounts", "name", "IBM"),
+            anchor("public.accounts", "name", "I.B.M."),
+            anchor("main.customers", "company", "O'Neil Business Machines"),
+        ]
+    )
+
+    assert (
+        "- \"I.B.M.\": public.accounts.\"name\" IN ('IBM', 'I.B.M.'): how this "
+        'column spells the Customer "IBM"\n'
+    ) in section
+    assert (
+        "- \"I.B.M.\": main.customers.\"company\" = 'O''Neil Business Machines': "
+        "how this column spells"
+    ) in section
+    assert "filter on all of them, never on one alone" in section
+    assert "filter on all of them" not in prompts.value_anchors_section(_ANCHORS)
+
+
 def test_short_answer_rules_reach_the_system_prompt(ctx: ToolContext) -> None:
     model = ScriptedModel(
         [

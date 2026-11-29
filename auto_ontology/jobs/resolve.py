@@ -450,10 +450,17 @@ def _connector_for(database_name: str) -> Any:
     )
 
 
-def _embed(texts: Sequence[str]) -> list[list[float] | None]:
+def embed_names(
+    texts: Sequence[str], *, timeout: float | None = None, retries: int | None = None
+) -> list[list[float] | None]:
+    """Embed normalised names as the alias rows' embeddings are made: as
+    passages, with the configured embedder. ``timeout`` and ``retries`` are
+    per request, defaulting to the embedder's. Raises the client's error."""
     from auto_ontology.utils.embedding import embed_texts, get_embed_params
 
-    return embed_texts(list(texts), get_embed_params(), "passage")
+    return embed_texts(
+        list(texts), get_embed_params(), "passage", timeout=timeout, retries=retries
+    )
 
 
 def _ask(messages: list[Any], schema: type[Any]) -> Any:
@@ -484,7 +491,7 @@ def configured_resolver() -> Resolver:
         ),
         connector_for=_connector_for,
         mounted=mount_finder(),
-        embed=_embed,
+        embed=embed_names,
         adjudicate=ModelAdjudicator(_ask),
         allow_pii=is_entity_resolution_pii_enabled(),
         decided_by=default_holder(),

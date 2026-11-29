@@ -40,6 +40,8 @@ __all__ = [
     "CustomAnalysis",
     "SavedQueryRows",
     "SourceAnalysis",
+    "SourceEntityResolution",
+    "SourceEntitySpelling",
     "SourceFeatureGroup",
     "SourceModels",
     "SourceSemanticQuery",
@@ -49,8 +51,10 @@ __all__ = [
     "DataExplorationGraph",
     "DataGraphNode",
     "DatabaseSummary",
+    "EntityColumn",
     "EntityCoverageCandidate",
     "EntityCoverageResult",
+    "EntitySpelling",
     "ExplorationEdge",
     "ExplorationRelatedNode",
     "ExplorationRelatedNodes",
@@ -62,6 +66,7 @@ __all__ = [
     "NodeUpdateResult",
     "PqlAnalysis",
     "PublicConnection",
+    "ResolvedEntity",
     "Rule",
     "RuleFilters",
     "SchemaSummary",
@@ -797,12 +802,48 @@ class SourceModels(ApiModel):
     embedding: str | None = None
 
 
+class SourceEntitySpelling(ApiModel):
+    """The spellings of an entity one column stores, as the agent was given
+    them."""
+
+    database: str
+    schema_name: str | None = None
+    table: str
+    column: str
+    values: list[str]
+
+
+class SourceEntityResolution(ApiModel):
+    """A name in the question resolved to an entity before the agent ran.
+
+    ``method`` is ``normalised`` when a stored spelling has the mention's
+    normalised form and ``embedding`` when the nearest stored name was close
+    enough, ``score`` its cosine similarity. ``canonical_name`` is null for
+    an entity with a spelling of personal data. ``spellings`` are those given
+    to the agent as value anchors: only those of the database the question
+    was asked of, when it names one, and those the asking member may read;
+    ``omitted`` counts the ones left out over the limit.
+    """
+
+    mention: str
+    term_id: str
+    term: str
+    entity_id: str
+    canonical_name: str | None = None
+    method: str
+    score: float
+    spellings: list[SourceEntitySpelling] = Field(default_factory=list)
+    omitted: int = 0
+
+
 class AnswerSources(ApiModel):
     """Where one answer came from and when.
 
     ``ontology_generation`` names the published ontology the app read when the
     question was asked, null when none is published. ``entity_resolutions``
-    stays empty until names in a question are resolved to entities.
+    are the names in the question resolved to entities before the agent ran;
+    ``entity_resolution_skipped`` says why that lookup, or its part by
+    embedding, did not run, null when it ran or had nothing to look up.
     """
 
     question: str
@@ -811,9 +852,88 @@ class AnswerSources(ApiModel):
     semantic_query: SourceSemanticQuery | None = None
     analyses_used: list[SourceAnalysis] = Field(default_factory=list)
     models: SourceModels = Field(default_factory=SourceModels)
-    entity_resolutions: list[dict[str, Any]] = Field(default_factory=list)
+    entity_resolutions: list[SourceEntityResolution] = Field(default_factory=list)
+    entity_resolution_skipped: str | None = None
     started_at: datetime
     finished_at: datetime
+
+
+# ---------------------------------------------------------------------------
+# Entity resolution
+# ---------------------------------------------------------------------------
+
+
+class EntityColumn(ApiModel):
+    """A catalog column whose values name entities of a Term.
+
+    ``state`` is ``proposed``, ``certified`` or ``rejected``. ``proposed_by``
+    is ``model`` or ``person``, and ``proposer`` the model's name or the
+    member's username. ``decided_by`` and ``decided_at`` name the member who
+    certified or rejected the link and when; for a link a person proposed
+    they stay null until it is decided. ``pii`` is whether the column is
+    tagged ``PII``: its values are resolved only while entity resolution of
+    personal data is switched on.
+    """
+
+    column_id: str
+    column_name: str
+    data_type: str | None = None
+    table_id: str
+    table_name: str
+    schema_name: str | None = None
+    database_name: str
+    term_id: str
+    term_name: str
+    state: Literal["proposed", "certified", "rejected"]
+    proposed_by: Literal["model", "person"]
+    proposer: str | None = None
+    reason: str | None = None
+    proposed_at: datetime | None = None
+    decided_by: str | None = None
+    decided_at: datetime | None = None
+    pii: bool = False
+
+
+class EntitySpelling(ApiModel):
+    """One spelling of an entity in one column.
+
+    ``source`` and ``source_version`` name where it is stored (the feature
+    group the table is mounted as, or ``database.schema.table`` at version
+    0) and, with ``column_name`` and ``raw_value``, are the key a split
+    names. ``method`` is how it was matched: ``normalised``, ``rule``,
+    ``embedding``, ``model`` or ``person``. ``decided_by`` is the member, or
+    the resolve job's run, that decided it at ``decided_at``.
+    """
+
+    source: str
+    source_version: int
+    database_name: str
+    schema_name: str | None = None
+    table_name: str
+    column_name: str
+    raw_value: str
+    method: str
+    score: float
+    pii: bool
+    decided_by: str
+    decided_at: datetime
+
+
+class ResolvedEntity(ApiModel):
+    """An entity of a Term with the spellings the caller may read.
+
+    ``spellings`` leave out what the caller may not read: a spelling from a
+    column tagged ``PII``, and every spelling for a reader. ``withheld``
+    counts those left out, ``spelling_count`` all of them. ``name`` is null
+    unless the caller may read every spelling: the name is one of them, or
+    was given by a person.
+    """
+
+    id: str
+    name: str | None = None
+    spellings: list[EntitySpelling] = Field(default_factory=list)
+    spelling_count: int
+    withheld: int
 
 
 class SavedQueryRows(ApiModel):

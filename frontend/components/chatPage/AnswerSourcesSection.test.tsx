@@ -154,6 +154,61 @@ describe('AnswerSourcesSection', () => {
 		expect(container.textContent).not.toContain('No SQL ran');
 	});
 
+	it('names each entity a name in the question was resolved to, with its spellings', () => {
+		const { container } = render(
+			<AnswerSourcesSection
+				sources={{
+					...answered,
+					entity_resolutions: [
+						{
+							mention: 'I.B.M.',
+							term_id: 't-1',
+							term: 'Customer',
+							entity_id: 'e-1',
+							canonical_name: 'IBM',
+							method: 'normalised',
+							score: 1,
+							spellings: [
+								{
+									database: 'crm',
+									schema_name: 'public',
+									table: 'accounts',
+									column: 'name',
+									values: ['IBM', 'I.B.M.'],
+								},
+							],
+							omitted: 0,
+						},
+						{
+							mention: 'Jo Smyth',
+							term_id: 't-2',
+							term: 'Contact',
+							entity_id: 'e-2',
+							canonical_name: null,
+							method: 'embedding',
+							score: 0.91,
+							spellings: [],
+							omitted: 3,
+						},
+					],
+					entity_resolution_skipped: 'names were not looked up by embedding: timeout',
+				}}
+			/>,
+		);
+		fireEvent.click(screen.getByRole('button', { name: 'Sources' }));
+		const text = container.textContent ?? '';
+
+		expect(text).toContain(
+			'Entity resolutions: 2 applied; skipped: names were not looked up by embedding: timeout',
+		);
+		expect(text).toContain('"I.B.M." is Customer "IBM", matched a stored spelling.');
+		expect(text).toContain("crm.public.accounts.name: 'IBM', 'I.B.M.'");
+		expect(text).toContain(
+			'"Jo Smyth" is a Contact (name withheld: personal data), nearest stored name, similarity 0.91.',
+		);
+		expect(screen.getByRole('list', { name: 'Entity resolutions' }).children).toHaveLength(2);
+	});
+
 	it('shows a statement that failed with its error', () => {
 		const [, answer] = answered.statements;
 		const { container } = render(

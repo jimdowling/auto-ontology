@@ -75,6 +75,30 @@ def test_a_mention_no_spelling_matches_resolves_by_embedding(store) -> None:
     assert resolve(store, CUSTOMER, "Tailspin Toy Company") == []
 
 
+def test_a_mention_is_embedded_in_its_normalised_form(store) -> None:
+    seen: list[str] = []
+
+    def embed(text: str) -> list[float]:
+        seen.append(text)
+        return trigram_vector(text)
+
+    (entity,) = resolve(store, CUSTOMER, "The Tailspin Toy Company", embed=embed)
+
+    assert seen == ["tailspin toy"], "the stored names were embedded normalised"
+    assert entity.canonical_name == "Tailspin Toys"
+
+
+def test_a_merge_naming_an_entity_with_no_spelling_writes_nothing(store) -> None:
+    apple = resolve(store, CUSTOMER, "Apple Inc")[0].canonical_id
+    before = sorted(row.key for row in store.read(CUSTOMER))
+
+    with pytest.raises(LookupError):
+        decisions.merge(store, CUSTOMER, apple, ["nobody"], by="ada", at=NOW)
+
+    assert sorted(row.key for row in store.read(CUSTOMER)) == before
+    assert all(row.method != "person" for row in store.read(CUSTOMER))
+
+
 def test_a_mention_of_nothing_resolves_to_nothing(store) -> None:
     assert resolve(store, CUSTOMER, "Litware", embed=trigram_vector) == []
     assert resolve(store, CUSTOMER, "...") == []

@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 from datetime import UTC, datetime
 from typing import Any
 
@@ -164,7 +165,14 @@ class FeatureStore:
         assert online and dataframe_type == "pandas"
         self.queries.append(query)
         (group,) = self.groups.values()
-        return group.frame[list(COLUMNS)]
+        if query.startswith(f"SELECT `{COLUMNS[0]}`"):
+            return group.frame[list(COLUMNS)]
+        # Any other query runs for real, on SQLite, which reads MySQL's quoting.
+        with sqlite3.connect(":memory:") as connection:
+            group.frame[["canonical_id", "canonical_name"]].to_sql(
+                f"{group.name}_{group.version}", connection, index=False
+            )
+            return pd.read_sql_query(query, connection)
 
 
 class Marks:
@@ -294,3 +302,38 @@ def test_the_pii_keyword_is_kept_in_step_and_only_ours_removed(fs, store) -> Non
     group.keywords = ["pii"]
     store.mark_pii(CUSTOMER, False)
     assert group.keywords == ["pii"], "a keyword a person set stays"
+
+
+def test_spellings_of_several_forms_are_found_in_one_read(fs, store) -> None:
+    assert store.by_normalised_in(CUSTOMER, ["ibm"]) == []
+    store.write(
+        CUSTOMER,
+        [
+            _row("IBM"),
+            _row("Apple", canonical_id="e-2", normalized_value="apple"),
+            _row("Pear", canonical_id="e-3", normalized_value="pear"),
+        ],
+    )
+
+    found = store.by_normalised_in(CUSTOMER, ["ibm", "apple", "litware"])
+
+    assert sorted(row.raw_value for row in found) == ["Apple", "IBM"]
+    assert store.by_normalised_in(CUSTOMER, []) == []
+
+
+def test_a_page_of_entities_is_ordered_by_name_without_case(fs, store) -> None:
+    assert store.entity_page(CUSTOMER, skip=0, limit=10) == ([], 0)
+    store.write(
+        CUSTOMER,
+        [
+            _row("IBM"),
+            _row("I.B.M."),
+            _row("apple", canonical_id="e-2", canonical_name="apple"),
+            _row("Zeta", canonical_id="e-3", canonical_name="Zeta"),
+            _row("Beta", canonical_id="e-4", canonical_name="Beta"),
+        ],
+    )
+
+    assert store.entity_page(CUSTOMER, skip=0, limit=2) == (["e-2", "e-4"], 4)
+    assert store.entity_page(CUSTOMER, skip=2, limit=2) == (["e-1", "e-3"], 4)
+    assert "LIMIT 2 OFFSET 2" in fs.queries[-2]

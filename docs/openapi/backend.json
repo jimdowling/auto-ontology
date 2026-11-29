@@ -50,7 +50,7 @@
       },
       "AnswerSources": {
         "additionalProperties": true,
-        "description": "Where one answer came from and when.\n\n``ontology_generation`` names the published ontology the app read when the\nquestion was asked, null when none is published. ``entity_resolutions``\nstays empty until names in a question are resolved to entities.",
+        "description": "Where one answer came from and when.\n\n``ontology_generation`` names the published ontology the app read when the\nquestion was asked, null when none is published. ``entity_resolutions``\nare the names in the question resolved to entities before the agent ran;\n``entity_resolution_skipped`` says why that lookup, or its part by\nembedding, did not run, null when it ran or had nothing to look up.",
         "properties": {
           "analyses_used": {
             "items": {
@@ -59,10 +59,20 @@
             "title": "Analyses Used",
             "type": "array"
           },
+          "entity_resolution_skipped": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Entity Resolution Skipped"
+          },
           "entity_resolutions": {
             "items": {
-              "additionalProperties": true,
-              "type": "object"
+              "$ref": "#/components/schemas/SourceEntityResolution"
             },
             "title": "Entity Resolutions",
             "type": "array"
@@ -855,6 +865,32 @@
         "title": "ColumnExplorationForeignKeyColumn",
         "type": "object"
       },
+      "ColumnProposal": {
+        "properties": {
+          "column_id": {
+            "minLength": 1,
+            "title": "Column Id",
+            "type": "string"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "maxLength": 500,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          }
+        },
+        "required": [
+          "column_id"
+        ],
+        "title": "ColumnProposal",
+        "type": "object"
+      },
       "ColumnRef": {
         "additionalProperties": true,
         "description": "A column with the catalog path ids needed to navigate to it.",
@@ -1384,6 +1420,19 @@
         "title": "DataResponse[DataExplorationGraph]",
         "type": "object"
       },
+      "DataResponse_EntityColumn_": {
+        "additionalProperties": true,
+        "properties": {
+          "data": {
+            "$ref": "#/components/schemas/EntityColumn"
+          }
+        },
+        "required": [
+          "data"
+        ],
+        "title": "DataResponse[EntityColumn]",
+        "type": "object"
+      },
       "DataResponse_EntityCoverageResult_": {
         "additionalProperties": true,
         "properties": {
@@ -1447,6 +1496,19 @@
           "data"
         ],
         "title": "DataResponse[PqlAnalysis]",
+        "type": "object"
+      },
+      "DataResponse_ResolvedEntity_": {
+        "additionalProperties": true,
+        "properties": {
+          "data": {
+            "$ref": "#/components/schemas/ResolvedEntity"
+          }
+        },
+        "required": [
+          "data"
+        ],
+        "title": "DataResponse[ResolvedEntity]",
         "type": "object"
       },
       "DataResponse_Rule_": {
@@ -1756,6 +1818,154 @@
         "title": "DescriptionSuggestionResponse",
         "type": "object"
       },
+      "EntityColumn": {
+        "additionalProperties": true,
+        "description": "A catalog column whose values name entities of a Term.\n\n``state`` is ``proposed``, ``certified`` or ``rejected``. ``proposed_by``\nis ``model`` or ``person``, and ``proposer`` the model's name or the\nmember's username. ``decided_by`` and ``decided_at`` name the member who\ncertified or rejected the link and when; for a link a person proposed\nthey stay null until it is decided. ``pii`` is whether the column is\ntagged ``PII``: its values are resolved only while entity resolution of\npersonal data is switched on.",
+        "properties": {
+          "column_id": {
+            "title": "Column Id",
+            "type": "string"
+          },
+          "column_name": {
+            "title": "Column Name",
+            "type": "string"
+          },
+          "data_type": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Data Type"
+          },
+          "database_name": {
+            "title": "Database Name",
+            "type": "string"
+          },
+          "decided_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Decided At"
+          },
+          "decided_by": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Decided By"
+          },
+          "pii": {
+            "default": false,
+            "title": "Pii",
+            "type": "boolean"
+          },
+          "proposed_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Proposed At"
+          },
+          "proposed_by": {
+            "enum": [
+              "model",
+              "person"
+            ],
+            "title": "Proposed By",
+            "type": "string"
+          },
+          "proposer": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Proposer"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          },
+          "schema_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Schema Name"
+          },
+          "state": {
+            "enum": [
+              "proposed",
+              "certified",
+              "rejected"
+            ],
+            "title": "State",
+            "type": "string"
+          },
+          "table_id": {
+            "title": "Table Id",
+            "type": "string"
+          },
+          "table_name": {
+            "title": "Table Name",
+            "type": "string"
+          },
+          "term_id": {
+            "title": "Term Id",
+            "type": "string"
+          },
+          "term_name": {
+            "title": "Term Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "column_id",
+          "column_name",
+          "table_id",
+          "table_name",
+          "database_name",
+          "term_id",
+          "term_name",
+          "state",
+          "proposed_by"
+        ],
+        "title": "EntityColumn",
+        "type": "object"
+      },
       "EntityCoverageCandidate": {
         "additionalProperties": true,
         "description": "One retrieved semantic candidate, ranked by vector distance.",
@@ -1864,6 +2074,122 @@
           "coverage"
         ],
         "title": "EntityCoverageResult",
+        "type": "object"
+      },
+      "EntityMerge": {
+        "properties": {
+          "into": {
+            "description": "The entity that stays.",
+            "minLength": 1,
+            "title": "Into",
+            "type": "string"
+          },
+          "name": {
+            "anyOf": [
+              {
+                "maxLength": 255,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The merged entity's name; omitted, it keeps that of ``into``.",
+            "title": "Name"
+          },
+          "others": {
+            "description": "The entities joined to it, which end.",
+            "items": {
+              "type": "string"
+            },
+            "minItems": 1,
+            "title": "Others",
+            "type": "array"
+          }
+        },
+        "required": [
+          "into",
+          "others"
+        ],
+        "title": "EntityMerge",
+        "type": "object"
+      },
+      "EntitySpelling": {
+        "additionalProperties": true,
+        "description": "One spelling of an entity in one column.\n\n``source`` and ``source_version`` name where it is stored (the feature\ngroup the table is mounted as, or ``database.schema.table`` at version\n0) and, with ``column_name`` and ``raw_value``, are the key a split\nnames. ``method`` is how it was matched: ``normalised``, ``rule``,\n``embedding``, ``model`` or ``person``. ``decided_by`` is the member, or\nthe resolve job's run, that decided it at ``decided_at``.",
+        "properties": {
+          "column_name": {
+            "title": "Column Name",
+            "type": "string"
+          },
+          "database_name": {
+            "title": "Database Name",
+            "type": "string"
+          },
+          "decided_at": {
+            "format": "date-time",
+            "title": "Decided At",
+            "type": "string"
+          },
+          "decided_by": {
+            "title": "Decided By",
+            "type": "string"
+          },
+          "method": {
+            "title": "Method",
+            "type": "string"
+          },
+          "pii": {
+            "title": "Pii",
+            "type": "boolean"
+          },
+          "raw_value": {
+            "title": "Raw Value",
+            "type": "string"
+          },
+          "schema_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Schema Name"
+          },
+          "score": {
+            "title": "Score",
+            "type": "number"
+          },
+          "source": {
+            "title": "Source",
+            "type": "string"
+          },
+          "source_version": {
+            "title": "Source Version",
+            "type": "integer"
+          },
+          "table_name": {
+            "title": "Table Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "source",
+          "source_version",
+          "database_name",
+          "table_name",
+          "column_name",
+          "raw_value",
+          "method",
+          "score",
+          "pii",
+          "decided_by",
+          "decided_at"
+        ],
+        "title": "EntitySpelling",
         "type": "object"
       },
       "ExplorationEdge": {
@@ -2528,6 +2854,28 @@
         "title": "ListResponse[DatabaseSummary]",
         "type": "object"
       },
+      "ListResponse_EntityColumn_": {
+        "additionalProperties": true,
+        "properties": {
+          "count": {
+            "title": "Count",
+            "type": "integer"
+          },
+          "data": {
+            "items": {
+              "$ref": "#/components/schemas/EntityColumn"
+            },
+            "title": "Data",
+            "type": "array"
+          }
+        },
+        "required": [
+          "data",
+          "count"
+        ],
+        "title": "ListResponse[EntityColumn]",
+        "type": "object"
+      },
       "ListResponse_ExplorationEdge_": {
         "additionalProperties": true,
         "properties": {
@@ -3005,6 +3353,33 @@
         "title": "PagedListResponse[PqlAnalysis]",
         "type": "object"
       },
+      "PagedListResponse_ResolvedEntity_": {
+        "additionalProperties": true,
+        "properties": {
+          "count": {
+            "title": "Count",
+            "type": "integer"
+          },
+          "data": {
+            "items": {
+              "$ref": "#/components/schemas/ResolvedEntity"
+            },
+            "title": "Data",
+            "type": "array"
+          },
+          "total": {
+            "title": "Total",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "data",
+          "count",
+          "total"
+        ],
+        "title": "PagedListResponse[ResolvedEntity]",
+        "type": "object"
+      },
       "PagedListResponse_Rule_": {
         "additionalProperties": true,
         "properties": {
@@ -3195,6 +3570,49 @@
           }
         },
         "title": "PromptBody",
+        "type": "object"
+      },
+      "ResolvedEntity": {
+        "additionalProperties": true,
+        "description": "An entity of a Term with the spellings the caller may read.\n\n``spellings`` leave out what the caller may not read: a spelling from a\ncolumn tagged ``PII``, and every spelling for a reader. ``withheld``\ncounts those left out, ``spelling_count`` all of them. ``name`` is null\nunless the caller may read every spelling: the name is one of them, or\nwas given by a person.",
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Name"
+          },
+          "spelling_count": {
+            "title": "Spelling Count",
+            "type": "integer"
+          },
+          "spellings": {
+            "items": {
+              "$ref": "#/components/schemas/EntitySpelling"
+            },
+            "title": "Spellings",
+            "type": "array"
+          },
+          "withheld": {
+            "title": "Withheld",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "spelling_count",
+          "withheld"
+        ],
+        "title": "ResolvedEntity",
         "type": "object"
       },
       "Rule": {
@@ -3708,6 +4126,113 @@
         "title": "SourceBody",
         "type": "object"
       },
+      "SourceEntityResolution": {
+        "additionalProperties": true,
+        "description": "A name in the question resolved to an entity before the agent ran.\n\n``method`` is ``normalised`` when a stored spelling has the mention's\nnormalised form and ``embedding`` when the nearest stored name was close\nenough, ``score`` its cosine similarity. ``canonical_name`` is null for\nan entity with a spelling of personal data. ``spellings`` are those given\nto the agent as value anchors: only those of the database the question\nwas asked of, when it names one, and those the asking member may read;\n``omitted`` counts the ones left out over the limit.",
+        "properties": {
+          "canonical_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Canonical Name"
+          },
+          "entity_id": {
+            "title": "Entity Id",
+            "type": "string"
+          },
+          "mention": {
+            "title": "Mention",
+            "type": "string"
+          },
+          "method": {
+            "title": "Method",
+            "type": "string"
+          },
+          "omitted": {
+            "default": 0,
+            "title": "Omitted",
+            "type": "integer"
+          },
+          "score": {
+            "title": "Score",
+            "type": "number"
+          },
+          "spellings": {
+            "items": {
+              "$ref": "#/components/schemas/SourceEntitySpelling"
+            },
+            "title": "Spellings",
+            "type": "array"
+          },
+          "term": {
+            "title": "Term",
+            "type": "string"
+          },
+          "term_id": {
+            "title": "Term Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "mention",
+          "term_id",
+          "term",
+          "entity_id",
+          "method",
+          "score"
+        ],
+        "title": "SourceEntityResolution",
+        "type": "object"
+      },
+      "SourceEntitySpelling": {
+        "additionalProperties": true,
+        "description": "The spellings of an entity one column stores, as the agent was given\nthem.",
+        "properties": {
+          "column": {
+            "title": "Column",
+            "type": "string"
+          },
+          "database": {
+            "title": "Database",
+            "type": "string"
+          },
+          "schema_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Schema Name"
+          },
+          "table": {
+            "title": "Table",
+            "type": "string"
+          },
+          "values": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Values",
+            "type": "array"
+          }
+        },
+        "required": [
+          "database",
+          "table",
+          "column",
+          "values"
+        ],
+        "title": "SourceEntitySpelling",
+        "type": "object"
+      },
       "SourceFeatureGroup": {
         "additionalProperties": true,
         "description": "The feature group a source table is mounted as.",
@@ -3971,6 +4496,60 @@
           "read_at"
         ],
         "title": "SourceTable",
+        "type": "object"
+      },
+      "SpellingSplit": {
+        "properties": {
+          "column_name": {
+            "title": "Column Name",
+            "type": "string"
+          },
+          "into": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The entity the spelling joins; omitted, a new one of its own.",
+            "title": "Into"
+          },
+          "name": {
+            "anyOf": [
+              {
+                "maxLength": 255,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The name of the new entity; omitted, the spelling.",
+            "title": "Name"
+          },
+          "raw_value": {
+            "title": "Raw Value",
+            "type": "string"
+          },
+          "source": {
+            "title": "Source",
+            "type": "string"
+          },
+          "source_version": {
+            "title": "Source Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "source",
+          "source_version",
+          "column_name",
+          "raw_value"
+        ],
+        "title": "SpellingSplit",
         "type": "object"
       },
       "SqlAttribute": {
@@ -6574,7 +7153,7 @@
     },
     "/api/chat/completions": {
       "post": {
-        "description": "Run the agent on one chat message and stream OpenAI-style SSE frames back.\n\nThe agent answers data questions with SQL, and answers greetings and\nquestions about the catalog's tables, attributes and terms from the catalog\nwithout SQL. Emits a ``sql`` event once the agent has a validated query,\njust before it executes, so callers can show the SQL while it runs. Emits\nthe final answer (with its SQL, when there is one) as a ``result`` event,\nthen \u2014 if that\nanswer has an executed result \u2014 generates and persists the chart/table\nbubble itself and streams it back as a ``charts`` event before the stream\ncloses with ``[DONE]``. Callers that only care about the text/SQL answer\ncan still stop reading after ``result``; the chart step and its\npersistence happen server-side regardless of whether anyone keeps\nlistening (see ``_build_charts_event``).\n\nThe ``result`` event, or the ``error`` event of a run that failed, carries\n``sources``: where the answer came from and when, an ``AnswerSources``\n(the question, the ontology generation, each SQL statement that ran with\nits database, data source and the tables it read, the saved analyses used,\nthe models, the start and end time). It is stored with the turn, so the\nconversation's history returns it too.\n\nRequires a compiled semantic layer; without one the request is rejected with\n409 rather than run against a bare schema. ``conversation_id`` persists the\nturn and claims that conversation's single run slot \u2014 a second concurrent\nrequest for the same conversation gets 409 too. Omitting ``conversation_id``\nruns the question statelessly: no history, no persisted turn, and no chart\nstep (``_build_charts_event`` needs a conversation to save into).",
+        "description": "Run the agent on one chat message and stream OpenAI-style SSE frames back.\n\nThe agent answers data questions with SQL, and answers greetings and\nquestions about the catalog's tables, attributes and terms from the catalog\nwithout SQL. Emits a ``sql`` event once the agent has a validated query,\njust before it executes, so callers can show the SQL while it runs. Emits\nthe final answer (with its SQL, when there is one) as a ``result`` event,\nthen \u2014 if that\nanswer has an executed result \u2014 generates and persists the chart/table\nbubble itself and streams it back as a ``charts`` event before the stream\ncloses with ``[DONE]``. Callers that only care about the text/SQL answer\ncan still stop reading after ``result``; the chart step and its\npersistence happen server-side regardless of whether anyone keeps\nlistening (see ``_build_charts_event``).\n\nBefore the agent runs, the names in the question are looked up among the\nentities of the Terms with certified entity columns, and each entity found\nis given to the agent with every spelling the sources store for it that\nthe caller may read: a column tagged ``PII`` only for a caller who may\nread its values.\n\nThe ``result`` event, or the ``error`` event of a run that failed, carries\n``sources``: where the answer came from and when, an ``AnswerSources``\n(the question, the ontology generation, each SQL statement that ran with\nits database, data source and the tables it read, the saved analyses used,\nthe entities the question's names were resolved to, the models, the start\nand end time). It is stored with the turn, so the conversation's history\nreturns it too.\n\nRequires a compiled semantic layer; without one the request is rejected with\n409 rather than run against a bare schema. ``conversation_id`` persists the\nturn and claims that conversation's single run slot \u2014 a second concurrent\nrequest for the same conversation gets 409 too. Omitting ``conversation_id``\nruns the question statelessly: no history, no persisted turn, and no chart\nstep (``_build_charts_event`` needs a conversation to save into).",
         "operationId": "chat_completions_api_chat_completions_post",
         "requestBody": {
           "content": {
@@ -10952,6 +11531,410 @@
         "summary": "Update Column Attribute",
         "tags": [
           "terms"
+        ]
+      }
+    },
+    "/api/terms/{term_id}/entities": {
+      "get": {
+        "description": "One page of a Term's entities, ordered by name, each with its\nspellings: where each is stored, how it was matched, and who decided it\nand when. ``total`` counts the Term's entities.\n\nA spelling the caller may not read is left out and counted in\n``withheld``: one from a column tagged ``PII``, and every spelling for a\nreader. ``name`` is then null too. 404 when no Term has the id; 503 when\nthe alias feature groups cannot be opened.",
+        "operationId": "list_entities_api_terms__term_id__entities_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "term_id",
+            "required": true,
+            "schema": {
+              "title": "Term Id",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Rows to skip before the page starts.",
+            "in": "query",
+            "name": "skip",
+            "required": false,
+            "schema": {
+              "default": 0,
+              "description": "Rows to skip before the page starts.",
+              "minimum": 0,
+              "title": "Skip",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Page size.",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 25,
+              "description": "Page size.",
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PagedListResponse_ResolvedEntity_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List Entities",
+        "tags": [
+          "entities"
+        ]
+      }
+    },
+    "/api/terms/{term_id}/entities/merge": {
+      "post": {
+        "description": "Join entities of a Term into one, as the caller's decision.\n\nEvery spelling of them is pinned to ``into``: no later resolution run\nmoves it. Returns the joined entity as the caller may see it. 404 when no\nTerm or entity has an id; 422 when nothing is left to join.",
+        "operationId": "merge_entities_api_terms__term_id__entities_merge_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "term_id",
+            "required": true,
+            "schema": {
+              "title": "Term Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EntityMerge"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DataResponse_ResolvedEntity_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Merge Entities",
+        "tags": [
+          "entities"
+        ]
+      }
+    },
+    "/api/terms/{term_id}/entities/{entity_id}/split": {
+      "post": {
+        "description": "Move one spelling out of an entity of a Term, as the caller's decision:\ninto entity ``into``, or into a new entity of its own.\n\nThe spelling is pinned there: no later resolution run moves it back.\nReturns the entity it moved into as the caller may see it. 404 when no\nTerm or entity has an id, or the entity has no such spelling the caller\nmay read.",
+        "operationId": "split_spelling_api_terms__term_id__entities__entity_id__split_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "term_id",
+            "required": true,
+            "schema": {
+              "title": "Term Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "entity_id",
+            "required": true,
+            "schema": {
+              "title": "Entity Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SpellingSplit"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DataResponse_ResolvedEntity_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Split Spelling",
+        "tags": [
+          "entities"
+        ]
+      }
+    },
+    "/api/terms/{term_id}/entity-columns": {
+      "get": {
+        "description": "The columns whose values name entities of a Term, ordered by database,\nschema, table and column.\n\nEntity resolution resolves the values of certified columns only. A\ncolumn tagged ``PII`` (``pii``) is resolved only while entity resolution\nof personal data is switched on. 404 when no Term has the id, 422 for an\nunknown state.",
+        "operationId": "list_entity_columns_api_terms__term_id__entity_columns_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "term_id",
+            "required": true,
+            "schema": {
+              "title": "Term Id",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Only these states (proposed, certified, rejected), repeated or comma-separated. Omit for all.",
+            "in": "query",
+            "name": "state",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Only these states (proposed, certified, rejected), repeated or comma-separated. Omit for all.",
+              "title": "State"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ListResponse_EntityColumn_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List Entity Columns",
+        "tags": [
+          "entities"
+        ]
+      },
+      "post": {
+        "description": "Propose, as the caller, that a column names entities of a Term.\n\nThe proposal waits to be certified. 404 when no Term or column has the\nid; 409 when the link was already certified or rejected, or the column\nis certified for another Term.",
+        "operationId": "propose_entity_column_api_terms__term_id__entity_columns_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "term_id",
+            "required": true,
+            "schema": {
+              "title": "Term Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ColumnProposal"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DataResponse_EntityColumn_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Propose Entity Column",
+        "tags": [
+          "entities"
+        ]
+      }
+    },
+    "/api/terms/{term_id}/entity-columns/{column_id}/certify": {
+      "post": {
+        "description": "Certify, as the caller, that a column names entities of a Term.\n\nThe next entity resolution run resolves its values; a link nobody\nproposed is created certified. 404 when no Term or column has the id.",
+        "operationId": "certify_entity_column_api_terms__term_id__entity_columns__column_id__certify_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "term_id",
+            "required": true,
+            "schema": {
+              "title": "Term Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "column_id",
+            "required": true,
+            "schema": {
+              "title": "Column Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DataResponse_EntityColumn_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Certify Entity Column",
+        "tags": [
+          "entities"
+        ]
+      }
+    },
+    "/api/terms/{term_id}/entity-columns/{column_id}/reject": {
+      "post": {
+        "description": "Reject, as the caller, that a column names entities of a Term.\n\nThe link is kept rejected, so compilation never proposes it again. The\naliases its values already have stay until the next resolution run\nremoves them. 404 when no Term or column has the id.",
+        "operationId": "reject_entity_column_api_terms__term_id__entity_columns__column_id__reject_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "term_id",
+            "required": true,
+            "schema": {
+              "title": "Term Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "column_id",
+            "required": true,
+            "schema": {
+              "title": "Column Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DataResponse_EntityColumn_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Reject Entity Column",
+        "tags": [
+          "entities"
         ]
       }
     },

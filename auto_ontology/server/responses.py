@@ -33,6 +33,7 @@ from auto_ontology.server.models import (
     DataExplorationGraph,
     DatabaseSummary,
     GlobalSearchItem,
+    EntityColumn,
     EntityCoverageResult,
     ExplorationEdge,
     ExplorationLinkPath,
@@ -40,6 +41,7 @@ from auto_ontology.server.models import (
     IdRef,
     PqlAnalysis,
     PublicConnection,
+    ResolvedEntity,
     Rule,
     SchemaSummary,
     SemanticExplorationGraph,
@@ -89,7 +91,11 @@ __all__ = [
     "DataResponse",
     "DatabaseListResponse",
     "DescriptionSuggestionResponse",
+    "EntityColumnListResponse",
+    "EntityColumnResponse",
     "EntityCoverageResponse",
+    "EntityPageResponse",
+    "EntityResponse",
     "ExplorationEdgeListResponse",
     "ExplorationRelatedNodesResponse",
     "GlobalSearchCountResponse",
@@ -347,6 +353,12 @@ SqlAttributeResponse = DataResponse[SqlAttribute]
 SqlAttributeListResponse = ListResponse[SqlAttribute]
 SqlAttributePageResponse = PagedListResponse[SqlAttribute]
 SqlExpressionValidationResponse = DataResponse[SqlExpressionValidationResult]
+
+# Entity resolution
+EntityColumnResponse = DataResponse[EntityColumn]
+EntityColumnListResponse = ListResponse[EntityColumn]
+EntityResponse = DataResponse[ResolvedEntity]
+EntityPageResponse = PagedListResponse[ResolvedEntity]
 
 # Exploration
 ExplorationEdgeListResponse = ListResponse[ExplorationEdge]

@@ -324,6 +324,44 @@ class HopsworksAliasStore:
             entity_type, lambda group: group["normalized_value"] == value
         )
 
+    def by_normalised_in(
+        self, entity_type: EntityType, values: Collection[str]
+    ) -> list[AliasRow]:
+        if not values:
+            return []
+        return self._filtered(
+            entity_type, lambda group: group["normalized_value"].isin(list(values))
+        )
+
+    def entity_page(
+        self, entity_type: EntityType, *, skip: int, limit: int
+    ) -> tuple[list[str], int]:
+        """As the protocol says, in two SQL queries on the online table; the
+        offset is scanned past, so a deep page costs as much as the pages
+        before it."""
+        if self._group(entity_type, create=False) is None:
+            return [], 0
+        table = f"`{self._name(entity_type)}_{VERSION}`"
+        page = _records(
+            self._feature_store.sql(
+                "SELECT `canonical_id` FROM ("
+                "SELECT `canonical_id`, LOWER(MAX(`canonical_name`)) AS `name` "
+                f"FROM {table} GROUP BY `canonical_id`) AS `entities` "
+                f"ORDER BY `name`, `canonical_id` LIMIT {int(limit)} OFFSET {int(skip)}",
+                dataframe_type="pandas",
+                online=True,
+            )
+        )
+        counted = _records(
+            self._feature_store.sql(
+                f"SELECT COUNT(DISTINCT `canonical_id`) AS `entities` FROM {table}",
+                dataframe_type="pandas",
+                online=True,
+            )
+        )
+        total = int(counted[0]["entities"]) if counted else 0
+        return [str(record["canonical_id"]) for record in page], total
+
     def by_canonical(
         self, entity_type: EntityType, canonical_ids: Collection[str]
     ) -> list[AliasRow]:

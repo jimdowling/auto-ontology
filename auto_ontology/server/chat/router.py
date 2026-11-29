@@ -90,7 +90,7 @@ from auto_ontology.dal.terms import semantic_layer_calculated
 from auto_ontology.dal.types import utcnow
 from auto_ontology.retrieval.text_to_sql.visualization import analyze_and_visualize
 from auto_ontology.server import capacity
-from auto_ontology.server.authz import current_caller, has_permission
+from auto_ontology.server.authz import current_caller, has_permission, may_read_values
 from auto_ontology.server.chat.helpers import (
     NODE_LABELS,
     ChatRequest,
@@ -106,7 +106,11 @@ from auto_ontology.server.chat.conversation_dal import (
 )
 from auto_ontology.server.chat import sources
 from auto_ontology.server.chat.settings_dal import is_visualization_enabled
-from auto_ontology.server.chat.worker import PrewarmedWorker, get_pool
+from auto_ontology.server.chat.worker import (
+    ENTITY_RESOLUTION_EVENT,
+    PrewarmedWorker,
+    get_pool,
+)
 from auto_ontology.server.identity import resolve_internal_user
 from auto_ontology.utils.llm_invoke import get_llm_client, get_non_reasoning_llm_client
 from auto_ontology.server.responses import ChatCancelResponse
@@ -244,6 +248,8 @@ class _Slot:
     last_sql: str | None = None
     # When the question was accepted: where the answer's sources record starts.
     started_at: datetime = field(default_factory=utcnow)
+    # The answer sources' fields the worker's first phase filled.
+    entity_resolution: dict[str, Any] = field(default_factory=dict)
 
 
 # Keyed by authenticated user + conversation_id (or a per-request unique key
@@ -409,6 +415,10 @@ def _with_sources(
             models=sources.configured_models(),
             connections=sources.data_sources_by_database(),
             find_mount=sources.mounts,
+            entity_resolutions=slot.entity_resolution.get("entity_resolutions") or [],
+            entity_resolution_skipped=slot.entity_resolution.get(
+                "entity_resolution_skipped"
+            ),
         )
     except Exception:  # noqa: BLE001 — the answer matters more than its record
         logger.exception("Could not record where the answer came from")
@@ -485,6 +495,9 @@ def _pump(slot: _Slot) -> None:
                 # in `_stream_slot` instead, so there's nothing to buffer.
                 continue
             event = item
+            if event.get("type") == ENTITY_RESOLUTION_EVENT:
+                slot.entity_resolution = event
+                continue
             if event.get("type") == "step":
                 node_name = event.get("node", "")
                 event = {**event, "label": NODE_LABELS.get(node_name, node_name)}
@@ -573,12 +586,19 @@ async def chat_completions(
     persistence happen server-side regardless of whether anyone keeps
     listening (see ``_build_charts_event``).
 
+    Before the agent runs, the names in the question are looked up among the
+    entities of the Terms with certified entity columns, and each entity found
+    is given to the agent with every spelling the sources store for it that
+    the caller may read: a column tagged ``PII`` only for a caller who may
+    read its values.
+
     The ``result`` event, or the ``error`` event of a run that failed, carries
     ``sources``: where the answer came from and when, an ``AnswerSources``
     (the question, the ontology generation, each SQL statement that ran with
     its database, data source and the tables it read, the saved analyses used,
-    the models, the start and end time). It is stored with the turn, so the
-    conversation's history returns it too.
+    the entities the question's names were resolved to, the models, the start
+    and end time). It is stored with the turn, so the conversation's history
+    returns it too.
 
     Requires a compiled semantic layer; without one the request is rejected with
     409 rather than run against a bare schema. ``conversation_id`` persists the
@@ -599,8 +619,9 @@ async def chat_completions(
     user_id = resolve_internal_user(
         http_request, required=request.conversation_id is not None
     )
+    caller = current_caller(http_request)
     if request.conversation_id is not None and not has_permission(
-        current_caller(http_request), "conversation:write"
+        caller, "conversation:write"
     ):
         raise HTTPException(
             status_code=403, detail="Missing permission: conversation:write"
@@ -694,6 +715,7 @@ async def chat_completions(
         target_db=target_db,
         conversation_history=conversation_history,
         evidence=request.evidence,
+        read_personal=may_read_values(caller, personal=True),
     )
     threading.Thread(target=_pump, args=(slot,), daemon=True).start()
     asyncio.create_task(_watch_disconnect(http_request, slot))

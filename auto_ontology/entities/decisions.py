@@ -57,13 +57,17 @@ def merge(
 
     Every spelling of ``into`` and of ``others`` becomes a person row of
     ``into``, named ``name`` or what ``into`` is called now. Raises
-    ``LookupError`` when ``into`` has no spelling.
+    ``LookupError``, writing nothing, when ``into`` or one of ``others`` has
+    no spelling.
     """
     at = at or datetime.now(UTC)
     rows = store.by_canonical(entity_type, [into, *others])
+    missing = {into, *others} - {row.canonical_id for row in rows}
+    if missing:
+        raise LookupError(
+            f"{entity_type.name} entities {sorted(missing)} have no alias"
+        )
     kept = [row for row in rows if row.canonical_id == into]
-    if not kept:
-        raise LookupError(f"{entity_type.name} entity {into} has no alias")
     name = name or max(kept, key=lambda row: row.decided_at).canonical_name
     pinned = [_pin(row, into, name, by, at) for row in rows]
     store.write(entity_type, pinned)

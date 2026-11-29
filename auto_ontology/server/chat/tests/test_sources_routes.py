@@ -191,3 +191,77 @@ def test_a_stateless_question_gets_its_sources_on_the_event_only(
     assert response.status_code == 200
     [result] = [event for event in _events(response.text) if event["type"] == "result"]
     assert result["sources"]["statements"][0]["sql"] == ANSWER_SQL
+
+
+RESOLUTION = {
+    "mention": "Mary",
+    "term_id": "term-1",
+    "term": "Customer",
+    "entity_id": "e-1",
+    "canonical_name": "Mary Smith",
+    "method": "normalised",
+    "score": 1.0,
+    "spellings": [
+        {
+            "database": "pagila",
+            "schema_name": "public",
+            "table": "customer",
+            "column": "first_name",
+            "values": ["MARY", "Mary"],
+        }
+    ],
+    "omitted": 0,
+}
+
+
+class ResolvingWorker(Worker):
+    """A run whose first phase resolved a name, and records what it was asked."""
+
+    asked: list[dict[str, Any]] = []
+
+    def submit(self, *_args: Any, **kwargs: Any) -> None:
+        ResolvingWorker.asked.append(kwargs)
+
+    def events(self) -> Iterator[dict[str, Any]]:
+        yield {
+            "type": "entity_resolution",
+            "entity_resolutions": [RESOLUTION],
+            "entity_resolution_skipped": None,
+        }
+        yield from super().events()
+
+
+def test_the_entities_resolved_before_the_agent_are_in_the_sources_only(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class ResolvingPool(Pool):
+        def acquire(self) -> Worker:
+            return ResolvingWorker()
+
+    monkeypatch.setattr(chat, "get_pool", ResolvingPool)
+    ResolvingWorker.asked.clear()
+    conversation_id = str(uuid.uuid4())
+
+    response = client.post(
+        "/api/chat/completions",
+        json={
+            "question": "How much did Mary rent?",
+            "conversation_id": conversation_id,
+        },
+        headers=_signed(SCIENTIST),
+    )
+
+    events = _events(response.text)
+    assert "entity_resolution" not in {event["type"] for event in events}
+    [result] = [event for event in events if event["type"] == "result"]
+    record = AnswerSources.model_validate(result["sources"])
+    assert [r.model_dump(mode="json") for r in record.entity_resolutions] == [
+        RESOLUTION
+    ]
+    assert record.entity_resolution_skipped is None
+    # A Data scientist may not read the values of a column tagged PII.
+    assert ResolvingWorker.asked[0]["read_personal"] is False
+    history = client.get(
+        f"/api/conversations/{conversation_id}", headers=_signed(SCIENTIST)
+    ).json()["messages"]
+    assert history[1]["sources"]["entity_resolutions"] == [RESOLUTION]

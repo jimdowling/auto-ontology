@@ -161,7 +161,34 @@ class AliasRow:
         ) == replace(other, score=round(other.score, 4), embedding=None)
 
 
-class AliasStore(Protocol):
+class AliasLookup(Protocol):
+    """The reads that find entities by a spelling or by id."""
+
+    def by_normalised(self, entity_type: EntityType, value: str) -> list[AliasRow]:
+        """The rows whose normalised value is ``value``."""
+        ...
+
+    def by_normalised_in(
+        self, entity_type: EntityType, values: Collection[str]
+    ) -> list[AliasRow]:
+        """The rows whose normalised value is one of ``values``, in one read."""
+        ...
+
+    def by_canonical(
+        self, entity_type: EntityType, canonical_ids: Collection[str]
+    ) -> list[AliasRow]:
+        """Every row of the entities ``canonical_ids``."""
+        ...
+
+    def nearest(
+        self, entity_type: EntityType, vector: Sequence[float], k: int
+    ) -> list[tuple[AliasRow, float]]:
+        """The ``k`` rows whose embedding is nearest ``vector``, with the
+        cosine similarity, nearest first."""
+        ...
+
+
+class AliasStore(AliasLookup, Protocol):
     """The alias rows of each entity type."""
 
     def read(self, entity_type: EntityType) -> list[AliasRow]:
@@ -177,21 +204,13 @@ class AliasStore(Protocol):
         """Delete the rows of ``keys``; returns how many were asked for."""
         ...
 
-    def by_normalised(self, entity_type: EntityType, value: str) -> list[AliasRow]:
-        """The rows whose normalised value is ``value``."""
-        ...
-
-    def by_canonical(
-        self, entity_type: EntityType, canonical_ids: Collection[str]
-    ) -> list[AliasRow]:
-        """Every row of the entities ``canonical_ids``."""
-        ...
-
-    def nearest(
-        self, entity_type: EntityType, vector: Sequence[float], k: int
-    ) -> list[tuple[AliasRow, float]]:
-        """The ``k`` rows whose embedding is nearest ``vector``, with the
-        cosine similarity, nearest first."""
+    def entity_page(
+        self, entity_type: EntityType, *, skip: int, limit: int
+    ) -> tuple[list[str], int]:
+        """The ids of one page of the type's entities, ordered by canonical
+        name without regard to case and then by id, and how many entities
+        the type has. An entity whose rows disagree on its name is ordered
+        by the greatest."""
         ...
 
     def mark_pii(self, entity_type: EntityType, personal: bool) -> None:
@@ -232,11 +251,28 @@ class MemoryAliasStore:
         return len(keys)
 
     def by_normalised(self, entity_type: EntityType, value: str) -> list[AliasRow]:
+        return self.by_normalised_in(entity_type, [value])
+
+    def by_normalised_in(
+        self, entity_type: EntityType, values: Collection[str]
+    ) -> list[AliasRow]:
+        wanted = set(values)
         return [
             row
             for row in self._type(entity_type).values()
-            if row.normalized_value == value
+            if row.normalized_value in wanted
         ]
+
+    def entity_page(
+        self, entity_type: EntityType, *, skip: int, limit: int
+    ) -> tuple[list[str], int]:
+        names: dict[str, str] = {}
+        for row in self._type(entity_type).values():
+            names[row.canonical_id] = max(
+                names.get(row.canonical_id, ""), row.canonical_name
+            )
+        ordered = sorted(names, key=lambda cid: (names[cid].casefold(), cid))
+        return ordered[skip : skip + limit], len(ordered)
 
     def by_canonical(
         self, entity_type: EntityType, canonical_ids: Collection[str]
@@ -261,3 +297,53 @@ class MemoryAliasStore:
 
     def mark_pii(self, entity_type: EntityType, personal: bool) -> None:
         self.pii[entity_type.feature_group] = personal
+
+
+class WithoutPersonalData:
+    """An :class:`AliasLookup` over ``store`` in which the rows of personal
+    data (``pii``) do not exist.
+
+    A row carries its entity's name, which may be one of those spellings, so
+    only :meth:`by_canonical` returns names: blank for an entity with a row of
+    personal data, and blank on every row the other reads return.
+    """
+
+    def __init__(self, store: AliasLookup) -> None:
+        self._store = store
+
+    @staticmethod
+    def _public(rows: Sequence[AliasRow]) -> list[AliasRow]:
+        return [replace(row, canonical_name="") for row in rows if not row.pii]
+
+    def by_normalised(self, entity_type: EntityType, value: str) -> list[AliasRow]:
+        return self._public(self._store.by_normalised(entity_type, value))
+
+    def by_normalised_in(
+        self, entity_type: EntityType, values: Collection[str]
+    ) -> list[AliasRow]:
+        return self._public(self._store.by_normalised_in(entity_type, values))
+
+    def by_canonical(
+        self, entity_type: EntityType, canonical_ids: Collection[str]
+    ) -> list[AliasRow]:
+        rows = self._store.by_canonical(entity_type, canonical_ids)
+        personal = {row.canonical_id for row in rows if row.pii}
+        return [
+            replace(row, canonical_name="") if row.canonical_id in personal else row
+            for row in rows
+            if not row.pii
+        ]
+
+    def nearest(
+        self, entity_type: EntityType, vector: Sequence[float], k: int
+    ) -> list[tuple[AliasRow, float]]:
+        return [
+            (replace(row, canonical_name=""), similarity)
+            for row, similarity in self._store.nearest(entity_type, vector, k)
+            if not row.pii
+        ]
+
+
+def readable(store: AliasLookup, *, personal: bool) -> AliasLookup:
+    """``store`` as a reader sees it who may read personal data or not."""
+    return store if personal else WithoutPersonalData(store)

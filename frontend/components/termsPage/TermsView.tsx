@@ -51,6 +51,7 @@ import { Toast } from '@/common/Toast';
 import { OwnerLabel } from '@/common/OwnerLabel';
 import type { Owner } from '@/types/owners';
 import type { ColumnAttribute, SqlAttribute, Term, TermCount, TermDetail } from '@/types/terms';
+import { TermEntitiesSection } from './TermEntitiesSection';
 
 const termFocusTrail = ({
 	focusId,
@@ -1549,6 +1550,11 @@ export const TermsView = () => {
 						onCertificationChange={handleTermCertificationChange}
 						onDataTableCertificationChange={handleTermTableCertificationChange}
 						canCertifyDataTableRow={canCertifyAttributeRow}
+					/>
+					<TermEntitiesSection
+						key={focusId}
+						termId={focusId}
+						canEdit={canEditFocusedTerm}
 					/>
 				</main>
 				<Toast

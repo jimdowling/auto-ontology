@@ -166,6 +166,13 @@ def shape(suggestion: Suggestion) -> tuple[Any, ...]:
     )
 
 
+def question_of(suggestion: Suggestion) -> tuple[Any, ...]:
+    """What makes two queries one question as
+    :func:`~auto_ontology.hopsworks.semantic_bridge.asked` counts them: the
+    metrics and the grouping."""
+    return tuple(sorted(suggestion.metrics)), tuple(sorted(suggestion.group_by))
+
+
 def stored_suggestion(row: Mapping[str, Any]) -> Suggestion:
     """The :class:`Suggestion` a stored suggested analysis holds."""
     query = row["structured_query"] or {}
@@ -446,6 +453,7 @@ class Suggester:
             database_name,
             project,
             {shape(suggestion): state for state, suggestion in stored},
+            {question_of(suggestion): state for state, suggestion in stored},
             {suggestion.name for _, suggestion in stored},
             room,
             report,
@@ -519,6 +527,8 @@ class _Run:
     project: Any
     #: State by shape of every stored question, rejected ones included.
     shapes: dict[tuple[Any, ...], str]
+    #: The same, by :func:`question_of`.
+    questions: dict[tuple[Any, ...], str]
     #: Saved query names the project already has.
     names: set[str]
     room: int
@@ -546,6 +556,11 @@ class _Run:
         )
 
         state = self.shapes.get(shape(suggestion))
+        if state is None and source == FROM_HISTORY:
+            # The history holds this step's own check of every stored question
+            # as a query of its own, and asked() leaves out its order and
+            # limit, so only the question can match.
+            state = self.questions.get(question_of(suggestion))
         if state == s.ANALYSIS_STATE_REJECTED:
             return self.drop(suggestion, "a person rejected the same query")
         if state is not None:
@@ -569,6 +584,7 @@ class _Run:
             return self.drop(suggestion, "every name for it is taken")
         self.names.add(name)
         self.shapes[shape(kept)] = s.ANALYSIS_STATE_SUGGESTED
+        self.questions[question_of(kept)] = s.ANALYSIS_STATE_SUGGESTED
         self.kept.append(kept)
         self.report.append(f"suggested question {kept.question!r} stored as {name}")
 

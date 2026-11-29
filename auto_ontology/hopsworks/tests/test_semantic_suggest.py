@@ -330,6 +330,35 @@ def test_a_rejected_question_is_never_suggested_again(database: str) -> None:
     assert "- Question disliked?" in model.asked[0][1].content
 
 
+def test_the_history_s_copy_of_a_stored_question_is_not_stored_again(
+    database: str,
+) -> None:
+    model = FakeModel(
+        question("top", order_by=["-total_revenue"], limit=5),
+        question("disliked", metrics=["order_count"], limit=3),
+    )
+    suggester(model).run(FakeProject(), database)
+    rows = {r["structured_query"]["name"]: r for r in ca.list_suggestions(database)}
+    ca.set_suggestion_state(rows["disliked"]["id"], s.ANALYSIS_STATE_REJECTED)
+    # What the checks of the two left in the history, as asked() reads it.
+    project = FakeProject(
+        [
+            asked_row("ann", ["total_revenue"], ["customer_id__country"]),
+            asked_row("ann", ["order_count"], ["customer_id__country"]),
+        ]
+    )
+
+    outcome = suggester(FakeModel()).run(project, database)
+
+    assert [q.name for q in outcome.published] == ["top"]
+    assert [line for line in outcome.report if "dropped" in line] == [
+        "candidate 'Order count by country' dropped: a person rejected the same query",
+        "candidate 'Total revenue by country' dropped: the same query is stored, "
+        "suggested",
+    ]
+    assert len(ca.list_suggestions(database)) == 2
+
+
 def test_publishing_only_checks_what_is_stored(database: str) -> None:
     suggester(
         FakeModel(question("kept"), question("stale", metrics=["order_count"]))

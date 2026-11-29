@@ -142,7 +142,7 @@ def test_written_rows_come_back_from_a_search(
         "who buys", top_k=5, vdb_kwargs={"where": {"database_name": "shop"}}
     )
 
-    # The caller's _query_with_retry is the only retry on this path, and each
+    # Retriever.query's own retry is the only one on this path, and each
     # attempt is bounded, so a dead endpoint cannot hold a question for long.
     assert sent == [(["who buys"], "query", {"timeout": 60.0, "retries": 0})]
     assert [hit["metadata"]["id"] for hit in hits] == ["customers", "orders"]
@@ -155,3 +155,52 @@ def test_written_rows_come_back_from_a_search(
     assert (
         retriever.query("who buys", vdb_kwargs={"where": {"database_name": "x"}}) == []
     )
+
+
+def _turn(node_id: str, conversation_id: str, axis: int) -> dict:
+    row = build_embed_row(
+        text=f"turn {node_id}",
+        node_id=node_id,
+        label="Conversation",
+        name=node_id,
+        schema_name="",
+        database_name="shared",
+        extra={"conversation_id": conversation_id},
+    )
+    row["metadata"]["embedding"] = _unit(axis)
+    return row
+
+
+def test_an_upsert_replaces_the_vector_rather_than_adding_a_copy(vdb: Any) -> None:
+    vdb.run(to_vdb_records([_turn("t1", "c1", 0)]), upsert=True)
+    vdb.run(to_vdb_records([_turn("t1", "c1", 1)]), upsert=True)
+
+    assert list(vdb.rows) == ["t1"]
+    # The second vector, not the first. One row with the right id is also what
+    # a write that did nothing on conflict would leave behind.
+    assert vdb.rows["t1"]["embedding"] == _unit(1)
+
+
+def test_an_id_is_kept_as_given(vdb: Any) -> None:
+    """Padding is part of the id everywhere else that reads this metadata, so
+    folding it away here would have one record replace the other."""
+    vdb.run(to_vdb_records([_turn("t1", "c1", 0)]), upsert=True)
+    vdb.run(to_vdb_records([_turn(" t1", "c1", 1)]), upsert=True)
+
+    assert len(vdb.rows) == 2
+
+
+def test_a_plain_write_replaces_too(vdb: Any) -> None:
+    """Upstream's pgvector store appends unless asked to upsert. The stores
+    here are keyed by the record's id, so every write replaces."""
+    vdb.run(to_vdb_records([_turn("t1", "c1", 0)]))
+    vdb.run(to_vdb_records([_turn("t1", "c1", 0)]))
+
+    assert len(vdb.rows) == 1
+
+
+def test_clearing_one_conversation_leaves_the_others(vdb: Any) -> None:
+    vdb.run(to_vdb_records([_turn("a", "c1", 0), _turn("b", "c2", 1)]), upsert=True)
+
+    assert vdb.delete_by_conversation("shared", "c1") == 1
+    assert [row["metadata"]["conversation_id"] for row in vdb.rows.values()] == ["c2"]

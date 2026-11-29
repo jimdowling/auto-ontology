@@ -57,6 +57,22 @@ class OntologyConfig:
     pii_detection: bool = False
     distinct_value_probing: bool = True
     semantic_compilation: bool = True
+    #: The conversation tiers' feature groups. Optional in ``ontology.yaml``:
+    #: left out, they are named after ``data_objects_fg`` and created by the
+    #: first conversation ingest.
+    conversation_fg: str = ""
+    conversation_semantic_fg: str = ""
+    one_hop_paths_fg: str = ""
+
+    def __post_init__(self) -> None:
+        stem = self.data_objects_fg.removesuffix("_data_objects")
+        for attribute, suffix in (
+            ("conversation_fg", "conversation"),
+            ("conversation_semantic_fg", "conversation_semantic"),
+            ("one_hop_paths_fg", "one_hop_paths"),
+        ):
+            if not getattr(self, attribute):
+                object.__setattr__(self, attribute, f"{stem}_{suffix}")
 
 
 class ConfigError(ValueError):
@@ -154,6 +170,9 @@ def parse(document: dict[str, Any]) -> OntologyConfig:
             pii_detection=bool(document.get("pii_detection", False)),
             distinct_value_probing=bool(document.get("distinct_value_probing", True)),
             semantic_compilation=bool(document.get("semantic_compilation", True)),
+            conversation_fg=groups.get("conversation") or "",
+            conversation_semantic_fg=groups.get("conversation_semantic") or "",
+            one_hop_paths_fg=groups.get("one_hop_paths") or "",
         )
     except KeyError as missing:
         raise ConfigError(f"ontology.yaml is missing {missing}") from None

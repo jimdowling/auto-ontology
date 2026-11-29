@@ -209,3 +209,46 @@ def test_a_row_written_in_an_older_layout_is_rewritten(vdb: FeatureGroupVDB) -> 
     )
     changed, _ = vdb.split_changed([{"text": "Customer", "metadata": {"id": "a"}}])
     assert len(changed) == 1
+
+
+def _turn(node_id: str, conversation_id: str) -> dict[str, Any]:
+    record = _record(node_id, f"turn {node_id}", [1.0, 0.0], database="shared")
+    record["metadata"]["conversation_id"] = conversation_id
+    return record
+
+
+def test_clearing_one_conversation_leaves_the_others(vdb: FeatureGroupVDB) -> None:
+    vdb.run([[_turn("a", "c1"), _turn("b", "c2")]], upsert=True)
+
+    assert vdb.delete_by_conversation("shared", "c1") == 1
+    assert set(vdb.fake.rows) == {"b"}  # type: ignore[attr-defined]
+    assert vdb.delete_by_conversation("shared", "c1") == 0
+
+
+def test_every_write_replaces_the_vector_stored_under_the_id(
+    vdb: FeatureGroupVDB,
+) -> None:
+    vdb.run([[_record("a", "Customer", [1.0, 0.0])]])
+    vdb.run([[_record("a", "Customer", [0.0, 1.0])]], upsert=True)
+
+    assert list(vdb.fake.rows) == ["a"]  # type: ignore[attr-defined]
+    assert vdb.fake.rows["a"]["embedding"].tolist() == [0.0, 1.0]  # type: ignore[attr-defined]
+
+
+def test_an_id_too_long_for_a_key_is_stored_under_a_derived_one(
+    vdb: FeatureGroupVDB,
+) -> None:
+    """A conversation path's id names both its ends and is longer than a key."""
+    path = "|".join(
+        ["4f0c1a52-9d6e-4a0e-8a51-2c4f0d7b9e13", "knowledge", "built_with"] * 2
+    )
+    vdb.run([[_record(path, "a path", [1.0, 0.0])]])
+
+    (key,) = vdb.fake.rows  # type: ignore[attr-defined]
+    assert key == fgvdb.row_key(path) and len(key) <= 64
+    assert json.loads(vdb.fake.rows[key]["metadata"])["id"] == path  # type: ignore[attr-defined]
+    changed, ids = vdb.split_changed([{"text": "a path", "metadata": {"id": path}}])
+    assert changed == [] and ids == [path]
+    assert vdb.delete_missing("sales", keep=[path]) == 0
+    assert vdb.delete_by_id(path) == 1
+    assert vdb.fake.rows == {}  # type: ignore[attr-defined]

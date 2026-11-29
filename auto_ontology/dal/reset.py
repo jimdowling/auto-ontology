@@ -9,8 +9,10 @@ The single source of truth for wiping one database's ingested data.
 **This module is where the schema pays for itself.** Containment is a parent
 foreign key, so a database's whole catalog tier is the rows below its
 ``catalog_database`` row, and the ``ON DELETE CASCADE`` foreign keys in
-:data:`auto_ontology.dal.schema.METADATA` say what lies below each row. A child
-table added later is found the same way and cannot be missed here.
+:data:`auto_ontology.dal.schema.METADATA` say what lies below each row, with
+the references a table that holds TEXT cannot declare as one
+(:data:`~auto_ontology.dal.schema.CASCADES_FROM`). A child table added later is
+found the same way and cannot be missed here.
 
 **Deletes go bottom-up, at most ``_BATCH`` rows per transaction.** RonDB changes
 at most 32768 rows in one transaction, cascaded deletes included, so one
@@ -52,7 +54,13 @@ from sqlalchemy import (
 from auto_ontology.dal import schema as s
 from auto_ontology.dal.ops import chunks, delete_returning
 from auto_ontology.dal.session import IN_QUERY_BATCH, store
-from auto_ontology.vdb import get_data_vdb, get_semantic_vdb
+from auto_ontology.vdb import (
+    get_conversation_semantic_vdb,
+    get_conversation_vdb,
+    get_data_vdb,
+    get_one_hop_path_vdb,
+    get_semantic_vdb,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -73,13 +81,20 @@ class ResetResult:
 
 
 def _cascade_children(table: Table) -> list[tuple[Table, list[Column]]]:
-    """Tables with an ``ON DELETE CASCADE`` foreign key to *table*, with its columns."""
+    """Tables whose rows go with *table*'s, with the columns that name its rows:
+    an ``ON DELETE CASCADE`` foreign key, or a ``CASCADES_FROM`` reference."""
     children = []
     for child in s.METADATA.sorted_tables:
         columns = [
             fk.parent
             for fk in child.foreign_keys
             if fk.column.table is table and (fk.ondelete or "").upper() == "CASCADE"
+        ]
+        columns += [
+            column
+            for column in child.columns
+            if (parent := column.info.get(s.CASCADES_FROM)) is not None
+            and parent.table is table
         ]
         if columns:
             children.append((child, columns))
@@ -147,6 +162,7 @@ def _delete_scoped_semantic(database_name: str) -> int:
     "Belonging" is resolved per entity, because each reaches a database by a
     different path:
 
+    * a **TermFamily** through its schema;
     * a **Term** through the tables that represent it;
     * a **ColumnAttribute** through its ``table_id``;
     * a **SqlAttribute** and a **CustomAnalysis** through the tables their SQL
@@ -180,6 +196,23 @@ def _delete_scoped_semantic(database_name: str) -> int:
         )
 
     doomed: list[tuple[Table, list[str]]] = [
+        # TermFamily: scoped by schema. Deleting its Terms only cascades the
+        # links, which would leave the families standing empty.
+        (
+            s.term_family,
+            _ids(
+                select(s.term_family.c.id).where(
+                    s.term_family.c.schema_id.in_(
+                        select(s.catalog_schema.c.id)
+                        .join(
+                            s.catalog_database,
+                            s.catalog_database.c.id == s.catalog_schema.c.database_id,
+                        )
+                        .where(s.catalog_database.c.name == database_name)
+                    )
+                )
+            ),
+        ),
         (s.term, _ids(only_ours(s.table__term.c.term_id, s.table__term.c.table_id))),
         (
             s.column_attribute,
@@ -227,6 +260,7 @@ def _delete_all_semantic() -> int:
     return sum(
         _delete_tree(table, true())
         for table in (
+            s.term_family,
             s.term,
             s.column_attribute,
             s.sql_attribute,
@@ -377,12 +411,25 @@ def _delete_data_rows(database_name: str | None = None) -> int:
 
 
 def _delete_data_vectors(database_name: str | None) -> int:
-    """The embeddings, after the rows — see :func:`_delete_semantic_vectors`."""
-    data_vdb = get_data_vdb()
-    if database_name is None:
-        data_deleted = data_vdb.delete_all()
-    else:
-        data_deleted = len(data_vdb.delete_by_database(database_name))
+    """The embeddings, after the rows — see :func:`_delete_semantic_vectors`.
+
+    Covers every data-tier collection: the catalog's, the conversation turns',
+    and the conversation graph's nodes and paths. Their rows go with their
+    ``catalog_database`` row, but vectors are not foreign keys and nothing
+    removes them implicitly -- a collection left out here would keep answering
+    searches for rows that are gone.
+    """
+    data_deleted = 0
+    for vdb in (
+        get_data_vdb(),
+        get_conversation_vdb(),
+        get_conversation_semantic_vdb(),
+        get_one_hop_path_vdb(),
+    ):
+        if database_name is None:
+            data_deleted += vdb.delete_all()
+        else:
+            data_deleted += len(vdb.delete_by_database(database_name))
 
     logger.info(
         "delete_data_layer: removed %d data vector rows for database %s",

@@ -71,6 +71,28 @@ def test_a_create_carries_the_tables_indexes() -> None:
     assert "UNIQUE (name, source)" in term.sql
 
 
+def test_what_an_alteration_adds_stays_out_of_the_create() -> None:
+    """A create's text is frozen: the alteration adds the columns and the check."""
+    by_id = {step.id: step for step in migrations.steps()}
+    create = by_id["create:term"].sql
+    alter = by_id["alter:term:generation_status"].sql
+    for added in ("generation_status", "generation_note"):
+        assert added not in create
+        assert f"ADD COLUMN `{added}`" in alter
+    assert "ck_term_generation_status_value" in alter
+
+
+def test_every_alteration_step_is_named_in_the_schema() -> None:
+    """A column or constraint an alteration adds says so, or the create grows."""
+    named = {
+        item.info[s.ADDED_BY]
+        for table in s.METADATA.tables.values()
+        for item in (*table.columns, *table.constraints)
+        if s.ADDED_BY in item.info
+    }
+    assert named == {step.id for step in migrations.ALTERATIONS}
+
+
 # --------------------------------------------------------------------------
 # Against the session's store
 # --------------------------------------------------------------------------

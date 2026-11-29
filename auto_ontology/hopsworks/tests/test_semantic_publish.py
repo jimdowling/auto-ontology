@@ -312,6 +312,26 @@ def test_a_catalog_being_edited_is_still_served(
     assert _publish(target)[-1] == f"published as semantic project {PROJECT}, build 7"
 
 
+def test_a_renamed_catalog_made_from_the_data_source_is_found(
+    target: Target, store: Store, catalogs: list
+) -> None:
+    _mount(store, *COLUMNS)
+    catalogs[1].update(name="sales", createdFromDataSource="retail_pg")
+
+    assert _publish(target)[-1] == f"published as semantic project {PROJECT}, build 7"
+
+
+def test_a_catalog_made_from_another_data_source_is_not_taken_for_it(
+    target: Target, store: Store, datasets: FakeDatasets, catalogs: list
+) -> None:
+    _mount(store, *COLUMNS)
+    # The default name, but the listing says it reads another data source.
+    catalogs[1].update(createdFromDataSource="crm_pg")
+
+    assert _publish(target)[0].startswith(f"{SKIPPED}data source retail_pg")
+    assert datasets.uploads == []
+
+
 def test_nothing_is_published_for_a_database_no_source_reads(
     target: Target, monkeypatch: pytest.MonkeyPatch
 ) -> None:

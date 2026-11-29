@@ -185,13 +185,24 @@ def _serves(catalog: Mapping[str, Any]) -> bool:
 
 
 def _has_catalog(target: Target, data_source: str) -> bool:
-    # The listing does not say which data source a catalog was made from,
-    # so a catalog its creator renamed is not seen.
+    """Whether Trino serves a catalog of the project made from ``data_source``,
+    the one the semantic layer reads a mounted table through.
+
+    A catalog the listing says was made from a data source
+    (``createdFromDataSource``) is matched on that; any other by the name such
+    a catalog gets by default, which is all an older backend gives, so there a
+    renamed catalog is not seen.
+    """
     wanted = catalog_name(target.project, data_source)
-    return any(
-        catalog.get("name") == wanted and _serves(catalog)
-        for catalog in target.trino_catalogs.get_catalogs() or []
-    )
+    for catalog in target.trino_catalogs.get_catalogs() or []:
+        made_from = catalog.get("createdFromDataSource")
+        if made_from is not None:
+            matches = made_from == data_source
+        else:
+            matches = catalog.get("name") == wanted
+        if matches and _serves(catalog):
+            return True
+    return False
 
 
 def _key(database_name: str, table: Table) -> str:

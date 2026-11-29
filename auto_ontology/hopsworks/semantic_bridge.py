@@ -1,0 +1,488 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
+# All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""The ontology as a Hopsworks semantic project: what goes around Ossie's dbt converter.
+
+The ontology is exported as an Apache Ossie semantic model, and Ossie's dbt
+converter turns that into dbt's ``semantic_manifest.json``, which the Hopsworks
+semantic layer reads. Converted as it comes, the manifest parses there and does
+not compile. Two steps of our own make it compile:
+
+  :func:`prepare`  on the Ossie model, before the converter
+  :func:`finish`   on the manifest, after it
+
+Both change their argument in place and return a report, one line for each
+thing they changed or left out. Nothing is lost silently: what the semantic
+layer cannot hold is in the report.
+
+The semantic layer reads a mounted table through a Trino catalog of its data
+source and addresses a column by the name of its feature, so a column whose
+feature is not named after it cannot be carried and is left out.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Any
+
+import sqlglot
+import sqlglot.expressions as exp
+
+#: Ossie datatypes that make a field a time dimension.
+_TEMPORAL = {"Date", "DateTime", "Timestamp", "TimestampTz", "Time"}
+_EXTENSIONS = (
+    "description",
+    "ai_context",
+    "custom_extensions",
+    "nonportable_extensions",
+)
+
+#: What the semantic layer accepts as the name of a model, entity, dimension
+#: or metric (its validator's NAME, reserved names and keyword list).
+_NAME = re.compile(r"[a-z]((?!__)[a-z0-9_])*[a-z0-9]\Z")
+_GRAINS = {
+    "nanosecond",
+    "microsecond",
+    "millisecond",
+    "second",
+    "minute",
+    "hour",
+    "day",
+    "week",
+    "month",
+    "quarter",
+    "year",
+}
+_RESERVED = {"metric_time", "mf_internal_uuid"}
+_IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*\Z")
+_KEYWORDS = {
+    "and",
+    "as",
+    "create",
+    "distinct",
+    "for",
+    "from",
+    "full",
+    "having",
+    "in",
+    "inner",
+    "into",
+    "is",
+    "join",
+    "left",
+    "like",
+    "natural",
+    "not",
+    "null",
+    "on",
+    "or",
+    "right",
+    "select",
+    "union",
+    "using",
+    "where",
+    "with",
+}
+
+
+@dataclass(frozen=True)
+class Binding:
+    """The feature group a source table was mounted as."""
+
+    feature_group: str
+    version: int
+    #: Feature name by source column name.
+    features: Mapping[str, str]
+    #: Only for a feature group of another project's feature store.
+    feature_store: str | None = None
+
+    def feature(self, column: str) -> str | None:
+        """The feature the semantic layer can read ``column`` by: the one
+        named after it, whatever the case. ``None`` when the column was not
+        mounted or its feature carries another name."""
+        named = {
+            source.lower(): feature for source, feature in self.features.items()
+        }.get(column.lower())
+        return named if named is not None and named.lower() == column.lower() else None
+
+
+@dataclass
+class _Models:
+    """The manifest's semantic models and metrics while they are reworked."""
+
+    manifest: dict[str, Any]
+    report: list[str] = field(default_factory=list)
+
+    @property
+    def models(self) -> list[dict[str, Any]]:
+        return self.manifest.setdefault("semantic_models", [])
+
+    @property
+    def metrics(self) -> list[dict[str, Any]]:
+        return self.manifest.setdefault("metrics", [])
+
+    def model_of(self, metric: dict[str, Any]) -> str | None:
+        params = (metric.get("type_params") or {}).get("metric_aggregation_params")
+        return (params or {}).get("semantic_model")
+
+    def drop_metrics(self, names: set[str], why: str) -> None:
+        """Remove the metrics ``names`` and every metric that reads one."""
+        dropped: dict[str, str] = dict.fromkeys(names, why)
+        changed = True
+        while changed:
+            changed = False
+            for metric in self.metrics:
+                if metric["name"] in dropped:
+                    continue
+                read = _inputs(metric) & set(dropped)
+                if read:
+                    dropped[metric["name"]] = f"it reads {', '.join(sorted(read))}"
+                    changed = True
+        for name, reason in dropped.items():
+            self.report.append(f"metric {name} left out: {reason}")
+        self.manifest["metrics"] = [m for m in self.metrics if m["name"] not in dropped]
+
+
+def _inputs(metric: dict[str, Any]) -> set[str]:
+    params = metric.get("type_params") or {}
+    named = [params.get("numerator"), params.get("denominator")]
+    named += params.get("metrics") or []
+    return {found["name"] for found in named if isinstance(found, dict)}
+
+
+def _parse(text: str) -> exp.Expression | None:
+    try:
+        return sqlglot.parse_one(text, read="snowflake")
+    except sqlglot.errors.SqlglotError:
+        return None
+
+
+def _expression(holder: dict[str, Any]) -> tuple[dict[str, Any], str]:
+    """The dialect entry an Ossie expression carries, and its text."""
+    expression = holder.get("expression") or {}
+    entry = (expression.get("dialects") or [{}])[0]
+    return entry, str(entry.get("expression") or "")
+
+
+def prepare(model: dict[str, Any]) -> list[str]:
+    """Rework the Ossie semantic model ``model`` so that the dbt converter
+    makes metrics and time dimensions of it.
+
+    A dataset field whose expression aggregates is a SQL attribute, which the
+    converter would turn into a dimension: it becomes a metric. A field of a
+    temporal datatype is marked as a time dimension. A row-level expression
+    loses the table qualifiers of its SQL, which a dimension does not have.
+    """
+    report: list[str] = []
+    datasets = {str(dataset["name"]) for dataset in model.get("datasets") or []}
+    metrics = model.setdefault("metrics", [])
+    taken = {str(metric["name"]) for metric in metrics}
+    for dataset in model.get("datasets") or []:
+        kept = []
+        for found in dataset.get("fields") or []:
+            entry, text = _expression(found)
+            tree = _parse(text)
+            if tree is not None and tree.find(exp.AggFunc) is not None:
+                name = str(found["name"])
+                if name in taken:
+                    name = f"{dataset['name']}_{name}"
+                taken.add(name)
+                for column in tree.find_all(exp.Column):
+                    if column.table not in datasets:
+                        column.set("table", exp.to_identifier(str(dataset["name"])))
+                        column.set("db", None)
+                        column.set("catalog", None)
+                entry["expression"] = tree.sql(dialect="snowflake")
+                metric = {"name": name, "expression": found["expression"]}
+                metric.update({key: found[key] for key in _EXTENSIONS if key in found})
+                metrics.append(metric)
+                report.append(
+                    f"{dataset['name']}.{found['name']} is an aggregate: metric {name}"
+                )
+                continue
+            if found.get("datatype") in _TEMPORAL and "dimension" not in found:
+                found["dimension"] = {"is_time": True}
+                report.append(f"{dataset['name']}.{found['name']} is a time dimension")
+            if tree is not None:
+                qualified = [
+                    column for column in tree.find_all(exp.Column) if column.table
+                ]
+                for column in qualified:
+                    column.set("table", None)
+                    column.set("db", None)
+                    column.set("catalog", None)
+                if qualified:
+                    entry["expression"] = tree.sql(dialect="snowflake")
+            kept.append(found)
+        dataset["fields"] = kept
+    if not metrics:
+        model.pop("metrics")
+    return report
+
+
+def _valid(name: str, used: Iterable[str]) -> str:
+    """``name`` as the semantic layer accepts one, and not in ``used``."""
+    made = re.sub(r"[^a-z0-9_]+", "_", name.lower())
+    made = re.sub(r"_{2,}", "_", made).strip("_")
+    if not made or not made[0].isalpha():
+        made = f"n_{made}" if made else "n"
+    if len(made) < 2 or made in _GRAINS | _RESERVED | _KEYWORDS:
+        made = f"{made}_value"
+    taken = set(used)
+    candidate, number = made, 2
+    while candidate in taken:
+        candidate = f"{made}_{number}"
+        number += 1
+    return candidate
+
+
+def _acceptable(name: str) -> bool:
+    return bool(_NAME.match(name)) and name not in _GRAINS | _RESERVED | _KEYWORDS
+
+
+def _elements(model: dict[str, Any]) -> list[dict[str, Any]]:
+    return [*(model.get("entities") or []), *(model.get("dimensions") or [])]
+
+
+def _source(model: dict[str, Any]) -> str:
+    relation = model.get("node_relation") or {}
+    parts = (
+        relation.get("database"),
+        relation.get("schema_name"),
+        relation.get("alias"),
+    )
+    return ".".join(part for part in parts if part)
+
+
+def _bind(state: _Models, bindings: Mapping[str, Binding]) -> dict[str, Binding]:
+    """Bind every semantic model to its feature group; a model whose table
+    was not mounted is left out with the metrics on it."""
+    bound: dict[str, Binding] = {}
+    kept = []
+    for model in state.models:
+        binding = bindings.get(_source(model))
+        if binding is None:
+            state.report.append(
+                f"semantic model {model['name']} left out: its table "
+                f"{_source(model)} is not mounted as a feature group"
+            )
+            continue
+        hopsworks = {"feature_group": binding.feature_group, "version": binding.version}
+        if binding.feature_store:
+            hopsworks["feature_store"] = binding.feature_store
+        config = model.setdefault("config", {}) or {}
+        meta = config.setdefault("meta", {}) or {}
+        meta["hopsworks"] = {**(meta.get("hopsworks") or {}), **hopsworks}
+        config["meta"] = meta
+        model["config"] = config
+        # Its parts are checked against SQL keywords even when the binding
+        # decides, and it names a schema that is no feature store.
+        model.pop("node_relation", None)
+        bound[model["name"]] = binding
+        kept.append(model)
+    state.manifest["semantic_models"] = kept
+    unbound = {m["name"] for m in state.metrics if state.model_of(m) not in bound}
+    unbound -= {m["name"] for m in state.metrics if state.model_of(m) is None}
+    if unbound:
+        state.drop_metrics(unbound, "its table is not mounted")
+    return bound
+
+
+def _readable(text: str, binding: Binding) -> str | None:
+    """``text`` with every column written as its feature, or ``None`` when a
+    column it reads has no feature named after it."""
+    if _IDENTIFIER.match(text):
+        # A bare name is a column, also when it reads as an SQL keyword.
+        return binding.feature(text)
+    tree = _parse(text)
+    if tree is None:
+        return None
+    for column in tree.find_all(exp.Column):
+        feature = binding.feature(column.name)
+        if feature is None:
+            return None
+        column.set("this", exp.to_identifier(feature))
+    return tree.sql(dialect="snowflake")
+
+
+def _columns(state: _Models, bound: Mapping[str, Binding]) -> None:
+    """Write every expression in feature names, and leave out what reads a
+    column the semantic layer cannot address."""
+    for model in state.models:
+        binding = bound[model["name"]]
+        for kind in ("entities", "dimensions"):
+            kept = []
+            for element in model.get(kind) or []:
+                text = _readable(str(element.get("expr") or element["name"]), binding)
+                if text is None:
+                    state.report.append(
+                        f"{model['name']}.{element['name']} left out: it reads a "
+                        "column that has no feature named after it"
+                    )
+                    continue
+                if text != element["name"]:
+                    element["expr"] = text
+                kept.append(element)
+            model[kind] = kept
+    unreadable = set()
+    for metric in state.metrics:
+        owner = state.model_of(metric)
+        if owner is None:
+            continue
+        params = metric["type_params"]
+        text = _readable(str(params.get("expr") or ""), bound[owner])
+        if text is None:
+            unreadable.add(metric["name"])
+        else:
+            params["expr"] = text
+    if unreadable:
+        state.drop_metrics(unreadable, "it reads a column with no feature of its name")
+
+
+def _entities(state: _Models, ossie: Mapping[str, Any]) -> None:
+    """Give every key an entity name of its own, shared by the foreign keys
+    that point at it.
+
+    The converter names an entity after its key field, and the semantic layer
+    joins two models through entities of one name. So two tables whose keys
+    are both called ``id`` would join each other, and a foreign key called
+    otherwise than the key it points at would join nothing.
+    """
+    models = {model["name"]: model for model in state.models}
+    keys = {
+        str(dataset["name"]): str(dataset["primary_key"][0])
+        for dataset in ossie.get("datasets") or []
+        if len(dataset.get("primary_key") or []) == 1
+    }
+    relationships = [
+        found
+        for found in ossie.get("relationships") or []
+        if len(found.get("from_columns") or []) == 1
+        and found.get("from") in models
+        and found.get("to") in models
+    ]
+    renamed: dict[str, str] = {}
+    for name, model in models.items():
+        primary = next(
+            (e for e in model.get("entities") or [] if e.get("type") == "primary"),
+            None,
+        )
+        if primary is None or primary["name"] != keys.get(name):
+            continue
+        pointing = [r for r in relationships if r["to"] == name]
+        used = {e["name"] for e in _elements(model)} - {primary["name"]}
+        for relationship in pointing:
+            reader = models[relationship["from"]]
+            used |= {e["name"] for e in _elements(reader)} - {
+                str(relationship["from_columns"][0])
+            }
+        used |= set(renamed.values())
+        new = primary["name"]
+        if new in used or not new.startswith(name):
+            new = _valid(name, used)
+        if new != primary["name"]:
+            primary.setdefault("expr", primary["name"])
+            state.report.append(f"key {name}.{primary['name']} is the entity {new}")
+            primary["name"] = new
+        renamed[name] = new
+    for relationship in relationships:
+        reader, target = models[relationship["from"]], relationship["to"]
+        column = str(relationship["from_columns"][0])
+        if target not in renamed:
+            continue
+        entities = reader.get("entities") or []
+        foreign = next(
+            (
+                e
+                for e in entities
+                if e.get("type") == "foreign"
+                and e["name"] == column
+                and not e.get("_joined")
+            ),
+            None,
+        )
+        if foreign is None:
+            continue
+        if any(e["name"] == renamed[target] for e in entities if e is not foreign):
+            entities.remove(foreign)
+            state.report.append(
+                f"join {reader['name']}.{column} to {target} left out: "
+                f"{reader['name']} joins {target} through another key already"
+            )
+            continue
+        if foreign["name"] != renamed[target]:
+            foreign.setdefault("expr", foreign["name"])
+            foreign["name"] = renamed[target]
+        foreign["_joined"] = True
+    for model in state.models:
+        for entity in model.get("entities") or []:
+            entity.pop("_joined", None)
+
+
+def _names(state: _Models) -> None:
+    """Rename the dimensions and entities the semantic layer would refuse by
+    name. One refused name invalidates the whole project."""
+    for model in state.models:
+        used = {element["name"] for element in _elements(model)}
+        for element in _elements(model):
+            if _acceptable(element["name"]):
+                continue
+            new = _valid(element["name"], used)
+            element.setdefault("expr", element["name"])
+            state.report.append(
+                f"{model['name']}.{element['name']} is named {new}: the semantic "
+                "layer does not accept its name"
+            )
+            used.add(new)
+            element["name"] = new
+
+
+def _time(state: _Models) -> None:
+    """Give every model its aggregation time dimension, and leave out the
+    metrics of a model that has no time dimension."""
+    timeless = set()
+    for model in state.models:
+        times = [
+            d["name"] for d in model.get("dimensions") or [] if d.get("type") == "time"
+        ]
+        if not times:
+            timeless.add(model["name"])
+            continue
+        defaults = model.get("defaults") or {}
+        if not defaults.get("agg_time_dimension"):
+            defaults["agg_time_dimension"] = times[0]
+            model["defaults"] = defaults
+    undated = {m["name"] for m in state.metrics if state.model_of(m) in timeless}
+    if undated:
+        state.drop_metrics(undated, "its table has no date or time column")
+
+
+def finish(
+    manifest: dict[str, Any],
+    ossie: Mapping[str, Any],
+    bindings: Mapping[str, Binding],
+    saved_queries: Sequence[Mapping[str, Any]] = (),
+) -> list[str]:
+    """Rework the converter's ``manifest`` into one the Hopsworks semantic
+    layer compiles; returns the report.
+
+    ``ossie`` is the Ossie model the manifest was converted from, read for its
+    keys and relationships. ``bindings`` gives the feature group of each
+    source table, by ``database.schema.table``. ``saved_queries`` are added as
+    they are: they have to name the metrics, entities and dimensions the
+    manifest has when this returns.
+    """
+    state = _Models(manifest)
+    bound = _bind(state, bindings)
+    _columns(state, bound)
+    _entities(state, ossie)
+    _names(state)
+    _time(state)
+    manifest["saved_queries"] = [
+        *(manifest.get("saved_queries") or []),
+        *(dict(query) for query in saved_queries),
+    ]
+    return state.report

@@ -299,6 +299,20 @@
         "input_measures": [],
         "join_to_timespine": false,
         "is_private": false
+      },
+      "config": {
+        "meta": {
+          "ossie": {
+            "generated_ratio_helpers": {
+              "version": 2,
+              "names": [
+                "revenue_per_customer_numerator",
+                "revenue_per_customer_denominator"
+              ],
+              "signature": "cd0bdf35c0e45e70078e3dd0035959b18054611f09c4b60bbbbb8c83d344702d"
+            }
+          }
+        }
       }
     },
     {
@@ -381,7 +395,7 @@
     "time_spine_table_configurations": [],
     "dsi_package_version": {
       "major_version": "0",
-      "minor_version": "213",
+      "minor_version": "214",
       "patch_version": "0"
     },
     "time_spines": []

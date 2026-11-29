@@ -26,6 +26,11 @@ def _connectors(monkeypatch: pytest.MonkeyPatch) -> None:
     from auto_ontology.dal.session import store
 
     store().query_write(s.catalog_database.delete())
+    store().query_write(
+        s.configurations.delete().where(
+            s.configurations.c.key == sources.SOURCES_SEEDED
+        )
+    )
     monkeypatch.setattr(
         sources.hopsworks, "connection_string", lambda source: source["data_source"]
     )
@@ -89,3 +94,32 @@ def test_ontology_yaml_seeds_only_an_empty_store() -> None:
     sources.add_source("crm_pg")
     assert sources.seed_sources(config) == ([], [])
     assert [source["name"] for source in sources.list_sources()] == ["crm_pg"]
+
+
+def test_a_source_removed_in_the_app_is_not_seeded_again() -> None:
+    from auto_ontology.connectors import sources
+    from auto_ontology.hopsworks.config import Source
+
+    config = SimpleNamespace(
+        sources=(Source(name="sales_mysql", schemas=(), table_regex=None),)
+    )
+    assert sources.seed_sources(config) == (["sales_mysql"], [])
+    sources.remove_source("sales_mysql")
+
+    assert sources.seed_sources(config) == ([], [])
+    assert sources.list_sources() == []
+
+
+def test_a_seed_that_added_nothing_is_tried_again() -> None:
+    from auto_ontology.connectors import sources
+    from auto_ontology.hopsworks.config import Source
+
+    missing = SimpleNamespace(
+        sources=(Source(name="missing", schemas=(), table_regex=None),)
+    )
+    assert sources.seed_sources(missing) == ([], ["missing"])
+    config = SimpleNamespace(
+        sources=(Source(name="sales_mysql", schemas=(), table_regex=None),)
+    )
+
+    assert sources.seed_sources(config) == (["sales_mysql"], [])

@@ -24,7 +24,7 @@ from auto_ontology.connectors.registry import (
     create_connector,
     invalidate_connectors_cache,
 )
-from auto_ontology.dal import connections
+from auto_ontology.dal import connections, settings
 from auto_ontology.hopsworks.config import OntologyConfig
 
 logger = logging.getLogger(__name__)
@@ -94,10 +94,20 @@ def remove_source(name: str) -> str | None:
     return source["database_name"]
 
 
+#: Set once the store has had a source, so removing the last one in the app
+#: does not bring ``ontology.yaml``'s sources back at the next ingest.
+SOURCES_SEEDED = "sources_seeded"
+
+
 def seed_sources(config: OntologyConfig) -> tuple[list[str], list[str]]:
-    """Store ``ontology.yaml``'s sources when the store has none; returns the
-    names stored and the names that could not be added, each logged."""
+    """Store ``ontology.yaml``'s sources in a store that has never had one;
+    returns the names stored and the names that could not be added, each
+    logged. A run that adds none leaves the store unseeded, so a source that
+    did not exist yet is tried again by the next ingest."""
+    if settings.get_configuration(SOURCES_SEEDED) is not None:
+        return [], []
     if connections.list_connections():
+        settings.set_configuration(SOURCES_SEEDED, "true")
         return [], []
     added: list[str] = []
     rejected: list[str] = []
@@ -109,4 +119,6 @@ def seed_sources(config: OntologyConfig) -> tuple[list[str], list[str]]:
             rejected.append(source.name)
             continue
         added.append(source.name)
+    if added:
+        settings.set_configuration(SOURCES_SEEDED, "true")
     return added, rejected

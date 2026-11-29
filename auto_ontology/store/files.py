@@ -22,6 +22,7 @@ from __future__ import annotations
 import os
 import shutil
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path, PurePosixPath
 from typing import Any, Protocol
 
@@ -31,6 +32,9 @@ CHECKPOINT_PREFIX = "checkpoint-"
 UPLOAD_PREFIX = ".tmp-"
 
 _LIST_PAGE = 1000
+#: Files of one checkpoint downloaded at a time. Each costs the dataset API
+#: three requests, which one after the other are most of a publish's time.
+_DOWNLOADS = 8
 
 
 class FileStore(Protocol):
@@ -159,7 +163,8 @@ class HopsworksFileStore:
         remote = f"{self._dataset_root}/{CHECKPOINT_PREFIX}{checkpoint_id}"
         if not api.exists(remote):
             raise CheckpointMissingError(f"the dataset API finds no {remote}")
-        self._download(api, remote, target)
+        with ThreadPoolExecutor(_DOWNLOADS, "checkpoint-download") as pool:
+            self._download(api, remote, target, pool)
 
     def remove(self, checkpoint_id: str) -> None:
         self._mount.remove(checkpoint_id)
@@ -167,14 +172,23 @@ class HopsworksFileStore:
     def checkpoint_ids(self) -> list[str]:
         return self._mount.checkpoint_ids()
 
-    def _download(self, api: Any, remote: str, target: Path) -> None:
+    def _download(
+        self, api: Any, remote: str, target: Path, pool: ThreadPoolExecutor
+    ) -> None:
         target.mkdir(parents=True)
-        for entry in _entries(api, remote):
-            local = target / PurePosixPath(entry).name
+
+        def fetch(entry: str) -> str | None:
+            """Download ``entry`` if it is a file; return it if it is a directory."""
             if api.get(entry)["attributes"].get("dir"):
-                self._download(api, entry, local)
-            else:
-                api.download(entry, str(local), overwrite=True)
+                return entry
+            local = target / PurePosixPath(entry).name
+            api.download(entry, str(local), overwrite=True)
+            return None
+
+        # Directories are walked here, on the calling thread: the pool only
+        # ever runs leaf work, so it cannot wait on itself.
+        for directory in filter(None, list(pool.map(fetch, _entries(api, remote)))):
+            self._download(api, directory, target / PurePosixPath(directory).name, pool)
 
 
 def _entries(api: Any, remote: str) -> Iterator[str]:

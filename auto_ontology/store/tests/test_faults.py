@@ -416,6 +416,22 @@ def test_a_restore_after_a_loss_says_which_generation_is_lost(
 
 
 @pytest.mark.database
+def test_a_store_of_the_reference_size_is_published_edited_and_read(
+    tmp_path: Path, prefix: str
+) -> None:
+    driven = _run("reference-size", tmp_path, prefix)
+
+    writer = driven.outcome("writer")
+    assert (writer["nodes"], writer["relationships"]) == (36_001, 87_500)
+    assert _generation(driven) == 12
+    assert _tables(driven) == sorted(f"writer-{number}" for number in range(1, 12))
+    steps = [timing["step"] for timing in driven.results["writer"]["timings"]]
+    assert steps.count("reference.load") == 1
+    assert steps.count("edit.total") == 10
+    assert steps.count("publish.total") == 11
+
+
+@pytest.mark.database
 def test_in_a_pod_uploads_are_verified_through_the_dataset_api(
     tmp_path: Path, prefix: str
 ) -> None:

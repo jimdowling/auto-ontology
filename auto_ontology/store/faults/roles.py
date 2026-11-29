@@ -24,11 +24,12 @@ import sys
 import threading
 import time
 import traceback
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from functools import partial
 from pathlib import Path
+from typing import Any
 
 from auto_ontology.store import garbage, history, manifest
 from auto_ontology.store import lease as leases
@@ -55,6 +56,7 @@ from auto_ontology.store.history import ABANDONED, ACCEPTED, LOST, RETIRED, UPLO
 from auto_ontology.store.installer import Installer
 from auto_ontology.store.lineage import new_checkpoint_id
 from auto_ontology.store.restore import restore
+from auto_ontology.store.writer import Writer
 
 Action = Callable[[Run], None]
 
@@ -893,6 +895,97 @@ def _restorer_after_a_loss(run: Run) -> None:
 @role("restore-lost", "reader")
 def _after_the_loss(run: Run) -> None:
     audit(run, operations=["restorer-1"], generation=4, epoch=1)
+
+
+# l. The reference size. No fault: it is here for its timings.
+
+#: The reference store: entities with their attributes, and references
+#: between attributes. 36,000 nodes and 87,500 relationships.
+REFERENCE_ENTITIES = 1_500
+REFERENCE_ATTRIBUTES = 23
+REFERENCE_REFERENCES = 53_000
+REFERENCE_EDITS = 10
+
+_LOAD_BATCH = 1_000
+
+
+def _batches(rows: list[dict[str, Any]]) -> Iterator[list[dict[str, Any]]]:
+    for start in range(0, len(rows), _LOAD_BATCH):
+        yield rows[start : start + _LOAD_BATCH]
+
+
+def _load_reference(context: Writer) -> None:
+    """Fill the candidate to the reference size, under labels of its own so
+    that the tables an audit counts stay the operations'."""
+    for label in ("Entity", "Attribute"):
+        context.execute(
+            f"CREATE CONSTRAINT {label.lower()}_id IF NOT EXISTS "
+            f"FOR (n:{label}) REQUIRE n.id IS UNIQUE"
+        )
+    entities = [{"id": f"e{number}"} for number in range(REFERENCE_ENTITIES)]
+    attributes = [
+        {"id": f"e{entity}.a{number}", "entity": f"e{entity}"}
+        for entity in range(REFERENCE_ENTITIES)
+        for number in range(REFERENCE_ATTRIBUTES)
+    ]
+    references = [
+        {
+            "source": attributes[number % len(attributes)]["id"],
+            "target": attributes[(number * 7 + 13) % len(attributes)]["id"],
+        }
+        for number in range(REFERENCE_REFERENCES)
+    ]
+    for batch in _batches(entities):
+        context.execute(
+            "UNWIND $rows AS row CREATE (:Entity {id: row.id, name: row.id})",
+            {"rows": batch},
+        )
+    for batch in _batches(attributes):
+        context.execute(
+            "UNWIND $rows AS row MATCH (e:Entity {id: row.entity}) "
+            "CREATE (e)-[:HAS]->(:Attribute {id: row.id, name: row.id})",
+            {"rows": batch},
+        )
+    for batch in _batches(references):
+        context.execute(
+            "UNWIND $rows AS row MATCH (a:Attribute {id: row.source}) "
+            "MATCH (b:Attribute {id: row.target}) CREATE (a)-[:REFERS_TO]->(b)",
+            {"rows": batch},
+        )
+
+
+@role("reference-size", "writer")
+def _reference_writer(run: Run) -> None:
+    """Expected: the store is published at the reference size, and each of
+    the edits after it, a node added and published, is a generation."""
+    run.setup()
+    with run.writer() as context:
+        with run.steps.time("reference.load"):
+            _load_reference(context)
+        head = run.write(context, 1)
+        counts = history.row(head.id)
+        nodes = REFERENCE_ENTITIES * (1 + REFERENCE_ATTRIBUTES) + 1
+        relationships = REFERENCE_ENTITIES * REFERENCE_ATTRIBUTES + REFERENCE_REFERENCES
+        check(
+            (counts["node_count"], counts["relationship_count"])
+            == (nodes, relationships),
+            f"the reference store holds {counts['node_count']} nodes and "
+            f"{counts['relationship_count']} relationships",
+        )
+        for number in range(2, REFERENCE_EDITS + 2):
+            with run.steps.time("edit.total"):
+                head = run.write(context, number)
+    check(head.generation == REFERENCE_EDITS + 2, f"the last edit is {head}")
+    run.outcome.update(nodes=nodes, relationships=relationships)
+
+
+@role("reference-size", "reader")
+def _after_the_reference_edits(run: Run) -> None:
+    audit(
+        run,
+        operations=_names(range(1, REFERENCE_EDITS + 2)),
+        generation=REFERENCE_EDITS + 2,
+    )
 
 
 def run(args: argparse.Namespace) -> int:

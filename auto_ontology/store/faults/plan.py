@@ -163,6 +163,15 @@ _ALL = (
         ),
         phases=(("restorer",), ("reader",)),
     ),
+    Scenario(
+        name="reference-size",
+        shows=(
+            "a store of the reference size, 36,000 nodes and 87,500 "
+            "relationships, published, edited ten times and read: what a "
+            "publish and a check-out cost at that size"
+        ),
+        phases=(("writer",), ("reader",)),
+    ),
 )
 
 SCENARIOS: dict[str, Scenario] = {scenario.name: scenario for scenario in _ALL}

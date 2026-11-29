@@ -60,13 +60,18 @@ USERS = ("acc-alice", "acc-bob", "acc-carol", "acc-dave", "acc-erin")
 #: Nodes of other groups that carry an owner or must not count as one.
 OTHERS: dict[str, tuple[tuple[str, Row], ...]] = {
     "Term": (
-        ("acc Order", {"owner_id": "acc-carol"}),
-        ("acc Customer", {}),
+        ("acc Order", {"owner_id": "acc-carol", "source": "semantic"}),
+        ("acc Customer", {"source": "semantic"}),
     ),
     "ColumnAttribute": (
         (
             "acc email",
-            {"source_column": "email", "term_name": "acc Customer", "table_id": ""},
+            {
+                "source_column": "email",
+                "term_name": "acc Customer",
+                "table_id": "",
+                "source": "semantic",
+            },
         ),
     ),
     "SqlAttribute": (("acc revenue", {"owner_id": "acc-mallory"}),),
@@ -349,7 +354,8 @@ class RelateOverlay:
         if label in {"Database", "Schema", "Table", "Column"}:
             return cypher.merge_node(graph_schema.node(label), values)
         props = {"id": str(uuid.uuid4()), "name": values["name"]}
-        for name in ("owner_id",):
+        # owner_id, and the parts of the terms group's node keys.
+        for name in ("owner_id", "source", "source_column", "term_name", "table_id"):
             if values.get(name) is not None:
                 props[name] = values[name]
         if label == "Tag":

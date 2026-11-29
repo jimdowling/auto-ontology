@@ -124,6 +124,7 @@ def _catalog(seed: int = 7) -> dict[str, list[dict[str, Any]]]:
             "id": uid(),
             "name": f"timing term {position}",
             "description": "A term.",
+            "source": "semantic",
         }
         attribute = {
             "id": uid(),
@@ -132,6 +133,7 @@ def _catalog(seed: int = 7) -> dict[str, list[dict[str, Any]]]:
             "source_column": "col_1",
             "term_name": term["name"],
             "table_id": table["id"],
+            "source": "semantic",
             "term_id": term["id"],
         }
         out["terms"].append(term)

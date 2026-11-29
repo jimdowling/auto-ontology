@@ -35,12 +35,17 @@ PORTED = {
     "groups": "auto_ontology.dal.groups",
     "pii": "auto_ontology.dal.pii",
     "rules": "auto_ontology.dal.rules",
+    "terms": "auto_ontology.dal.terms",
+    "attributes": "auto_ontology.dal.attributes",
+    "candidates": "auto_ontology.dal.candidates",
 }
 PARTIAL = {
     "tags": "auto_ontology.dal.tags",
     "users": "auto_ontology.dal.users",
     "zones": "auto_ontology.dal.zones",
     "owners": "auto_ontology.dal.owners",
+    # All but attribute_family_prefix, which returns a SQL subquery.
+    "term_families": "auto_ontology.dal.term_families",
 }
 
 

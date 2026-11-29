@@ -17,7 +17,8 @@ Three things a relational schema declared and a property graph does not:
 
 Each group of the data-access layer owns a section: its node models, its
 entries in :data:`OWNED`, and its steps, appended to :data:`STEPS`, between
-``# region`` and ``# endregion`` lines.
+``# region`` and ``# endregion`` lines. A label owned by several groups' nodes
+collects every group's entries.
 
 A natural key is a node key: ``Schema``, ``Table`` and ``Column`` are unique
 by name within their parent, so a child keeps its parent's id as a property
@@ -532,9 +533,151 @@ _GOVERNANCE_STEPS = (
 )
 # endregion
 
+# region terms
+# ---------------------------------------------------------------------------
+# Terms group: Term, ColumnAttribute, TermFamily
+#
+#   (:Table)-[:REPRESENTS]->(:Term)
+#   (:ColumnAttribute)-[:PROPERTY_OF]->(:Term)       at most one per attribute
+#   (:Column)-[:HAS_ATTRIBUTE]->(:ColumnAttribute)
+#   (:Column)-[:SEMANTIC_FK {use_in_join_paths}]->(:ColumnAttribute)
+#   (:Term)-[:MEMBER_OF {base_name}]->(:TermFamily)   at most one per term
+#   (:Schema)-[:CONTAINS]->(:TermFamily)
+#
+# A Term and a ColumnAttribute have no owner: deleting a table or a column
+# takes only the relationships. A TermFamily goes with its Schema.
+# ---------------------------------------------------------------------------
+
+TERM = "Term"
+COLUMN_ATTRIBUTE = "ColumnAttribute"
+TERM_FAMILY = "TermFamily"
+
+REPRESENTS = "REPRESENTS"
+PROPERTY_OF = "PROPERTY_OF"
+HAS_ATTRIBUTE = "HAS_ATTRIBUTE"
+SEMANTIC_FK = "SEMANTIC_FK"
+MEMBER_OF = "MEMBER_OF"
+
+#: ``source`` of what compilation writes, the SQL columns' default.
+SEMANTIC_SOURCE = "semantic"
+
+
+def _flag(value: Any) -> Any:
+    """A NOT NULL boolean column read back: absent is its default, false."""
+    return bool(value)
+
+
+def _flag_property(name: str) -> Property:
+    return Property(name, encode=_boolean, decode=_flag, default=False)
+
+
+#: ``created`` is set on create; ``modified`` and ``modified_by`` only by a
+#: person's edit in the app (``touch``), never by compilation.
+_EDITED = (
+    Property("created", default=utcnow),
+    Property("modified"),
+    Property("created_by"),
+    Property("modified_by"),
+)
+
+_TERMS_MODELS = (
+    NodeModel(
+        TERM,
+        (
+            _ID,
+            Property("name"),
+            Property("description"),
+            Property("source", default=SEMANTIC_SOURCE),
+            Property("synonyms", encode=_string_list(None)),
+            _flag_property("name_certified"),
+            _flag_property("description_certified"),
+            # ``generated`` or ``fallback``: whether compilation's model wrote
+            # the Term or a placeholder stood in for it.
+            Property("generation_status", default="generated"),
+            Property("generation_note"),
+            Property("owner_id"),
+            *_EDITED,
+            Property("imported_id"),
+        ),
+        key=("name", "source"),
+    ),
+    NodeModel(
+        COLUMN_ATTRIBUTE,
+        (
+            _ID,
+            Property("name"),
+            Property("description"),
+            Property("datatype"),
+            Property("source", default=SEMANTIC_SOURCE),
+            Property("source_column"),
+            # A copy of the Term's name, kept in step by a rename: reads match
+            # an attribute to its Term through it.
+            Property("term_name"),
+            # The table's id as a plain string, '' when unknown: no relationship.
+            Property("table_id"),
+            _flag_property("certified"),
+            Property("description_suggestion"),
+            _flag_property("pii_processed"),
+            *_EDITED,
+            Property("imported_id"),
+        ),
+        key=("name", "source_column", "term_name", "table_id", "source"),
+    ),
+    NodeModel(
+        TERM_FAMILY,
+        (_ID, Property("schema_id"), Property("prefix")),
+        key=("schema_id", "prefix"),
+        parent=(SCHEMA, "schema_id"),
+    ),
+)
+
+_TERMS_OWNED: dict[str, tuple[tuple[str, str], ...]] = {
+    SCHEMA: ((CONTAINS, TERM_FAMILY),),
+}
+
+_TERMS_STEPS = (
+    Step(
+        "terms-1",
+        (
+            _unique("term_id", TERM, "id"),
+            _node_key("term_key", TERM, "name", "source"),
+            _unique("column_attribute_id", COLUMN_ATTRIBUTE, "id"),
+            _node_key(
+                "column_attribute_key",
+                COLUMN_ATTRIBUTE,
+                "name",
+                "source_column",
+                "term_name",
+                "table_id",
+                "source",
+            ),
+            # The glossary and the bulk re-embed read the semantic ones.
+            _index("term_source", TERM, "source"),
+            _index("column_attribute_source", COLUMN_ATTRIBUTE, "source"),
+            # An attribute is matched to its Term by name.
+            _index("column_attribute_term_name", COLUMN_ATTRIBUTE, "term_name"),
+            _unique("term_family_id", TERM_FAMILY, "id"),
+            _node_key("term_family_key", TERM_FAMILY, "schema_id", "prefix"),
+        ),
+    ),
+)
+# endregion
+
 # ---------------------------------------------------------------------------
 # All groups
 # ---------------------------------------------------------------------------
+
+
+def _owned(
+    *sections: dict[str, tuple[tuple[str, str], ...]],
+) -> dict[str, tuple[tuple[str, str], ...]]:
+    """The groups' ownership entries, a label's from every group together."""
+    merged: dict[str, tuple[tuple[str, str], ...]] = {}
+    for section in sections:
+        for label, entries in section.items():
+            merged[label] = (*merged.get(label, ()), *entries)
+    return merged
+
 
 MODELS: dict[str, NodeModel] = {
     model.label: model
@@ -542,6 +685,7 @@ MODELS: dict[str, NodeModel] = {
         *_CATALOG_MODELS,
         *_ACCESS_MODELS,
         *_GOVERNANCE_MODELS,
+        *_TERMS_MODELS,
     )
 }
 
@@ -551,9 +695,16 @@ MODELS: dict[str, NodeModel] = {
 #: goes with it. Nothing else does: a node reached by a relationship that is
 #: not listed survives. A group whose nodes hang off another group's adds to
 #: that label's entry.
-OWNED: dict[str, tuple[tuple[str, str], ...]] = {**_CATALOG_OWNED, **_GOVERNANCE_OWNED}
+OWNED: dict[str, tuple[tuple[str, str], ...]] = _owned(
+    _CATALOG_OWNED, _GOVERNANCE_OWNED, _TERMS_OWNED
+)
 
-STEPS: tuple[Step, ...] = (*_CATALOG_STEPS, *_ACCESS_STEPS, *_GOVERNANCE_STEPS)
+STEPS: tuple[Step, ...] = (
+    *_CATALOG_STEPS,
+    *_ACCESS_STEPS,
+    *_GOVERNANCE_STEPS,
+    *_TERMS_STEPS,
+)
 
 
 def node(label: str) -> NodeModel:

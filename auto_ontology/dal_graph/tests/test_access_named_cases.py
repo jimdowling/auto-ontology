@@ -51,10 +51,20 @@ def _node(label: str, **values: object) -> str:
 def _other(label: str, **props: object) -> str:
     """A node of another group's label, stamped as that group would."""
     node_id = str(uuid.uuid4())
+    # The node key of the terms group's labels: every part must be set.
+    keys = {
+        "Term": {"source": "semantic"},
+        "ColumnAttribute": {
+            "source": "semantic",
+            "source_column": "",
+            "term_name": "",
+            "table_id": "",
+        },
+    }.get(label, {})
     with provenance.source(provenance.Source.MODEL, "access-test"):
         cypher.write(
             f"CREATE (n:{label}) SET n = $props SET n += $prov",
-            props={"id": node_id, **props},
+            props={"id": node_id, **keys, **props},
         )
     return node_id
 

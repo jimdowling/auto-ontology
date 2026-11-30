@@ -595,13 +595,17 @@ def _finish(
             pin = pinned(alias)
             if pin is not None:
                 report.decided_by_person += 1
-                if pin.key == alias.key:
+                # Personal data is the column's tag, not the person's
+                # decision: a spelling pinned before its column was tagged
+                # is withheld and unembedded from then on.
+                if pin.key == alias.key and pin.pii == node.personal:
                     rows.append(pin)
                     continue
                 moved = replace(
                     pin,
                     source=alias.ref.source,
                     source_version=alias.ref.source_version,
+                    pii=node.personal,
                     embedding=None,
                 )
                 rows.append(moved)

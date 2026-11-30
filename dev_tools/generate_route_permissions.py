@@ -37,10 +37,10 @@ EXTRA: dict[str, list[str]] = {
     "POST /api/custom-analyses/{}/run": ["chat:use"],
     "POST /api/custom-analyses/{}/certify": ["analysis:manage"],
     "POST /api/custom-analyses/{}/reject": ["analysis:manage"],
-    # Writes check the Term's edit rule (catalog:edit or its owner) in the
-    # route, as PATCH /api/terms/{} does.
     "GET /api/configurations/entity-resolution-pii": ["pii:read"],
     "PUT /api/configurations/entity-resolution-pii": ["pii:manage"],
+    # Writes check the Term's edit rule (catalog:edit or its owner) in the
+    # route, as PATCH /api/terms/{} does.
     "GET /api/terms/{}/entity-columns": ["catalog:read"],
     "POST /api/terms/{}/entity-columns": ["catalog:read"],
     "POST /api/terms/{}/entity-columns/{}/certify": ["catalog:read"],

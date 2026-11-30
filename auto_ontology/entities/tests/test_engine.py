@@ -398,6 +398,35 @@ def test_a_persons_merge_and_split_survive_a_rerun() -> None:
     assert rows["APPLE HOSPITALITY"].canonical_name == "APPLE INC"
 
 
+def test_a_persons_decision_takes_the_personal_data_tag_of_its_column() -> None:
+    contacts = ColumnRef("crm", "public", "contacts", "full_name", "contacts", 1)
+    first = _resolve([Alias(contacts, "Ada Lovelace"), Alias(CRM, "ADA LOVELACE")])
+    store = MemoryAliasStore()
+    customer = EntityType("term-1", "Customer")
+    store.write(customer, first.rows)
+    row = next(row for row in first.rows if row.raw_value == "Ada Lovelace")
+    split = decisions.split(
+        store, customer, row.canonical_id, row.key, by="ada", at=NOW
+    )
+    embedder = RecordingEmbedder()
+
+    second = _resolve(
+        [Alias(contacts, "Ada Lovelace", personal=True), Alias(CRM, "ADA LOVELACE")],
+        previous=store.read(customer),
+        embed=embedder,
+    )
+
+    by_raw = {row.raw_value: row for row in second.changed}
+    assert (by_raw["Ada Lovelace"].method, by_raw["Ada Lovelace"].pii) == (
+        "person",
+        True,
+    )
+    assert by_raw["Ada Lovelace"].canonical_id == split.canonical_id
+    assert by_raw["Ada Lovelace"].embedding is None
+    assert by_raw["ADA LOVELACE"].pii
+    assert not embedder.texts
+
+
 def test_a_persons_decision_follows_its_table_when_it_is_mounted() -> None:
     unmounted = ColumnRef("crm", "public", "accounts", "name", "crm.public.accounts")
     first = _resolve([Alias(unmounted, "IBM"), Alias(unmounted, "I.B.M.")])

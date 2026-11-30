@@ -152,7 +152,6 @@
   "ops": {
     "chunks": "(items: 'Iterable[Any]', size: 'int | None' = None) -> 'Iterable[list[Any]]'",
     "delete_returning": "(table: 'Table', where: 'ColumnElement[bool]', returning: 'Sequence[Any]') -> 'list[Row]'",
-    "insert_returning": "(table: 'Table', values: 'Mapping[str, Any] | Sequence[Mapping[str, Any]]', returning: 'Sequence[Any]') -> 'list[Row]'",
     "mysql_errno": "(exc: 'DBAPIError') -> 'int | None'",
     "update_returning": "(table: 'Table', where: 'ColumnElement[bool]', values: 'Mapping[str, Any]', returning: 'Sequence[Any]') -> 'list[Row]'",
     "upsert": "(table: 'Table', values: 'Mapping[str, Any] | Sequence[Mapping[str, Any]]', *, key: 'Sequence[str]', set_: 'Callable[[Any], Mapping[str, Any]] | None' = None, returning: 'Sequence[Any] | None' = None) -> 'list[Row]'"

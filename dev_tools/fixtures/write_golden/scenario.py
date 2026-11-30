@@ -79,14 +79,10 @@ def integrity_error() -> type[Exception]:
 
 
 class Context:
-    """What a step works with: a recording call, and lookups by name."""
-
-    def __init__(self) -> None:
-        self.called: set[str] = set()
+    """What a step works with: a call of the public surface, and lookups by
+    name."""
 
     def call(self, function: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
-        module = function.__module__.removeprefix("auto_ontology.")
-        self.called.add(f"{module}.{function.__name__}")
         return function(*args, **kwargs)
 
     def _only(self, found: list[Any], what: str) -> Any:

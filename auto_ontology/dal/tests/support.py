@@ -406,14 +406,28 @@ def reid(document: Any, seed: str, database: str) -> Any:
     return document
 
 
+def settle(job: Writer) -> None:
+    """Checkpoint *job*'s candidate now (relate's ``flush``), so that no
+    checkpoint of what a load wrote runs in the background while reads are
+    timed, and the write-ahead log starts empty."""
+    job.call(lambda db: db.flush())
+
+
 #: relate's cap on one write-ahead log record, which bounds one transaction.
 WAL_CAP = 256 * 1024 * 1024
 
 
+#: The record limit a store measured against the cap is opened with, through
+#: ``RELATE_WAL_PAYLOAD_LIMIT``: a transaction that commits under it is under
+#: half the cap, whatever the WAL's size on disk says.
+HALF_WAL_CAP = WAL_CAP // 2
+
+
 def wal_bytes(job: Writer) -> int:
-    """The bytes in *job*'s candidate's write-ahead log now. A checkpoint
-    between commits truncates it, so only the growth across one transaction
-    is a transaction's size."""
+    """The bytes in *job*'s candidate's write-ahead log now. Its growth
+    across one transaction approximates the transaction's record: a commit
+    past the WAL's rotation threshold has a background checkpoint recycle
+    closed segments, which can make it smaller."""
     return sum(
         path.stat().st_size
         for path in (job._candidate / "wal").rglob("*")
@@ -428,8 +442,9 @@ def over_thresholds(
 ) -> list[str]:
     """Print each read's median and worst in milliseconds beside its
     threshold, and return the reads whose median is over it or which have
-    none. The thresholds are about twice the medians measured when the
-    ontology moved to the relate store (plan D18, part 6)."""
+    none. The thresholds are about twice the largest median of the runs made
+    when the ontology moved to the relate store, and 5 ms at least (plan D18,
+    part 6)."""
     print(f"\n{title}")
     print(f"{'read':56} {'median':>9} {'worst':>9} {'limit':>9}")
     over: list[str] = []

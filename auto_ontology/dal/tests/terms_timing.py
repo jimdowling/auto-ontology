@@ -206,15 +206,55 @@ def catalog() -> dict[str, list[dict[str, Any]]]:
 
 
 #: Milliseconds each read's median may take.
-THRESHOLDS_MS: dict[str, float] = {}
+THRESHOLDS_MS: dict[str, float] = {
+    "fetch_all_terms (300)": 165,
+    "fetch_all_terms(page)": 27,
+    "count_terms": 6.4,
+    "get_full_term_by_id": 5.8,
+    "term_is_in_scope": 5.0,
+    "get_term_certification": 5.0,
+    "semantic_layer_calculated": 5.0,
+    "get_term_record_for_table": 5.0,
+    "fetch_all_terms_and_attributes (300+300)": 285,
+    "fetch_term_zones_map(1)": 9.6,
+    "fetch_table_schema_map(db)": 12,
+    "fetch_terms_with_sqls": 17,
+    "fetch_terms_and_attributes_for_table": 6.0,
+    "fetch_term_and_column_attributes_for_embedding": 5.0,
+    "fetch_column_attribute_embedding_contexts_by_column_id": 5.0,
+    "fetch_column_attribute_counts (300)": 12,
+    "fetch_column_attributes_by_term_id": 6.3,
+    "fetch_semantic_coverage(23, 10)": 5.4,
+    "fetch_term_table_pairs (all)": 70,
+    "fetch_term_table_pairs(db)": 58,
+    "fetch_related_terms": 5.7,
+    "fetch_related_terms_counts (all)": 60,
+    "find_term_link_path": 16,
+    "fetch_attr_column_contexts(100)": 34,
+    "fetch_column_attribute_columns_map(100)": 18,
+    "find_unlinked_fk_columns(db, 11,500)": 810,
+    "fetch_value_key_candidates(db)": 5.8,
+    "fetch_attributes_to_describe(db)": 5.0,
+    "fetch_semantic_fk_ends(db)": 32,
+    "fetch_semantic_fk_join_groups(db)": 35,
+    "column_participates_in_semantic_fk": 5.0,
+    "find_join_path": 32,
+    "find_anchor_hub_siblings": 5.0,
+    "find_connected_junction_tables(10)": 9.7,
+    "fetch_family_candidates(db)": 40,
+    "fetch_family_edges(db)": 445,
+    "fetch_table_families(db)": 11,
+    "expand_info(23 columns, 10 tables)": 15,
+}
 
 
 def test_terms_reads_within_their_thresholds(
     catalog: dict[str, list[dict[str, Any]]], tmp_path: Path
 ) -> None:
-    with support.graph_job(tmp_path):
+    with support.graph_job(tmp_path) as job:
         catalog_timing._load_relate(catalog)
         _families_relate(_families(catalog))
+        support.settle(job)
         counts = support.graph_counts()
         timings = catalog_timing._time(_reads(catalog))
 

@@ -225,17 +225,47 @@ def catalog() -> tuple[Catalog, Catalog, Catalog]:
 
 
 #: Milliseconds each read's median may take.
-THRESHOLDS_MS: dict[str, float] = {}
+THRESHOLDS_MS: dict[str, float] = {
+    "fetch_data_exploration_edges": 1050,
+    "fetch_data_exploration_edges(zone)": 700,
+    "fetch_data_exploration_graph (500)": 1200,
+    "fetch_data_exploration_graph(zone, 500)": 870,
+    "fetch_data_exploration_graph(database)": 1350,
+    "fetch_table_exploration_details": 7.0,
+    "fetch_table_exploration_details(zone)": 15,
+    "fetch_term_exploration_details": 5.0,
+    "fetch_term_exploration_details(zone)": 17,
+    "fetch_column_exploration_details(key)": 5.3,
+    "fetch_column_exploration_details(attribute, zone)": 17,
+    "fetch_column_attribute_exploration_details": 5.4,
+    "fetch_sql_attribute_exploration_details(zone)": 9.2,
+    "fetch_sql_exploration_details(zone)": 14,
+    "related nodes(data)": 23,
+    "related nodes(data, zone)": 36,
+    "related nodes(semantic)": 9.3,
+    "fetch_semantic_exploration_graph (300)": 400,
+    "fetch_semantic_exploration_graph(zone)": 275,
+    "fetch_semantic_exploration_graph(database)": 340,
+    "fetch_semantic_link_path (no path)": 14,
+    "fetch_table_zones_map": 11,
+    "list_connections (3)": 5.0,
+    "get_link": 5.0,
+    "list_by_term": 5.0,
+    "list_for_table": 5.0,
+    "list_certified (300)": 29,
+    "tables_with_terms(db, 100)": 8.4,
+}
 
 
 def test_exploration_reads_within_their_thresholds(
     catalog: tuple[Catalog, Catalog, Catalog], tmp_path: Path
 ) -> None:
     built, extra, more = catalog
-    with support.graph_job(tmp_path):
+    with support.graph_job(tmp_path) as job:
         catalog_timing._load_relate(built)
         analyses_timing._load_relate(built, extra)
         _load_relate(built, more)
+        support.settle(job)
         counts = support.graph_counts()
         timings = catalog_timing._time(_reads(built, extra))
 

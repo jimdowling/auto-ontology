@@ -312,16 +312,57 @@ def catalog() -> tuple[Catalog, Catalog]:
 
 
 #: Milliseconds each read's median may take.
-THRESHOLDS_MS: dict[str, float] = {}
+THRESHOLDS_MS: dict[str, float] = {
+    "list_sql_attributes (600)": 80,
+    "fetch_sql_attribute_counts (300 terms)": 15,
+    "fetch_sql_attribute_counts(zone)": 68,
+    "fetch_sql_attribute_counts(20 terms)": 5.0,
+    "get_full_sql_attribute_by_id": 7.1,
+    "get_full_sql_attribute_by_id(zone)": 32,
+    "fetch_sql_attributes_by_term_id": 5.0,
+    "fetch_sql_attributes_by_term_id(zone)": 16,
+    "count_sql_attributes_by_term_id(zone)": 14,
+    "find_attr_by_name": 5.0,
+    "find_attr_by_expression": 5.0,
+    "get_sql_attribute_by_id": 5.0,
+    "fetch_sql_attributes_with_sql(50)": 11,
+    "fetch_tables_from_sql_attributes(50)": 150,
+    "fetch_sql_attribute_docs": 5.0,
+    "list_custom_analyses (all)": 26,
+    "list_custom_analyses(page)": 22,
+    "list_custom_analyses(zone)": 42,
+    "count_custom_analyses(zone)": 35,
+    "find_analysis_by_name": 5.0,
+    "find_analysis_by_sql": 5.0,
+    "get_custom_analysis_by_id": 5.0,
+    "fetch_custom_analyses (200)": 19,
+    "fetch_custom_analyses_with_sql(20)": 5.0,
+    "fetch_tables_from_custom_analyses(20)": 115,
+    "custom_analysis_exists(db)": 5.0,
+    "_custom_analysis_docs (all)": 23,
+    "fetch_database_name_for_analysis": 5.0,
+    "list_suggestions(db)": 5.0,
+    "get_suggestion": 5.0,
+    "list_pql_analyses(page)": 5.0,
+    "count_pql_analyses(search)": 5.0,
+    "find_pql_analysis_by_name": 5.0,
+    "find_pql_analysis_by_pql": 5.0,
+    "fetch_pql_analyses_by_ids(20)": 5.0,
+    "_pql_analysis_docs (all)": 5.0,
+    "list_acronyms (100)": 5.0,
+    "find_acronym": 5.0,
+    "expand_info(10 SqlAttributes, 10 CustomAnalyses)": 105,
+}
 
 
 def test_analyses_reads_within_their_thresholds(
     catalog: tuple[Catalog, Catalog], tmp_path: Path
 ) -> None:
     built, extra = catalog
-    with support.graph_job(tmp_path):
+    with support.graph_job(tmp_path) as job:
         catalog_timing._load_relate(built)
         _load_relate(built, extra)
+        support.settle(job)
         counts = support.graph_counts()
         timings = catalog_timing._time(_reads(built, extra))
 

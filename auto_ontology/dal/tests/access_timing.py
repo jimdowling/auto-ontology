@@ -206,17 +206,39 @@ def data() -> tuple[Catalog, Catalog]:
 
 
 #: Milliseconds each read's median may take.
-THRESHOLDS_MS: dict[str, float] = {}
+THRESHOLDS_MS: dict[str, float] = {
+    "get_accessible_catalog_ids_for_zones[database]": 8.1,
+    "get_accessible_catalog_ids_for_zones[schema]": 5.0,
+    "get_accessible_catalog_ids_for_zones[10 tables]": 5.0,
+    "get_accessible_catalog_ids_for_zones[all 68]": 39,
+    "fetch_table_zones_map[admin]": 48,
+    "fetch_table_zones_map[database+10 tables]": 32,
+    "fetch_table_zones_map[database, 21 tables]": 17,
+    "fetch_table_zones_map[admin, 21 tables]": 9.6,
+    "list_zones": 5.0,
+    "get_zone_by_id[database]": 5.0,
+    "get_zone_by_id[table]": 5.0,
+    "_zone_name_exists[7 holders]": 17,
+    "list_groups": 14,
+    "get_group": 5.0,
+    "groups_for_user": 5.0,
+    "list_users_and_groups": 12,
+    "edit_subject[table]": 5.0,
+    "edit_subject[column]": 5.0,
+    "edit_subject[term]": 5.0,
+    "edit_subject[unknown]": 5.0,
+}
 
 
 def test_access_reads_within_their_thresholds(
     data: tuple[Catalog, Catalog], tmp_path: Path
 ) -> None:
     catalog, access = data
-    with support.graph_job(tmp_path):
+    with support.graph_job(tmp_path) as job:
         started = time.perf_counter()
         _load_relate(catalog, access)
         loaded = time.perf_counter() - started
+        support.settle(job)
         counts = support.graph_counts()
         timings = catalog_timing._time(_reads(catalog, access))
 

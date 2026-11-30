@@ -2,7 +2,8 @@
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""The write idioms the DAL used on Postgres, rebuilt for MySQL.
+"""The write idioms of the operational tables, which the DAL used on
+Postgres, rebuilt for MySQL.
 
 MySQL has no ``RETURNING`` and no ``ON CONFLICT (target)``. The helpers here
 keep the call sites' shape -- write, get the rows back -- by generating ids
@@ -41,8 +42,6 @@ from auto_ontology.dal.types import new_id
 Row = dict[str, Any]
 
 DUPLICATE_KEY = 1062
-ROW_IS_REFERENCED = 1451
-NO_REFERENCED_ROW = 1452
 
 
 def mysql_errno(exc: DBAPIError) -> int | None:
@@ -91,37 +90,6 @@ def _read_back(
             store().query_read(select(*returning).where(_match(table, key, batch)))
         )
     return found
-
-
-def insert_returning(
-    table: Table,
-    values: Mapping[str, Any] | Sequence[Mapping[str, Any]],
-    returning: Sequence[Any],
-) -> list[Row]:
-    """Insert one row or many and return ``returning`` for each, in input order.
-
-    A missing ``id`` is generated. Raises the driver's integrity error on a
-    duplicate, as a plain insert would.
-    """
-    rows = (
-        [_with_id(table, values)]
-        if isinstance(values, Mapping)
-        else [_with_id(table, row) for row in values]
-    )
-    if not rows:
-        return []
-    key = _primary_key(table)
-    with write_transaction():
-        store().query_write(table.insert().values(rows))
-        found = _read_back(
-            table, key, rows, [*returning, *(table.c[name] for name in key)]
-        )
-    by_key = {tuple(row[name] for name in key): row for row in found}
-    out: list[Row] = []
-    for row in rows:
-        hit = by_key[tuple(row[name] for name in key)]
-        out.append({column.key: hit[column.key] for column in returning})
-    return out
 
 
 def _check_target(table: Table, key: Sequence[str]) -> None:

@@ -119,7 +119,7 @@ def config_path() -> str:
     return os.environ.get("ONTOLOGY_CONFIG", "ontology.yaml")
 
 
-def _system_directory() -> Path:
+def system_directory() -> Path:
     """The absolute directory of ``ontology.yaml``. The app reads
     ``./ontology.yaml`` in the system directory and a job names it by its
     project-relative path, so both resolve to the same directory under
@@ -137,13 +137,13 @@ def graph_path() -> Path:
     with the earlier layout, which the app and the jobs refuse
     (:class:`~auto_ontology.store.errors.LegacyStoreError`).
     """
-    return _system_directory() / "relate.db"
+    return system_directory() / "relate.db"
 
 
 def store_root() -> Path:
     """The root of the system's graph store, which holds its checkpoints:
     ``relate/graph`` beside ``ontology.yaml``, absolute (plan D11)."""
-    return _system_directory() / "relate" / "graph"
+    return system_directory() / "relate" / "graph"
 
 
 def parse(document: dict[str, Any]) -> OntologyConfig:

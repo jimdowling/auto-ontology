@@ -17,9 +17,10 @@ groups: 200 tags with 5,000 labels, and for every fifth table a term it
 represents and an attribute one of its columns has and a column of the next
 table references. Each read runs 20 times, after one run that is not counted;
 the table prints the median and the worst in milliseconds, and the test fails
-when a median is over its threshold in :data:`THRESHOLDS_MS`, about twice the
-median measured when the ontology moved to the relate store (plan D18,
-part 6).
+when a median is over its threshold in :data:`THRESHOLDS_MS`: about twice the
+largest median of the runs made when the ontology moved to the relate store,
+and 5 ms at least, since a read of a millisecond or two varies by more than
+twice from run to run (plan D18, part 6).
 """
 
 from __future__ import annotations
@@ -408,16 +409,60 @@ def catalog() -> dict[str, list[dict[str, Any]]]:
 
 
 #: Milliseconds each read's median may take.
-THRESHOLDS_MS: dict[str, float] = {}
+THRESHOLDS_MS: dict[str, float] = {
+    "fetch_databases": 5.0,
+    "fetch_schemas_for_database": 5.0,
+    "fetch_all_schema_ids": 5.0,
+    "fetch_schema_ids_for_database": 5.0,
+    "fetch_schemas_by_ids(1 schema)": 33,
+    "fetch_schemas_by_ids(all 34,500 rows)": 530,
+    "fetch_sorted_tables (1,500)": 38,
+    "fetch_table_by_id": 5.0,
+    "fetch_table_by_name": 5.0,
+    "fetch_join_neighbors": 5.0,
+    "fetch_join_edges (9,250)": 86,
+    "count_columns_for_table": 5.0,
+    "fetch_parent_table_id_for_column": 5.0,
+    "fetch_col_table_contexts(23)": 5.0,
+    "fetch_tables_for_schema (100)": 24,
+    "fetch_all_tables_without_term (500)": 10.0,
+    "fetch_columns_for_table": 5.0,
+    "fetch_columns_for_table(page)": 5.0,
+    "fetch_tables_by_ids(10)": 22,
+    "fetch_table_column_names(db, 11,500)": 245,
+    "fetch_table_context": 5.7,
+    "fetch_tables_and_columns_by_node_ids(33)": 41,
+    "fetch_bridge_table_candidates(db)": 160,
+    "find_column_id_by_table_and_name(db)": 5.0,
+    "find_column_id_by_table_and_name": 5.0,
+    "find_table_id_by_name(db)": 5.0,
+    "find_table_id_by_name": 5.0,
+    "find_table_key_columns": 5.0,
+    "fetch_table_key_profile": 5.0,
+    "fetch_node_properties_by_id(Column)": 5.0,
+    "fetch_item_by_id(Table)": 5.0,
+    "get_schema_tables": 11,
+    "get_schema_columns (2,300)": 60,
+    "get_schemas_ids_and_names": 5.0,
+    "get_table_ids": 12,
+    "get_column_ids": 200,
+    "load_schema_from_graph": 400,
+    "db_exists": 5.0,
+    "resolve_id(Column, by id)": 5.0,
+    "resolve_id(Schema, by name)": 5.0,
+    "get_sql_by_full_query": 5.0,
+    "load_sqls_to_tables": 5.0,
+}
 
 
 def test_catalog_reads_within_their_thresholds(
     catalog: dict[str, list[dict[str, Any]]], tmp_path: Path
 ) -> None:
-    with support.graph_job(tmp_path):
+    with support.graph_job(tmp_path) as job:
         started = time.perf_counter()
         _load_relate(catalog)
         loaded = time.perf_counter() - started
+        support.settle(job)
         counts = support.graph_counts()
         timings = _time(_reads(catalog))
 

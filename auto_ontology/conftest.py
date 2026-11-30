@@ -11,8 +11,8 @@ through the migration runner once per test session, so every run starts from
 the schema the code declares. Without them, store tests skip.
 
 The ontology is in the relate store (:mod:`auto_ontology.store`), and each
-test outside ``store/`` and the named cases of ``dal/tests``, which bind
-graphs of their own, runs bound as an ingest job to a candidate of an empty
+test outside ``store/`` and the named cases and timing scripts of
+``dal/tests``, which bind graphs of their own, runs bound as an ingest job to a candidate of an empty
 store with the graph schema (:mod:`auto_ontology.store.testing`), checked out
 at its first statement and discarded unpublished. A test whose code met a
 missing or read-only binding and did not let the error reach it fails: a
@@ -70,8 +70,9 @@ def _store_schema() -> None:
 
 
 def _binds_itself(item: pytest.Item) -> bool:
-    """The store's tests and the named cases of the data-access layer, which
-    bind graphs of their own and meet refusals on purpose."""
+    """The store's tests, and the named cases and timing scripts of the
+    data-access layer, which bind graphs of their own and meet refusals on
+    purpose."""
     path = item.path
     return (_HERE / "store") in path.parents or (
         path.parent == _DAL_TESTS

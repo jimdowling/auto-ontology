@@ -9345,7 +9345,7 @@
     },
     "/api/graph": {
       "get": {
-        "description": "Which generation of the ontology graph the app serves, and where to\nread it with Cypher.\n\n``generation`` is the generation the app reads and ``head_generation``\nthe newest the history accepted; they differ for the seconds the app\ntakes to install what a job published. ``path`` is the graph store's\nroot in the owner's home, and ``checkpoint`` the directory there that\nholds the served generation, which only the owner can read.\n``project_copy`` is where every member reads the project's copy of the\ngraph, which leaves out what an Observer may not see: the newest\n``checkpoint-<generation>-<id>`` directory there, built when a job ends.\n``checkpoint_id``, ``published_at``, ``graph_model`` and the counts per\nlabel and relationship type come from the served checkpoint's\npublication manifest; the counts cover the labels and types of the\nproject's copy.\n\nWhile the ontology is in RonDB the response describes the graph job's\nprojection instead: its ``path``, and ``published`` false before the job\nfirst ran. 503 when the app serves no graph.",
+        "description": "Which generation of the ontology graph the app serves, and where to\nread it with Cypher.\n\n``generation`` is the generation the app reads and ``head_generation``\nthe newest the history accepted; they differ for the seconds the app\ntakes to install what a job published. ``path`` is the graph store's\nroot in the owner's home, and ``checkpoint`` the directory there that\nholds the served generation, which only the owner can read.\n``project_copy`` is where every member reads the project's copy of the\ngraph, which leaves out what an Observer may not see: the newest\n``checkpoint-<generation>-<id>`` directory there, built when a job ends.\n``checkpoint_id``, ``published_at``, ``graph_model`` and the counts per\nlabel and relationship type come from the served checkpoint's\npublication manifest; the counts cover the labels and types of the\nproject's copy. 503 when the app serves no graph.",
         "operationId": "get_graph_api_graph_get",
         "responses": {
           "200": {
@@ -9441,7 +9441,7 @@
     },
     "/api/model/import": {
       "post": {
-        "description": "Import a native Auto Ontology or Apache Ossie model YAML file or raw YAML body.\n\nOn the graph store the import is all or nothing, and a document too\nlarge to import within a request is handed to the import job instead,\nwhich imports and embeds it: 202, with ``job``, ``file``, ``objects`` and\n``format`` in the summary; 409 when an import job is already queued or\nrunning.",
+        "description": "Import a native Auto Ontology or Apache Ossie model YAML file or raw YAML body.\n\nThe import is all or nothing, and a document too large to import within\na request is handed to the import job instead, which imports and embeds\nit: 202, with ``job``, ``file``, ``objects`` and ``format`` in the\nsummary; 409 when an import job is already queued or running.",
         "operationId": "import_model_api_model_import_post",
         "parameters": [
           {
@@ -10232,7 +10232,7 @@
     },
     "/api/semantic-compilation/reset": {
       "post": {
-        "description": "Start the reset job for the semantic layer.\n\nThe job deletes the semantic rows and vectors and compiles them again, so\nthe layer is rebuilt without waiting for the next scheduled run. With\n``database_name`` only that database's layer is deleted; without it, every\ndatabase's. On the graph store, 409 when a reset run is already queued or\nrunning, which would not start this one, and 502 when the job cannot be\nstarted.",
+        "description": "Start the reset job for the semantic layer.\n\nThe job deletes the semantic rows and vectors and compiles them again, so\nthe layer is rebuilt without waiting for the next scheduled run. With\n``database_name`` only that database's layer is deleted; without it, every\ndatabase's. 409 when a reset run is already queued or running, which\nwould not start this one, and 502 when the job cannot be started.",
         "operationId": "reset_api_semantic_compilation_reset_post",
         "parameters": [
           {

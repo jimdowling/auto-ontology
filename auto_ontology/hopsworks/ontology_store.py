@@ -25,7 +25,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-from auto_ontology.hopsworks.config import OntologyConfig, graph_path
+from auto_ontology.hopsworks.config import OntologyConfig, system_directory
 from auto_ontology.store.files import FileStore, HopsworksFileStore, LocalFileStore
 from auto_ontology.store.graph_schema import GRAPH_MODEL
 from auto_ontology.store.lineage import Lineage
@@ -46,13 +46,6 @@ _PROJECT_COPY = "project-copy"
 def _local_root() -> Path | None:
     root = os.environ.get(STORE_ROOT_VARIABLE)
     return Path(root) if root else None
-
-
-def system_directory() -> Path:
-    """The absolute directory of ``ontology.yaml``: under ``/hopsfs`` on
-    Hopsworks, whether the process names its config by its path in the
-    project (a job) or finds it in its working directory (the app)."""
-    return graph_path().parent
 
 
 def _project_relative(path: Path) -> str:

@@ -35,7 +35,6 @@ from dev_tools.fixtures.write_golden.normalise import (
     make_normaliser,
 )
 from dev_tools.fixtures.write_golden.observer import (
-    Graph,
     normalise_graph,
     read_graph,
     read_public,
@@ -199,13 +198,10 @@ class Run:
         self.steps_run = 0
         #: Steps declared to fail (:attr:`scenario.Step.fails`) that raised.
         self.errors_run = 0
-        #: Un-normalised, per step, for diagnosis only.
-        self.raw: list[dict[str, Any]] = []
         self._state: dict[str, Any] = {}
         self._seeded_tables: set[str] | None = None
-        self._raw_graph: dict[str, Any] = {}
 
-    def _observe(self) -> tuple[dict[str, Any], dict[str, str], Graph]:
+    def _observe(self) -> tuple[dict[str, Any], dict[str, str]]:
         # The bound candidate, read only: an observation that writes raises.
         with binding.reading():
             graph = read_graph()
@@ -236,7 +232,7 @@ class Run:
                         for key, value in public.items()
                     }
                 )
-        return state, bound, graph
+        return state, bound
 
     def seed(self) -> dict[str, Any]:
         """Build the fixture the read golden uses and return its whole state."""
@@ -244,8 +240,7 @@ class Run:
 
         empty_store()
         seed_graph_fixture.build(reset=False)
-        self._state, bound, graph = self._observe()
-        self._keep_raw("seed", None, bound, graph)
+        self._state, _ = self._observe()
         return self._state
 
     def play(self) -> Iterator[dict[str, Any]]:
@@ -264,7 +259,7 @@ class Run:
                 failure = exc
 
             try:
-                state, bound, graph = self._observe()
+                state, bound = self._observe()
                 if failure is not None:
                     outcome = {"raised": describe_error(failure, self.binder)}
                 else:
@@ -291,31 +286,7 @@ class Run:
             self._state = state
             self.steps_run += 1
             self.errors_run += failure is not None and step.fails
-            self._keep_raw(step.name, failure or returned, bound, graph)
             yield _plain(record)
-
-    def _keep_raw(
-        self, name: str, outcome: Any, bound: dict[str, str], graph: Graph
-    ) -> None:
-        """The step as the store had it: real ids, real times, changed kinds only."""
-        before = self._raw_graph
-        self._raw_graph = {"nodes": graph.nodes, "links": graph.links}
-        self.raw.append(
-            {
-                "name": name,
-                "python_time": self.clock.now().isoformat(),
-                "outcome": repr(outcome),
-                "bound": bound,
-                **{
-                    section: {
-                        kind: rows
-                        for kind, rows in found.items()
-                        if before.get(section, {}).get(kind) != rows
-                    }
-                    for section, found in self._raw_graph.items()
-                },
-            }
-        )
 
 
 @contextlib.contextmanager

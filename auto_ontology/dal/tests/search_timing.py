@@ -21,8 +21,9 @@ test fails when a median is over its threshold in :data:`THRESHOLDS_MS`
 50,000 columns; a settled one, writing nothing; one taking every label back)
 run once each, each phase in a transaction of its own as the jobs replay a
 rule (``server.rules.service``), against :data:`REPLAY_THRESHOLDS_MS`; the
-bytes each phase's commit added to the write-ahead log are held against
-relate's 256 MiB cap on one record.
+store is opened with a record limit of half relate's 256 MiB cap on one
+record, so a phase that commits is under it, and the bytes each phase's
+commit added to the write-ahead log are printed.
 """
 
 from __future__ import annotations
@@ -241,14 +242,53 @@ def loaded() -> tuple[Catalog, Catalog]:
 
 
 #: Milliseconds each read's median may take.
-THRESHOLDS_MS: dict[str, float] = {}
+THRESHOLDS_MS: dict[str, float] = {
+    "fetch_global_search(col_1, all)": 560,
+    "count_global_search(col_1, all)": 870,
+    "matching_ids(col_1, all)": 330,
+    "fetch_global_search(col_, columns)": 780,
+    "count_global_search(col_, columns)": 260,
+    "matching_ids(col_, columns)": 510,
+    "fetch_global_search(table_3_4, all)": 225,
+    "count_global_search(table_3_4, all)": 175,
+    "matching_ids(table_3_4, all)": 175,
+    "fetch_global_search(timing term 5, terms)": 22,
+    "count_global_search(timing term 5, terms)": 8.7,
+    "matching_ids(timing term 5, terms)": 12,
+    "fetch_global_search(column 3., descriptions)": 395,
+    "count_global_search(column 3., descriptions)": 320,
+    "matching_ids(column 3., descriptions)": 315,
+    "fetch_global_search(col_2, a tag)": 5.0,
+    "count_global_search(col_2, a tag)": 5.0,
+    "matching_ids(col_2, a tag)": 5.0,
+    "fetch_global_search(col_2, untagged)": 295,
+    "count_global_search(col_2, untagged)": 340,
+    "matching_ids(col_2, untagged)": 355,
+    "fetch_global_search(col_2, a database)": 160,
+    "count_global_search(col_2, a database)": 65,
+    "matching_ids(col_2, a database)": 105,
+    "fetch_global_search(col_2, a schema)": 54,
+    "count_global_search(col_2, a schema)": 15,
+    "matching_ids(col_2, a schema)": 25,
+    "fetch_global_search(nothing matches)": 290,
+    "count_global_search(nothing matches)": 230,
+    "matching_ids(nothing matches)": 220,
+}
 #: Milliseconds each pass of the replay may take, run once.
-REPLAY_THRESHOLDS_MS: dict[str, float] = {}
+REPLAY_THRESHOLDS_MS: dict[str, float] = {
+    "match (50,000 ids)": 660,
+    "remove, first pass": 50.0,
+    "apply, first pass": 11400,
+    "remove, settled": 1250,
+    "apply, settled": 4250,
+    "remove, matching nothing": 50000,
+}
 
 
 def test_search_within_its_thresholds(
-    loaded: tuple[Catalog, Catalog], tmp_path: Path
+    loaded: tuple[Catalog, Catalog], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setenv("RELATE_WAL_PAYLOAD_LIMIT", str(support.HALF_WAL_CAP))
     catalog, extra = loaded
     tag_id = catalog["tags"][0]["id"]
     rule_id = extra["rules"][0]["id"]
@@ -257,8 +297,10 @@ def test_search_within_its_thresholds(
         catalog_timing._load_relate(catalog)
         catalog_timing._load_relate(extra)
         _load_rule_relate(extra, tag_id)
+        support.settle(job)
         counts = support.graph_counts()
         timings = catalog_timing._time(_reads(catalog))
+        support.settle(job)
         replay = _replay(job, rule_id, tag_id)
 
     print(f"\nrelate store: {counts[0]} nodes, {counts[1]} relationships")
@@ -273,9 +315,13 @@ def test_search_within_its_thresholds(
             over.append(f"replay {name}: {ms:.0f} ms against {shown}")
     largest = max(wal for _, _, wal in replay.values())
     print(
-        f"largest replay transaction: {largest / 2**20:.1f} MiB, "
-        f"{100 * largest / support.WAL_CAP:.1f}% of the 256 MiB cap"
+        f"largest replay transaction, from the WAL's size: {largest / 2**20:.1f} "
+        f"MiB, {100 * largest / support.WAL_CAP:.1f}% of the 256 MiB cap; every "
+        f"phase committed under a record limit of {support.HALF_WAL_CAP // 2**20} MiB"
     )
-    assert replay["apply, first pass"][1] == 50_000
-    assert largest < support.WAL_CAP
+    assert replay["match (50,000 ids)"][1] == 50_000
+    refused = {
+        name: count for name, (_, count, _) in replay.items() if isinstance(count, str)
+    }
+    assert not refused, refused
     assert not over, over

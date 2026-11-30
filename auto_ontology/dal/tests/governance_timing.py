@@ -180,16 +180,38 @@ def loaded() -> tuple[Catalog, Catalog]:
 
 
 #: Milliseconds each read's median may take.
-THRESHOLDS_MS: dict[str, float] = {}
+THRESHOLDS_MS: dict[str, float] = {
+    "list_tags (201)": 6.0,
+    "list_tags(page of 20)": 5.0,
+    "list_tags(search)": 5.0,
+    "count_tags": 5.0,
+    "get_tag": 5.0,
+    "get_tag_by_name": 5.0,
+    "existing_tag_ids(10)": 5.0,
+    "list_tag_targets(busiest, 40)": 12,
+    "list_tag_targets(busiest, page of 20)": 5.2,
+    "count_tag_targets(busiest)": 5.0,
+    "list_tag_targets(PII, page of 20)": 37,
+    "count_tag_targets(PII, 2,000)": 15,
+    "fetch_tags_map(column, 1,000)": 33,
+    "fetch_tags_map(table, 100)": 5.4,
+    "list_rules (50)": 7.9,
+    "list_rules(search tag name)": 5.0,
+    "count_rules": 5.0,
+    "pii_tagged_column_ids(1,000)": 36,
+    "fetch_attributes_of_pii_columns()": 38,
+    "fetch_attributes_of_pii_columns(100)": 12,
+}
 
 
 def test_governance_reads_within_their_thresholds(
     loaded: tuple[Catalog, Catalog], tmp_path: Path
 ) -> None:
     catalog, governance = loaded
-    with support.graph_job(tmp_path):
+    with support.graph_job(tmp_path) as job:
         catalog_timing._load_relate(catalog)
         _load_relate(governance)
+        support.settle(job)
         counts = support.graph_counts()
         timings = catalog_timing._time(_reads(catalog, governance))
 

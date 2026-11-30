@@ -20,8 +20,9 @@ milliseconds, and the test fails when a median is over its threshold in
 
 The largest import is the export of the whole store, every id rewritten, into
 an empty one: once as one transaction, the most any import could put in one
-record, with the bytes its commit added to the WAL against relate's 256 MiB
-cap per record, and once committing statement by statement on the candidate,
+record, in a store opened with a record limit of half relate's 256 MiB cap
+per record, so that it commits only under it, with the bytes its commit
+added to the WAL; and once committing statement by statement on the candidate,
 as the app and the import job run it (plan D30; the checkpoints between
 commits truncate the WAL, so it has no size to compare). The analyses'
 statements name no table, so the document gives each one that reads a table
@@ -110,22 +111,33 @@ def catalog() -> tuple[Catalog, Catalog]:
 
 
 #: Milliseconds each read's median may take.
-THRESHOLDS_MS: dict[str, float] = {}
+THRESHOLDS_MS: dict[str, float] = {
+    "validate_database_ids(3)": 5.0,
+    "fetch_export_rows(one database)": 1000,
+    "fetch_export_rows(all three)": 3200,
+}
 #: Seconds each of the steps timed once may take.
-ONCE_THRESHOLDS_S: dict[str, float] = {}
+ONCE_THRESHOLDS_S: dict[str, float] = {
+    "reset the semantic layer of a database": 1.0,
+    "reset the catalog of a database": 2.4,
+    "import the whole store, one transaction": 1650,
+    "import the whole store, statement by statement": 420,
+}
 
 
 def test_interchange_within_its_thresholds(
-    catalog: tuple[Catalog, Catalog], tmp_path: Path
+    catalog: tuple[Catalog, Catalog], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from auto_ontology.dal import reset
 
+    monkeypatch.setenv("RELATE_WAL_PAYLOAD_LIMIT", str(support.HALF_WAL_CAP))
     built, extra = catalog
     database = built["databases"][0]["name"]
     once: dict[str, float] = {}
-    with support.graph_job(tmp_path / "reads"):
+    with support.graph_job(tmp_path / "reads") as job:
         catalog_timing._load_relate(built)
         analyses_timing._load_relate(built, extra)
+        support.settle(job)
         counts = support.graph_counts()
         timings = catalog_timing._time(_reads(built))
         documents = [_document(built, seed) for seed in ("one", "many")]
@@ -164,8 +176,8 @@ def test_interchange_within_its_thresholds(
     )
     print(
         f"WAL bytes of the one transaction: {wal} ({wal / 2**20:.1f} MiB, "
-        f"{100 * wal / support.WAL_CAP:.1f}% of the 256 MiB cap)"
+        f"{100 * wal / support.WAL_CAP:.1f}% of the 256 MiB cap); it committed "
+        f"under a record limit of {support.HALF_WAL_CAP // 2**20} MiB"
     )
     assert one["created"] == many["created"]
-    assert wal < support.WAL_CAP
     assert not over, over

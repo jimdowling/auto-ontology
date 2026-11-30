@@ -834,6 +834,32 @@ _INTERCHANGE_STEPS = (
 )
 # endregion
 
+# region entities
+# ---------------------------------------------------------------------------
+# Entity columns (plan D28): which columns name entities of which Term
+#
+#   (:Column)-[:NAMES {state, proposed_by, proposer, reason, proposed_at,
+#                      decided_by, decided_at}]->(:Term)
+#       at most one per column and Term. A rejected one is kept, so the model
+#       never proposes it again.
+#
+# No label and no step: a link is found from its Column or its Term, both
+# indexed by id already, and an index on a relationship property is never
+# used. It goes with either end (DETACH DELETE), so OWNED has no entry.
+# ---------------------------------------------------------------------------
+
+NAMES = "NAMES"
+
+#: The CHECK constraints' vocabularies of ``column__names``.
+NAMES_STATES = ("proposed", "certified", "rejected")
+NAMES_PROPOSERS = ("model", "person")
+check_names_state = _one_of(NAMES_STATES)
+check_names_proposer = _one_of(NAMES_PROPOSERS)
+#: ``proposer`` and ``reason``, cut to what their SQL columns held.
+encode_names_proposer = _text(255)
+encode_names_reason = _text(500)
+# endregion
+
 # ---------------------------------------------------------------------------
 # All groups
 # ---------------------------------------------------------------------------

@@ -46,6 +46,9 @@ PORTED = {
     "tags": "auto_ontology.dal.tags",
     "model_interchange": "auto_ontology.dal.model_interchange",
     "reset": "auto_ontology.dal.reset",
+    "exploration": "auto_ontology.dal.exploration",
+    "connections": "auto_ontology.dal.connections",
+    "entity_columns": "auto_ontology.dal.entity_columns",
 }
 #: Public functions a ported module adds to its counterpart's surface. The
 #: reset's graph and vector halves, apart so a job can publish between them.

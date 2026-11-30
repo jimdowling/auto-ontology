@@ -12,7 +12,8 @@ resolves the values of certified links only.
 
 A person's decision is final for the job: a later proposal never changes a
 certified or rejected link, and a column that a person certified for one Term
-is not proposed for another.
+is not proposed for another, nor certified for another
+(:class:`~auto_ontology.entities.errors.CertifiedForAnotherTerm`).
 """
 
 from __future__ import annotations
@@ -26,6 +27,7 @@ from auto_ontology.dal import ops
 from auto_ontology.dal import schema as s
 from auto_ontology.dal.session import store, write_transaction
 from auto_ontology.dal.types import utcnow
+from auto_ontology.entities.errors import CertifiedForAnotherTerm
 
 _names = s.column__names
 
@@ -161,9 +163,26 @@ def _decide(column_id: str, term_id: str, state: str, by: str | None) -> dict[st
 def certify(column_id: str, term_id: str, *, by: str | None) -> dict[str, Any]:
     """Certify that ``column_id`` names entities of ``term_id``, as person
     ``by``; returns the link. A link nobody proposed is created certified.
-    Raises the driver's integrity error when the column or the Term does
-    not exist."""
-    return _decide(column_id, term_id, s.NAMES_CERTIFIED, by)
+    Raises :class:`~auto_ontology.entities.errors.CertifiedForAnotherTerm`,
+    writing nothing, when the column is certified for another Term, as
+    :func:`propose` refuses to propose it, and the driver's integrity error
+    when the column or the Term does not exist."""
+    with write_transaction():
+        elsewhere = store().query_read(
+            select(_names.c.term_id)
+            .where(
+                _names.c.column_id == column_id,
+                _names.c.term_id != term_id,
+                _names.c.state == s.NAMES_CERTIFIED,
+            )
+            .with_for_update()
+        )
+        if elsewhere:
+            other = min(row["term_id"] for row in elsewhere)
+            raise CertifiedForAnotherTerm(
+                f"column {column_id} is certified for Term {other}"
+            )
+        return _decide(column_id, term_id, s.NAMES_CERTIFIED, by)
 
 
 def reject(column_id: str, term_id: str, *, by: str | None) -> dict[str, Any]:

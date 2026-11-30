@@ -11,9 +11,10 @@ Two independent views, captured together and compared separately:
   only one in the write golden, and it is confined to :func:`_rows`. It exists
   because joins hide exactly what a broken write leaves behind: an attribute
   with no term, a statement nothing links to, a label on an object no list
-  shows. A port to another store replaces :func:`read_graph` with a reader that
-  returns the same :class:`Graph` (the kinds and property names are the
-  contract, the tables are not) and leaves the rest alone.
+  shows. With ``AUTO_ONTOLOGY_DAL=graph`` it reads every node and relationship
+  of the bound graph instead (:func:`_relate_graph`) and returns the same
+  :class:`Graph`: the kinds and property names are the contract, the tables
+  are not.
 * **The public reads** (:func:`read_public`): what the application's own read
   functions answer afterwards, each under the order it promises.
 
@@ -162,13 +163,20 @@ def _rows(attribute: str) -> list[Row]:
 
 
 def read_graph() -> Graph:
-    """The whole ontology as a :class:`Graph`, from the tables themselves.
+    """The whole ontology as a :class:`Graph`: from the tables themselves, or
+    with ``AUTO_ONTOLOGY_DAL=graph`` from the bound graph.
 
     A containment foreign key becomes a ``CONTAINS`` link and leaves the
     child's properties, so the shape is the one a property graph has. Soft
     references that are plain columns today (``column_attribute.table_id``,
     ``imported_id``) stay properties.
     """
+    from auto_ontology._dal_switch import graph_mode
+
+    return _relate_graph() if graph_mode() else _rondb_graph()
+
+
+def _rondb_graph() -> Graph:
     graph = Graph()
     keys: dict[str, dict[str, str]] = {}
     contains: list[tuple[str, str, Row]] = []
@@ -209,6 +217,187 @@ def read_graph() -> Graph:
             links.append((source_id, target, row))
         graph.links[kind] = links
     return graph
+
+
+# ---------------------------------------------------------------------------
+# The graph, read from relate
+# ---------------------------------------------------------------------------
+
+#: Labels with no kind of their own: the store's root node, and the ends of
+#: ``MEMBER``, which RonDB holds as the user id of a membership row.
+_UNVIEWED_LABELS = frozenset({"Ontology", "Account"})
+
+#: ``(relationship type, source label, target label)`` to the link kind, and
+#: whether the kind's source is the relationship's target: a label points at
+#: its tag, as the kind's source is the tag.
+_LINK_KINDS: dict[tuple[str, str, str], tuple[str, bool]] = {
+    ("CONTAINS", "Database", "Schema"): ("CONTAINS", False),
+    ("CONTAINS", "Schema", "Table"): ("CONTAINS", False),
+    ("CONTAINS", "Table", "Column"): ("CONTAINS", False),
+    ("FOREIGN_KEY", "Column", "Column"): ("FOREIGN_KEY", False),
+    ("JOIN", "Column", "Column"): ("COLUMN_JOIN", False),
+    ("UNION", "Column", "Column"): ("COLUMN_UNION", False),
+    ("JOIN", "Table", "Table"): ("TABLE_JOIN", False),
+    ("SQL", "Sql", "Table"): ("SQL_READS_TABLE", False),
+    ("SQL", "Sql", "Column"): ("SQL_READS_COLUMN", False),
+    ("REPRESENTS", "Table", "Term"): ("REPRESENTS", False),
+    ("PROPERTY_OF", "ColumnAttribute", "Term"): ("PROPERTY_OF", False),
+    ("HAS_ATTRIBUTE", "Column", "ColumnAttribute"): ("HAS_ATTRIBUTE", False),
+    ("SEMANTIC_FK", "Column", "ColumnAttribute"): ("SEMANTIC_FK", False),
+    ("PROPERTY_OF", "SqlAttribute", "Term"): ("SQL_PROPERTY_OF", False),
+    ("HAS_SQL", "SqlAttribute", "Sql"): ("ATTRIBUTE_HAS_SQL", False),
+    ("HAS_SQL", "CustomAnalysis", "Sql"): ("ANALYSIS_HAS_SQL", False),
+    ("APPLIES", "Rule", "Tag"): ("APPLIES", False),
+    ("HAS_MEMBER", "Group", "Account"): ("MEMBER", False),
+    **{
+        ("TAGGED", label, "Tag"): ("TAGGED", True)
+        for label in ("Term", "Table", "Column", "ColumnAttribute", "SqlAttribute")
+    },
+    **{
+        ("ZONE_OF", "Zone", label): ("ZONE_OF", False)
+        for label in ("Database", "Schema", "Table")
+    },
+}
+
+#: A link kind's properties: its table's columns other than the ends and the
+#: id, every one present as on RonDB, ``None`` when the relationship lacks it.
+_LINK_PROPERTIES: dict[str, tuple[str, ...]] = {
+    "FOREIGN_KEY": ("last_seen",),
+    "COLUMN_JOIN": ("refs",),
+    "COLUMN_UNION": ("refs",),
+    "TABLE_JOIN": ("join_columns",),
+    "SEMANTIC_FK": ("use_in_join_paths",),
+    "APPLIES": ("position",),
+    "TAGGED": ("tagged", "tagged_by", "rule_id"),
+}
+
+
+def _relate_graph() -> Graph:
+    """The bound graph as :func:`_rondb_graph` reads RonDB.
+
+    A node's properties are its model's row (``graph_schema.node(label).row``)
+    without its id and its parent's id, which ``CONTAINS`` carries; the
+    provenance properties, which RonDB does not have, are left out. A SQL
+    attribute's description suggestion is merged in from RonDB's cache
+    (:func:`_with_cached_suggestions`). A relationship property the view does
+    not name is kept, so it differs from the oracle.
+
+    Raises :class:`OracleError` for a node or a relationship the view has no
+    kind for, which RonDB's tables could not have held.
+    """
+    from auto_ontology.store import cypher, graph_schema, provenance
+
+    # TextAttribute and Analysis have no label: their kinds stay empty.
+    viewed = {spec.kind for spec in _NODE_TABLES} & set(graph_schema.MODELS)
+    by_label: dict[str, list[Row]] = {}
+    unexpected: list[str] = []
+    for found in cypher.read(
+        "MATCH (n) RETURN labels(n)[0] AS label, properties(n) AS p"
+    ):
+        label, props = found["label"], found["p"]
+        if label in viewed:
+            by_label.setdefault(label, []).append(props)
+        elif label not in _UNVIEWED_LABELS:
+            unexpected.append(f"({label} {props.get('id')})")
+
+    graph = Graph()
+    keys: dict[str, dict[str, str]] = {}
+    for spec in _NODE_TABLES:
+        nodes: dict[str, Row] = {}
+        keys[spec.kind] = {}
+        for props in by_label.get(spec.kind, []):
+            row = graph_schema.node(spec.kind).row(props)
+            node_id = row.pop("id")
+            key = spec.key(row)
+            if spec.parent is not None:
+                parent_id = row.pop(spec.parent[0])
+                key = f"{keys[spec.parent[1]].get(parent_id, '?')}.{key}"
+            keys[spec.kind][node_id] = key
+            nodes[node_id] = row
+            graph.identities.append((spec.kind, key, node_id))
+        graph.nodes[spec.kind] = nodes
+    _with_cached_suggestions(graph.nodes["SqlAttribute"])
+
+    graph.links = {kind: [] for kind, _ in _LINK_KINDS.values()}
+    for found in cypher.read(
+        "MATCH (a)-[r]->(b)\n"
+        "RETURN type(r) AS type, labels(a)[0] AS a, labels(b)[0] AS b,\n"
+        "  a.id AS source, b.id AS target, properties(r) AS p"
+    ):
+        kind = _LINK_KINDS.get((found["type"], found["a"], found["b"]))
+        if kind is None:
+            unexpected.append(
+                f"({found['a']} {found['source']})-[{found['type']}]->"
+                f"({found['b']} {found['target']})"
+            )
+            continue
+        name, reversed_ = kind
+        stored = {
+            key: value
+            for key, value in found["p"].items()
+            if key not in provenance.PROPERTIES
+        }
+        props = {key: stored.pop(key, None) for key in _LINK_PROPERTIES.get(name, ())}
+        if name == "TABLE_JOIN":
+            props["join_columns"] = graph_schema.decode_join_columns(
+                props["join_columns"]
+            )
+        props.update(stored)
+        source, target = found["source"], found["target"]
+        if reversed_:
+            source, target = target, source
+        graph.links[name].append((source, target, props))
+
+    if unexpected:
+        raise OracleError(
+            f"the graph holds what the view has no kind for: {unexpected}"
+        )
+    return graph
+
+
+def _with_cached_suggestions(attributes: dict[str, Row]) -> None:
+    """Give each SQL attribute in *attributes* (``{id: row}``) that has no
+    ``description_suggestion`` of its own the one the app serves from RonDB's
+    cache (``sql_attribute_suggestion``, plan D14), as RonDB kept it on the
+    attribute's row.
+
+    A cached suggestion counts only while it is the one the app would serve,
+    for the attribute's present name and Term: the cache is never cleared, and
+    a suggestion made for an earlier input is stale, where RonDB cleared the
+    column. Asks no model.
+    """
+    from unittest import mock
+
+    from auto_ontology.dal import schema as s
+    from auto_ontology.dal.session import store
+    from auto_ontology.server.sql_attributes import description_suggester
+
+    waiting = [
+        attribute_id
+        for attribute_id, row in attributes.items()
+        if row.get("description_suggestion") is None
+    ]
+    if not waiting:
+        return
+    table = s.sql_attribute_suggestion
+    cached = {
+        row["attribute_id"]
+        for row in store().query_read(
+            select(table.c.attribute_id).where(table.c.attribute_id.in_(waiting))
+        )
+    }
+    if not cached:
+        return
+    with (
+        mock.patch.object(
+            description_suggester, "invoke_with_structured_output", lambda *a, **k: None
+        ),
+        mock.patch.object(description_suggester, "get_llm_client", lambda **k: None),
+    ):
+        for attribute_id in sorted(cached):
+            attributes[attribute_id]["description_suggestion"] = (
+                description_suggester.suggest_sql_attribute_description(attribute_id)
+            )
 
 
 def _stored(value: Any) -> Any:

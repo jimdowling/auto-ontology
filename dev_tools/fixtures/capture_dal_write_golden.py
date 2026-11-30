@@ -35,6 +35,7 @@ import os
 from pathlib import Path
 from typing import Any
 
+from auto_ontology._dal_switch import graph_mode
 from dev_tools.fixtures.write_golden import runner
 
 logger = logging.getLogger("dev_tools.fixtures.capture_dal_write_golden")
@@ -44,6 +45,11 @@ GOLDEN_DIR = (
 )
 ORACLE = GOLDEN_DIR / "dal_writes.json"
 RAW = GOLDEN_DIR / "dal_writes.raw.json.gz"
+#: Where the graph port differs from the oracle on purpose: by step name, the
+#: parts of the step's record relate gives instead (``record``), the named
+#: case in ``auto_ontology/dal_graph/tests`` that pins the difference
+#: (``pinned_by``) and why (``why``).
+GRAPH_ACCEPTED = GOLDEN_DIR / "dal_writes_graph_accepted.json"
 
 
 def load_oracle() -> dict[str, Any]:
@@ -51,6 +57,11 @@ def load_oracle() -> dict[str, Any]:
     if not ORACLE.is_file():
         return {"meta": {}, "initial": {}, "steps": []}
     return json.loads(ORACLE.read_text())
+
+
+def load_graph_accepted() -> dict[str, dict[str, Any]]:
+    """The accepted differences of the graph leg (:data:`GRAPH_ACCEPTED`)."""
+    return json.loads(GRAPH_ACCEPTED.read_text())
 
 
 def rebuild_schema() -> None:
@@ -114,6 +125,12 @@ def main() -> None:
     for name in ("MYSQL_USER", "MYSQL_DB", "CONNECTION_STRINGS"):
         if not os.environ.get(name):
             raise SystemExit(f"{name} is not set; see the module docstring")
+    if graph_mode():
+        raise SystemExit(
+            "AUTO_ONTOLOGY_DAL=graph: the oracle is RonDB's recording, which the "
+            "graph leg replays (test_golden_writes.py) with the differences in "
+            f"{GRAPH_ACCEPTED.name}; record with the variable unset"
+        )
 
     oracle, raw = record_twice()
     oracle["meta"]["recorded_on"] = "RonDB (MySQL NDB Cluster), SQLAlchemy Core DAL"

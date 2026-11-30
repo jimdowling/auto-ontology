@@ -22,6 +22,10 @@ The replay seeds that fixture itself, from the sources named in
 ``CONNECTION_STRINGS`` (the pagila Postgres database and the chinook SQLite
 file), and empties the store again afterwards so later tests start clean.
 
+With ``AUTO_ONTOLOGY_DAL=graph`` the relate port replays the same recording,
+seeded and read on a candidate of the graph that is discarded afterwards. It
+has no accepted difference: every read compares as recorded.
+
 Results are normalised before comparison — ids become stable tokens, timestamps
 are redacted, and undirected edges are oriented consistently. See
 ``dev_tools/fixtures/capture_dal_golden.normalise``; note in particular that
@@ -37,6 +41,7 @@ from typing import Any
 
 import pytest
 
+from auto_ontology._dal_switch import graph_mode
 from dev_tools.fixtures import capture_dal_golden
 
 GOLDEN = capture_dal_golden.load_golden()
@@ -58,23 +63,37 @@ def _seed() -> None:
 
 
 @pytest.fixture(scope="module")
-def live():
-    """The captured reads; skips without a store or without fixture sources.
+def live(request: pytest.FixtureRequest) -> capture_dal_golden.Capture:
+    """The captured reads; skips without a store, except in CI.
 
     Worth remembering as a shape: a skip guard naming the wrong dependency
-    turns a whole suite off silently, and still reports green.
+    turns a whole suite off silently, and still reports green. So with a
+    store, missing fixture sources are a failure, and in CI so is a missing
+    store.
+
+    With ``AUTO_ONTOLOGY_DAL=graph`` the fixture is seeded and read on a
+    candidate of the session's graph, bound as a job for this fixture only
+    (:mod:`dev_tools.fixtures.binding`) and discarded with what it holds; on
+    RonDB the store is emptied again afterwards.
     """
     if not os.environ.get("MYSQL_USER"):
+        if os.environ.get("CI"):
+            pytest.fail("MYSQL_* not set in CI: the read golden would not run")
         pytest.skip("MYSQL_* not set; the golden fixture is unavailable")
-    if not os.environ.get("CONNECTION_STRINGS"):
-        pytest.skip("CONNECTION_STRINGS not set; the fixture sources are unavailable")
-    from dev_tools.fixtures import seed_graph_fixture
+    assert os.environ.get("CONNECTION_STRINGS"), (
+        "CONNECTION_STRINGS is not set, so the fixture sources cannot be read "
+        "and the read golden cannot run; see the Makefile's TEST_ENV"
+    )
+    from dev_tools.fixtures import binding, seed_graph_fixture
 
-    _seed()
-    try:
-        yield capture_dal_golden.capture_all()
-    finally:
-        seed_graph_fixture.reset_graph()
+    session = request.getfixturevalue("_graph_session") if graph_mode() else None
+    with binding.bound(session, "golden-reads"):
+        _seed()
+        try:
+            return capture_dal_golden.capture_all()
+        finally:
+            if not graph_mode():
+                seed_graph_fixture.reset_graph()
 
 
 def test_golden_file_exists() -> None:
@@ -169,6 +188,18 @@ def test_read_matches_golden(name: str, live) -> None:
         optional = OPTIONAL_KEYS[name]
         actual, expected = _without(actual, optional), _without(expected, optional)
     assert actual == expected, f"{name} diverged from its recorded output"
+
+
+#: The reads recorded on RonDB, each replayed and compared on both legs.
+RECORDED_READS = 122
+
+
+def test_every_recorded_read_ran(live: capture_dal_golden.Capture) -> None:
+    """A replay that captured fewer reads than were recorded, or raised on
+    one, fails here, whatever the parametrised comparisons say."""
+    assert len(GOLDEN["results"]) == RECORDED_READS
+    assert live.errors == {}, f"captures raised: {live.errors}"
+    assert len(live.results) == RECORDED_READS
 
 
 def test_no_uncaptured_reads(live) -> None:

@@ -31,6 +31,8 @@ import re
 from pathlib import Path
 from typing import Any, Callable
 
+from auto_ontology._dal_switch import graph_mode
+
 logger = logging.getLogger("dev_tools.fixtures.capture_dal_golden")
 
 GOLDEN_DIR = (
@@ -712,7 +714,11 @@ def capture_arg_reads(cap: Capture, ids: dict[str, Any]) -> None:
 
 
 def capture_all() -> Capture:
-    """Run every capture against the live graph. Used by the replay test too."""
+    """Run every capture against the live graph. Used by the replay test too.
+
+    With ``AUTO_ONTOLOGY_DAL=graph`` the caller binds the graph
+    (:func:`dev_tools.fixtures.binding.bound`).
+    """
     import importlib
 
     id_map = build_id_map()
@@ -751,6 +757,11 @@ def main() -> None:
         level=logging.INFO, format="%(levelname)s %(name)s: %(message)s"
     )
 
+    if graph_mode():
+        raise SystemExit(
+            "AUTO_ONTOLOGY_DAL=graph: the read golden is RonDB's recording, which "
+            "the graph leg replays (test_golden.py); capture with the variable unset"
+        )
     logger.info("capturing...")
     cap = capture_all()
 

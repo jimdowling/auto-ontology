@@ -17,8 +17,9 @@ import contextlib
 import difflib
 import hashlib
 import json
+import re
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any
 from unittest import mock
@@ -110,6 +111,24 @@ def _seams(clock: Clock) -> Iterator[None]:
         yield
 
 
+@contextlib.contextmanager
+def _observing() -> Iterator[None]:
+    """What an observation reads under: one RonDB transaction, or in graph
+    mode the bound candidate read only (:func:`dev_tools.fixtures.binding.reading`)."""
+    from auto_ontology._dal_switch import graph_mode
+
+    if graph_mode():
+        from dev_tools.fixtures import binding
+
+        with binding.reading():
+            yield
+        return
+    from auto_ontology.dal.session import write_transaction
+
+    with write_transaction():
+        yield
+
+
 def _delta(before: dict[str, dict[str, Any]], after: dict[str, dict[str, Any]]) -> Any:
     """What separates two ``{kind: {key: properties}}`` maps, by kind."""
     out: dict[str, Any] = {}
@@ -195,6 +214,7 @@ class Run:
         )
         self.context = scenario.Context()
         self.steps_run = 0
+        #: Steps declared to fail (:attr:`scenario.Step.fails`) that raised.
         self.errors_run = 0
         #: Un-normalised, per step, for diagnosis only.
         self.raw: list[dict[str, Any]] = []
@@ -203,10 +223,9 @@ class Run:
         self._raw_graph: dict[str, Any] = {}
 
     def _observe(self) -> tuple[dict[str, Any], dict[str, str], Graph]:
-        from auto_ontology.dal.session import write_transaction
-
-        # One connection for some hundreds of reads; nothing is written.
-        with write_transaction():
+        # One connection for some hundreds of reads on RonDB, a binding that
+        # refuses writes on relate.
+        with _observing():
             graph = read_graph()
             bound = self.binder.bind_new(graph.identities)
             state = {"graph": _plain(normalise_graph(graph, self.normaliser))}
@@ -289,7 +308,7 @@ class Run:
             }
             self._state = state
             self.steps_run += 1
-            self.errors_run += failure is not None
+            self.errors_run += failure is not None and step.fails
             self._keep_raw(step.name, failure or returned, bound, graph)
             yield _plain(record)
 
@@ -353,21 +372,111 @@ class Replay:
     """How a run of the scenario compared with a recorded oracle."""
 
     steps_run: int
+    #: Steps declared to fail that raised.
     errors_run: int
     #: The first step that differs, explained; ``None`` when every step matched.
     first_difference: str | None
+    #: The accepted differences the run met, by step name, in step order.
+    accepted_used: list[str] = field(default_factory=list)
 
 
-def replay(oracle: dict[str, Any]) -> Replay:
+#: The parts of a step's record an accepted difference may replace; the
+#: digest is rebuilt from them (:class:`_Rebuilt`).
+ACCEPTED_PARTS = ("outcome", "bound", "graph", "public")
+
+
+_HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+\d+(?:,\d+)? @@$")
+
+
+def _patched(old: list[str], hunks: list[str], what: str) -> list[str]:
+    """*old* with the zero-context hunks :func:`_public_delta` wrote applied.
+
+    Raises :class:`OracleError` when a hunk's removed lines are not *old*'s.
+    """
+    out: list[str] = []
+    position = 0
+    index = 0
+    while index < len(hunks):
+        found = _HUNK.match(hunks[index])
+        if found is None:
+            raise OracleError(f"{what}: {hunks[index]!r} is not a hunk header")
+        start, count = int(found.group(1)), int(found.group(2) or "1")
+        # A hunk that removes nothing inserts after line ``start``.
+        begin = start - 1 if count else start
+        out.extend(old[position:begin])
+        index += 1
+        removed: list[str] = []
+        while index < len(hunks) and not hunks[index].startswith("@@"):
+            line = hunks[index]
+            if line.startswith("-"):
+                removed.append(line[1:])
+            else:
+                out.append(line[1:])
+            index += 1
+        if removed != old[begin : begin + count]:
+            raise OracleError(f"{what}: a hunk removes lines the answer does not have")
+        position = begin + count
+    out.extend(old[position:])
+    return out
+
+
+class _Rebuilt:
+    """A state rebuilt from the oracle's initial state and step deltas, so
+    that a step whose record is an accepted difference has a digest, and so
+    has every step after it: the oracle keeps only the digests of its own
+    states."""
+
+    def __init__(self, initial: dict[str, Any]) -> None:
+        self.state = json.loads(json.dumps(initial))
+
+    def apply(self, record: dict[str, Any]) -> str:
+        """Apply *record*'s graph and public deltas; returns the new digest.
+
+        Raises :class:`OracleError` when a delta does not apply.
+        """
+        what = f"step {record['step']} {record['name']}"
+        for section in ("nodes", "links"):
+            kinds = self.state["graph"][section]
+            for kind, change in record["graph"][section].items():
+                found = kinds.setdefault(kind, {})
+                found.update(change.get("added", {}))
+                for key in change.get("removed", []):
+                    found.pop(key)
+                for key, names in change.get("changed", {}).items():
+                    for name, values in names.items():
+                        found[key][name] = values["to"]
+        public = self.state["public"]
+        for key, hunks in record["public"]["answers"].items():
+            old = dumps(public[key]).splitlines() if key in public else []
+            public[key] = json.loads(
+                "\n".join(_patched(old, hunks, f"{what} public {key}"))
+            )
+        for key in record["public"]["gone"]:
+            public.pop(key)
+        return _digest(self.state)
+
+
+def replay(
+    oracle: dict[str, Any], accepted: dict[str, dict[str, Any]] | None = None
+) -> Replay:
     """Run the scenario against the current store, stopping at the first step
     whose record is not the oracle's.
 
+    *accepted* maps a step's name to the parts of its record
+    (:data:`ACCEPTED_PARTS`) the store under test gives in place of the
+    oracle's, on purpose: those parts are expected instead, and the digests
+    of that step and of every later one are those of the state rebuilt with
+    them. Every other part, and every other step, is the oracle's.
+
     A broken oracle rule (an unbound id, a row out of order, a timestamp that
     neither clock explains, a step failing or passing against its declaration)
-    is that step's difference too.
+    is that step's difference too, as is an oracle whose deltas do not rebuild
+    its own digests.
     """
+    accepted = accepted or {}
     with scenario_run() as run:
         found: str | None = None
+        used: list[str] = []
         try:
             initial = run.seed()
             if initial != oracle["initial"]:
@@ -375,7 +484,22 @@ def replay(oracle: dict[str, Any]) -> Replay:
                     oracle["initial"], initial, "the fixture differs before any step"
                 )
             else:
-                for expected, actual in zip(oracle["steps"], run.play()):
+                rebuilt = _Rebuilt(oracle["initial"])
+                diverged = False
+                for recorded, actual in zip(oracle["steps"], run.play()):
+                    expected = recorded
+                    if recorded["name"] in accepted:
+                        used.append(recorded["name"])
+                        expected = {**recorded, **accepted[recorded["name"]]}
+                    digest = rebuilt.apply(expected)
+                    if not diverged and expected is recorded:
+                        if digest != recorded["digest"]:
+                            raise OracleError(
+                                f"step {recorded['step']} {recorded['name']}: the "
+                                "oracle's deltas do not rebuild its digest"
+                            )
+                    diverged = diverged or digest != recorded["digest"]
+                    expected = {**expected, "digest": digest}
                     if actual != expected:
                         found = difference(
                             expected,
@@ -385,7 +509,7 @@ def replay(oracle: dict[str, Any]) -> Replay:
                         break
         except OracleError as exc:
             found = str(exc)
-        return Replay(run.steps_run, run.errors_run, found)
+        return Replay(run.steps_run, run.errors_run, found, used)
 
 
 def record() -> tuple[dict[str, Any], list[dict[str, Any]]]:

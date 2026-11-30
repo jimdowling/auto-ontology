@@ -46,6 +46,17 @@ _INTEGRITY_REASONS = {
     3819: "check_violated",
 }
 
+#: relate's refusals of a schema constraint, as the same reasons: a uniqueness
+#: constraint or a node key that two nodes would share, and a node key or an
+#: existence constraint missing a property (relate 1.4.0's wording).
+_RELATE_CONSTRAINT = re.compile(
+    r"ConstraintValidationFailed: `[^`]+` (uniqueness|requires properties)"
+)
+_RELATE_REASONS = {
+    "uniqueness": "duplicate_key",
+    "requires properties": "missing_value",
+}
+
 
 class OracleError(AssertionError):
     """A rule of the oracle was broken while a result was being normalised."""
@@ -403,13 +414,22 @@ def make_normaliser(
     return Normaliser(binder, Timestamps(clock, literals))
 
 
+def _relate_reason(exc: BaseException) -> str | None:
+    """The store-neutral reason of a constraint relate refused, or ``None``
+    for an error a port raised itself, whose message is its own."""
+    found = _RELATE_CONSTRAINT.search(str(exc))
+    return None if found is None else _RELATE_REASONS[found.group(1)]
+
+
 def describe_error(exc: BaseException, binder: Binder) -> dict[str, Any]:
     """*exc* as the oracle records it: a type and a normalised message.
 
     A store error keeps the wrapper's class and a store-neutral reason, never
-    the driver's text, which names tables, constraints and key values. Any
-    other exception keeps its class name and its message with ids replaced.
+    the driver's text, which names tables, constraints and key values: on
+    relate, a constraint it refused (:data:`_RELATE_REASONS`). Any other
+    exception keeps its class name and its message with ids replaced.
     """
+    import relate
     from sqlalchemy.exc import DBAPIError
 
     if isinstance(exc, DBAPIError):
@@ -419,6 +439,10 @@ def describe_error(exc: BaseException, binder: Binder) -> dict[str, Any]:
             "type": type(exc).__name__,
             "reason": _INTEGRITY_REASONS.get(errno, f"store error {errno}"),
         }
+    if isinstance(exc, relate.IntegrityError):
+        reason = _relate_reason(exc)
+        if reason is not None:
+            return {"type": type(exc).__name__, "reason": reason}
     described: dict[str, Any] = {"type": type(exc).__name__}
     status = getattr(exc, "status_code", None)
     if isinstance(status, int):

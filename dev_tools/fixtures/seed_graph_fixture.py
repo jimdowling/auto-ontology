@@ -34,6 +34,8 @@ import logging
 import os
 from typing import Any
 
+from auto_ontology._dal_switch import graph_mode
+
 logger = logging.getLogger("dev_tools.fixtures.seed_graph_fixture")
 
 
@@ -462,6 +464,9 @@ def reset_graph() -> None:
     ``delete_all_data`` left them standing on both backends. The old
     ``MATCH (n) DETACH DELETE n`` swept them up incidentally, and a fixture
     built on top of leftover zones is not reproducible.
+
+    With ``AUTO_ONTOLOGY_DAL=graph`` the caller binds the graph
+    (:func:`dev_tools.fixtures.binding.bound`).
     """
     from auto_ontology.dal.reset import delete_all_data
     from auto_ontology.dal.zones import delete_zone, list_zones
@@ -482,6 +487,12 @@ def main() -> None:
         help="delete every node first (the fixture must be built from empty)",
     )
     args = parser.parse_args()
+    if graph_mode():
+        raise SystemExit(
+            "AUTO_ONTOLOGY_DAL=graph: the fixture is seeded on a test's candidate "
+            "of the graph, which nothing outlives (test_golden.py); seed RonDB "
+            "with the variable unset"
+        )
 
     logging.basicConfig(
         level=logging.INFO,
@@ -495,7 +506,9 @@ def main() -> None:
 def build(*, reset: bool) -> None:
     """Write the fixture into the selected store; ``reset`` empties it first.
 
-    The caller stubs the embed calls (see :func:`_stub_embedding`).
+    The caller stubs the embed calls (see :func:`_stub_embedding`), and with
+    ``AUTO_ONTOLOGY_DAL=graph`` binds the graph
+    (:func:`dev_tools.fixtures.binding.bound`).
     """
     if reset:
         reset_graph()

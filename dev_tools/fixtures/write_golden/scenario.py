@@ -19,6 +19,7 @@ script runs against any store.
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -59,6 +60,37 @@ LITERAL_TIMESTAMPS = (HISTORY_FIRST_RUN, HISTORY_SECOND_RUN)
 
 class ScenarioAbort(RuntimeError):
     """Raised by a step to fail a transaction from the outside."""
+
+
+def transaction() -> Callable[[], AbstractContextManager[None]]:
+    """The explicit transaction block of the store the DAL is on: RonDB's
+    ``write_transaction``, or ``graph_transaction`` with
+    ``AUTO_ONTOLOGY_DAL=graph``, where the RonDB one would bracket nothing the
+    graph writes."""
+    from auto_ontology._dal_switch import graph_mode
+
+    if graph_mode():
+        from auto_ontology.store.context import graph_transaction
+
+        return graph_transaction
+    from auto_ontology.dal.session import write_transaction
+
+    return write_transaction
+
+
+def integrity_error() -> type[Exception]:
+    """What the store raises for a duplicate key, which a route that tries a
+    write and goes on catches: SQLAlchemy's ``IntegrityError``, or relate's
+    with ``AUTO_ONTOLOGY_DAL=graph``."""
+    from auto_ontology._dal_switch import graph_mode
+
+    if graph_mode():
+        import relate
+
+        return relate.IntegrityError
+    from sqlalchemy.exc import IntegrityError
+
+    return IntegrityError
 
 
 class Context:
@@ -1465,11 +1497,10 @@ def _(c: Context) -> Any:
     # ``DELETE /tags/{id}/targets/column/{id}`` for the system tag: the route
     # detaches and realigns the attributes in one transaction.
     from auto_ontology.dal import pii, tags
-    from auto_ontology.dal.session import write_transaction
 
     column_id = c.column("pagila.public.staff.email")
     tag_id = c.tag("PII")
-    with write_transaction():
+    with transaction()():
         chips = c.call(tags.detach_tag, tag_id=tag_id, kind="column", item_id=column_id)
         c.call(pii.untag_attributes_of_column, column_id, tag_id)
     return chips
@@ -1522,7 +1553,6 @@ def _create_rule(
 ) -> Any:
     """``POST /rules``, as its route composes it: search, then one transaction."""
     from auto_ontology.dal import rules
-    from auto_ontology.dal.session import write_transaction
     from auto_ontology.server.rules import service
 
     filters = {"description": False, "synonyms": True}
@@ -1532,7 +1562,7 @@ def _create_rule(
         text_match_option="contains",
         filters=filters,
     )
-    with write_transaction():
+    with transaction()():
         rule_id = c.call(
             rules.create_rule,
             name=name,
@@ -2044,9 +2074,8 @@ def _(c: Context) -> Any:
 @step("transaction.failure_mid_block", fails=True)
 def _(c: Context) -> Any:
     from auto_ontology.dal import settings, tags, terms
-    from auto_ontology.dal.session import write_transaction
 
-    with c.call(write_transaction):
+    with c.call(transaction()):
         c.call(tags.create_tag, name="Half written", created_by="alice")
         c.call(settings.create_acronym, "HALF", "Never committed.")
         c.call(terms.update_term, c.term("Actor"), description="Never committed.")
@@ -2056,11 +2085,10 @@ def _(c: Context) -> Any:
 @step("transaction.nested_block_joins_the_outer")
 def _(c: Context) -> Any:
     from auto_ontology.dal import settings, tags
-    from auto_ontology.dal.session import write_transaction
 
-    with c.call(write_transaction):
+    with c.call(transaction()):
         tag = c.call(tags.create_tag, name="Outer", created_by="alice")
-        with c.call(write_transaction):
+        with c.call(transaction()):
             acronym = c.call(settings.create_acronym, "INNER", "From the inner block.")
     return {"tag": tag, "acronym": acronym}
 
@@ -2068,28 +2096,24 @@ def _(c: Context) -> Any:
 @step("transaction.failure_after_nested_block", fails=True)
 def _(c: Context) -> Any:
     from auto_ontology.dal import settings, tags
-    from auto_ontology.dal.session import write_transaction
 
-    with c.call(write_transaction):
+    with c.call(transaction()):
         c.call(tags.create_tag, name="Outer again", created_by="alice")
-        with c.call(write_transaction):
+        with c.call(transaction()):
             c.call(settings.create_acronym, "INNER2", "Leaves its block cleanly.")
         raise ScenarioAbort("stopped after the inner block ended")
 
 
 @step("transaction.caught_failure_then_commit")
 def _(c: Context) -> Any:
-    from sqlalchemy.exc import IntegrityError
-
     from auto_ontology.dal import settings, tags
-    from auto_ontology.dal.session import write_transaction
 
     refused = False
-    with c.call(write_transaction):
+    with c.call(transaction()):
         before = c.call(tags.create_tag, name="Before the failure", created_by="alice")
         try:
             c.call(settings.create_acronym, "ARPU", "Taken.")
-        except IntegrityError:
+        except integrity_error():
             refused = True
         after = c.call(settings.create_acronym, "AFTER", "After the failure.")
     # Both writes returned a row. Which of them the commit kept is the store's

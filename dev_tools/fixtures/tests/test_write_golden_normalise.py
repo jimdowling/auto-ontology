@@ -162,6 +162,41 @@ def test_a_store_error_keeps_its_kind_and_loses_the_driver_text() -> None:
     }
 
 
+@pytest.mark.parametrize(
+    ("message", "reason"),
+    [
+        (
+            "semantic error: ConstraintValidationFailed: `term_key` uniqueness",
+            "duplicate_key",
+        ),
+        (
+            "semantic error: ConstraintValidationFailed: `zone_name` requires properties",
+            "missing_value",
+        ),
+    ],
+)
+def test_a_constraint_relate_refused_is_the_same_store_error(
+    message: str, reason: str
+) -> None:
+    import relate
+
+    assert describe_error(relate.IntegrityError(message), Binder()) == {
+        "type": "IntegrityError",
+        "reason": reason,
+    }
+
+
+def test_an_integrity_error_a_port_raised_keeps_its_message() -> None:
+    import relate
+
+    binder = Binder()
+    binder.bind_new([("Term", "Film", A)])
+    assert describe_error(relate.IntegrityError(f"no Term {A!r}"), binder) == {
+        "type": "IntegrityError",
+        "message": "no Term '<Term:Film#1>'",
+    }
+
+
 def test_a_domain_error_keeps_its_message_with_ids_replaced() -> None:
     binder = Binder()
     binder.bind_new([("Term", "Film", A)])

@@ -19,6 +19,7 @@ from auto_ontology.utils.llm_invoke import (
     _structured_output_kwargs,
     _system_messages_first,
 )
+from auto_ontology.utils.tests.llm_roles import failing_fast_role
 
 
 @pytest.fixture(autouse=True)
@@ -370,6 +371,17 @@ def test_structured_nr_uses_reasoning_when_non_reasoning_client_is_unavailable(
 
     assert llm_invoke.safe_invoke_structured_nr([], _Schema) == "ok"
     assert calls == [reasoning]
+
+
+def test_structured_nr_caps_the_non_reasoning_call_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    roles = failing_fast_role(monkeypatch, {"_SystemCheckModel": {"answer": "ok"}})
+
+    result = llm_invoke.safe_invoke_structured_nr([], _SystemCheckModel, max_tokens=300)
+
+    assert result == _SystemCheckModel(answer="ok")
+    assert roles.built == [("NON_REASONING", 300), ("REASONING", 8192)]
 
 
 def test_structured_nr_returns_none_when_neither_client_is_available(

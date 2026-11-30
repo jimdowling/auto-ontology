@@ -19,10 +19,7 @@ from auto_ontology.semantic.date_format import is_date_type
 from auto_ontology.semantic.models import ColumnAttributeSpec, ColumnDescriptionResult
 from auto_ontology.vectors import bound as bound_vectors
 from auto_ontology.vectors import render
-from auto_ontology.utils.llm_invoke import (
-    get_llm_client,
-    invoke_with_structured_output,
-)
+from auto_ontology.utils.llm_invoke import safe_invoke_structured_nr
 
 logger = logging.getLogger(__name__)
 
@@ -140,8 +137,7 @@ def describe_columns(
     Returns a ``{column_name: description}`` map; empty when the call fails.
     """
     try:
-        result = invoke_with_structured_output(
-            get_llm_client(temperature=0.0),
+        result = safe_invoke_structured_nr(
             [
                 SystemMessage(content=system_prompt),
                 HumanMessage(content=prompt),

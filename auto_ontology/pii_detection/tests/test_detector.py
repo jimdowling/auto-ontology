@@ -14,6 +14,8 @@ from auto_ontology.pii_detection import (
 )
 from auto_ontology.pii_detection import detector as detector_module
 from auto_ontology.pii_detection.rules import evaluate_rules
+from auto_ontology.utils import llm_invoke
+from auto_ontology.utils.tests.llm_roles import failing_fast_role
 
 
 class StubBackend:
@@ -382,3 +384,34 @@ def test_llm_uncertainty_is_conservatively_treated_as_pii(
     assert decision.status is PiiStatus.PII
     assert decision.confidence == 1.0
     assert decision.should_auto_tag()
+
+
+_NOT_PII = {"_PiiResponse": {"status": "not_pii", "confidence": 0.9}}
+
+
+def test_llm_classifier_asks_the_fast_role_then_the_strong_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    roles = failing_fast_role(monkeypatch, _NOT_PII)
+
+    decision = LlmPiiClassifier().classify(ColumnInput(column_name="reference"))
+
+    assert decision.status is PiiStatus.NOT_PII
+    assert roles.asked == [
+        ("NON_REASONING", "_PiiResponse"),
+        ("REASONING", "_PiiResponse"),
+    ]
+    assert roles.built[0] == ("NON_REASONING", 300)
+
+
+def test_llm_classifier_uses_the_strong_role_when_the_fast_one_cannot_be_built(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    roles = failing_fast_role(monkeypatch, _NOT_PII)
+    monkeypatch.setattr(llm_invoke, "_NON_REASONING_API_KEY", "")
+
+    decision = LlmPiiClassifier().classify(ColumnInput(column_name="reference"))
+
+    assert decision.status is PiiStatus.NOT_PII
+    assert roles.asked == [("REASONING", "_PiiResponse")]
+    assert roles.built == [("REASONING", 300)]

@@ -20,6 +20,7 @@ from auto_ontology.pii_detection.models import ColumnInput, PiiDecision, PiiStat
 from auto_ontology.pii_detection.rules import evaluate_rules
 from auto_ontology.utils.llm_invoke import (
     get_llm_client,
+    get_non_reasoning_llm_client,
     invoke_with_structured_output,
 )
 
@@ -77,7 +78,17 @@ class LlmPiiClassifier:
         if self._llm is None:
             with self._llm_lock:
                 if self._llm is None:
-                    self._llm = get_llm_client(temperature=0.0, max_tokens=300)
+                    try:
+                        self._llm = get_non_reasoning_llm_client(
+                            temperature=0.0, max_tokens=300
+                        )
+                    except Exception:
+                        logger.warning(
+                            "Non-reasoning LLM unavailable for PII detection; "
+                            "using the reasoning LLM",
+                            exc_info=True,
+                        )
+                        self._llm = get_llm_client(temperature=0.0, max_tokens=300)
         return self._llm
 
     def classify(self, column: ColumnInput) -> PiiDecision:

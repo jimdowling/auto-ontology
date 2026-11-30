@@ -14,10 +14,7 @@ from langchain_core.messages import HumanMessage, SystemMessage
 
 from auto_ontology.semantic.deterministic import _is_word_char, to_term_name
 from auto_ontology.semantic.domain import DomainSummary
-from auto_ontology.utils.llm_invoke import (
-    get_llm_client,
-    invoke_with_structured_output,
-)
+from auto_ontology.utils.llm_invoke import safe_invoke_structured_nr
 from pydantic import BaseModel, ConfigDict, Field
 
 from auto_ontology.semantic.models import (
@@ -236,13 +233,13 @@ def _extract_synonyms(description: str) -> list[str]:
     """Dedicated LLM call to extract alternate names from a table description."""
     if not description:
         return []
-    result = invoke_with_structured_output(
-        get_llm_client(temperature=0.0, max_tokens=1024),
+    result = safe_invoke_structured_nr(
         [
             SystemMessage(content=_SYNONYM_SYSTEM),
             HumanMessage(content=f"Description: {description}"),
         ],
         _SynonymExtractionModel,
+        max_tokens=1024,
     )
     if result is None:
         return []
@@ -276,10 +273,10 @@ def extract_term(
         f"{spec_lines}\n"
         f"{domain_block}"
     )
-    result = invoke_with_structured_output(
-        get_llm_client(temperature=0.0, max_tokens=4096),
+    result = safe_invoke_structured_nr(
         [SystemMessage(content=_SYSTEM), HumanMessage(content=prompt)],
         RawTableTermsResult,
+        max_tokens=4096,
     )
     if result is None:
         return _fallback_result(table, specs, "the model returned no structured result")

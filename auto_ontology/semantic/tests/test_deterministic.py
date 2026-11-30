@@ -13,12 +13,14 @@ from unittest.mock import patch
 
 from auto_ontology.semantic.deterministic import (
     column_attribute_specs,
+    describe_columns,
     fill_missing_column_descriptions,
     fk_source_columns,
     fk_target_table_names,
     lacks_description,
     to_term_name,
 )
+from auto_ontology.utils.tests.llm_roles import failing_fast_role
 
 _MODULE = "auto_ontology.semantic.deterministic"
 
@@ -154,3 +156,26 @@ def test_fk_targets_deduped() -> None:
         {"target_table": "products"},
     ]
     assert fk_target_table_names(fks) == ["customers", "products"]
+
+
+def test_column_descriptions_ask_the_fast_role_then_the_strong_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    roles = failing_fast_role(
+        monkeypatch,
+        {
+            "ColumnDescriptionResult": {
+                "descriptions": [
+                    {"column_name": "amount", "description": "Order total."}
+                ]
+            }
+        },
+    )
+
+    described = describe_columns("system", "Columns:\n  - amount (numeric)", ["amount"])
+
+    assert described == {"amount": "Order total."}
+    assert roles.asked == [
+        ("NON_REASONING", "ColumnDescriptionResult"),
+        ("REASONING", "ColumnDescriptionResult"),
+    ]

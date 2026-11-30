@@ -16,6 +16,7 @@ from auto_ontology.semantic.models import (
 )
 from auto_ontology.semantic import term_extractor
 from auto_ontology.semantic.term_extractor import _sanitize_result
+from auto_ontology.utils.tests.llm_roles import failing_fast_role
 
 
 def test_sanitize_uses_llm_display_names() -> None:
@@ -130,9 +131,8 @@ def _specs() -> list[ColumnAttributeSpec]:
 
 
 def test_a_failed_model_call_yields_a_placeholder_that_says_why(monkeypatch) -> None:
-    monkeypatch.setattr(term_extractor, "get_llm_client", lambda **_: object())
     monkeypatch.setattr(
-        term_extractor, "invoke_with_structured_output", lambda *a, **k: None
+        term_extractor, "safe_invoke_structured_nr", lambda *a, **k: None
     )
 
     result = term_extractor.extract_term({"name": "ibp_location_product"}, {}, _specs())
@@ -175,3 +175,43 @@ def test_a_real_proposal_is_not_marked_as_a_placeholder() -> None:
     )
 
     assert result.fallback_reason is None
+
+
+def test_terms_and_synonyms_ask_the_fast_role_then_the_strong_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    roles = failing_fast_role(
+        monkeypatch,
+        {
+            "RawTableTermsResult": {
+                "terms": [
+                    {
+                        "name": "Location Product",
+                        "attributes": [
+                            {"source_column": "ddlotsize", "display_name": "Lot Size"}
+                        ],
+                    }
+                ]
+            },
+            "_SynonymExtractionModel": {"synonyms": ["ILP"]},
+        },
+    )
+
+    result = term_extractor.extract_term(
+        {"name": "ibp_location_product", "description": "Location products (ILP)"},
+        {},
+        _specs(),
+    )
+
+    assert result.fallback_reason is None
+    assert result.terms[0].synonyms == ["ILP"]
+    assert roles.asked == [
+        ("NON_REASONING", "RawTableTermsResult"),
+        ("REASONING", "RawTableTermsResult"),
+        ("NON_REASONING", "_SynonymExtractionModel"),
+        ("REASONING", "_SynonymExtractionModel"),
+    ]
+    assert [built for built in roles.built if built[0] == "NON_REASONING"] == [
+        ("NON_REASONING", 4096),
+        ("NON_REASONING", 1024),
+    ]

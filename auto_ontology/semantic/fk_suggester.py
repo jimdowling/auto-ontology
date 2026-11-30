@@ -12,10 +12,7 @@ from typing import Any
 from langchain_core.messages import HumanMessage, SystemMessage
 
 from auto_ontology.semantic.deterministic import fk_source_columns
-from auto_ontology.utils.llm_invoke import (
-    get_llm_client,
-    invoke_with_structured_output,
-)
+from auto_ontology.utils.llm_invoke import safe_invoke_structured_nr
 from auto_ontology.utils.sample_values import stringify_sample_values
 from auto_ontology.semantic.models import (
     FkAndPkResult,
@@ -180,8 +177,7 @@ def suggest_potential_foreign_keys(
         f"Candidate columns:\n{candidate_lines}\n"
     )
 
-    result = invoke_with_structured_output(
-        get_llm_client(temperature=0.0),
+    result = safe_invoke_structured_nr(
         [SystemMessage(content=_SYSTEM), HumanMessage(content=prompt)],
         FkAndPkResult,
     )

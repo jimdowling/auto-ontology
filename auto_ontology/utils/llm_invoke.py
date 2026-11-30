@@ -754,14 +754,18 @@ def safe_invoke_text_nr(prompt: str) -> str:
 def safe_invoke_structured_nr(
     messages: list[BaseMessage],
     schema: Type[T],
+    *,
+    max_tokens: int = 8192,
 ) -> T | None:
     """Structured call on the non-reasoning LLM.
 
     ``invoke_with_structured_output`` retries, then falls back to the reasoning
     model for that single call. Returns ``None`` when both models fail.
+    *max_tokens* caps the non-reasoning call only; the fallback keeps the
+    reasoning client's default.
     """
     try:
-        client = get_non_reasoning_llm_client()
+        client = get_non_reasoning_llm_client(max_tokens=max_tokens)
     except Exception as exc:
         schema_name = getattr(schema, "__name__", str(schema))
         _log_non_reasoning_fallback(exc, schema_name)

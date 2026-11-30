@@ -55,7 +55,12 @@ from auto_ontology.ingestion_service.pii import run_pii_propagation
 from auto_ontology.ingestion_service.rules import replay_rules
 from auto_ontology.jobs import embed
 from auto_ontology.jobs.resolve import run_after_compile as resolve_entities
-from auto_ontology.jobs.runtime import UNPUBLISHED, Run, pipeline
+from auto_ontology.jobs.runtime import (
+    JOB_LEASE_WAIT_SECONDS,
+    UNPUBLISHED,
+    Run,
+    pipeline,
+)
 from auto_ontology.semantic.compile import run_semantic_compilation
 from auto_ontology.semantic.entity_columns import (
     ProposalReport,
@@ -182,7 +187,7 @@ def main(argv: list[str]) -> int:
         help="publish the suggested questions again, without compiling",
     )
     args = parser.parse_args(argv)
-    with pipeline("compile") as run:
+    with pipeline("compile", JOB_LEASE_WAIT_SECONDS) as run:
         if args.publish_only:
             publish_compiled(suggested_databases(), suggester=Suggester(generate=False))
             succeeded = True

@@ -19,7 +19,7 @@ import argparse
 import logging
 
 from auto_ontology.dal.datasources import fetch_databases
-from auto_ontology.jobs.runtime import pipeline
+from auto_ontology.jobs.runtime import JOB_LEASE_WAIT_SECONDS, pipeline
 from auto_ontology.vectors import bound as bound_vectors
 
 logger = logging.getLogger(__name__)
@@ -34,7 +34,7 @@ def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="embed")
     parser.add_argument("--database", help="reconcile only this database")
     args = parser.parse_args(argv)
-    with pipeline("embed") as run:
+    with pipeline("embed", JOB_LEASE_WAIT_SECONDS) as run:
         if args.database:
             found = bound_vectors.refresh_database(args.database)
         else:

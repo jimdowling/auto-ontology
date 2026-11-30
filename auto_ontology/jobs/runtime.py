@@ -234,6 +234,12 @@ class JobVectors(LocalVectors):
         )
 
 
+#: How long a job waits for the lease another job holds before it gives up.
+#: Jobs start each other (ingest starts compile, a certification starts
+#: resolve), so a job started while another runs waits for it to end.
+JOB_LEASE_WAIT_SECONDS = 900
+
+
 @contextmanager
 def pipeline_writer(kind: str, wait_seconds: float = 0) -> Iterator[Writer]:
     """Hold the pipeline lease and a candidate of the system's graph

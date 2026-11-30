@@ -160,3 +160,22 @@ def test_a_pass_records_each_databases_tables_at_most_every_few_seconds(
         ("run", "tagging", None, None),
         ("run", "proposing entity columns", None, None),
     ]
+
+
+def test_a_compile_waits_for_the_lease_another_job_holds(
+    calls: list[object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A certification starts resolve, and ingest starts compile: a compile
+    started while another job runs waits for it instead of failing."""
+    waited: list[float] = []
+
+    def pipeline(kind: str, wait_seconds: float = 0) -> contextlib.nullcontext:
+        waited.append(wait_seconds)
+        return contextlib.nullcontext(UNPUBLISHED)
+
+    monkeypatch.setattr(compile_job, "pipeline", pipeline)
+
+    compile_job.main([])
+
+    assert waited == [compile_job.JOB_LEASE_WAIT_SECONDS]
+    assert compile_job.JOB_LEASE_WAIT_SECONDS > 0

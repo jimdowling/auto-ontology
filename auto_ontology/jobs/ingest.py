@@ -31,7 +31,12 @@ from __future__ import annotations
 import argparse
 import logging
 
-from auto_ontology.jobs.runtime import UNPUBLISHED, Run, pipeline
+from auto_ontology.jobs.runtime import (
+    JOB_LEASE_WAIT_SECONDS,
+    UNPUBLISHED,
+    Run,
+    pipeline,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -110,7 +115,7 @@ def main(argv: list[str]) -> int:
     from auto_ontology.store import provenance
     from auto_ontology.store.provenance import Source
 
-    with pipeline("ingest") as run:
+    with pipeline("ingest", JOB_LEASE_WAIT_SECONDS) as run:
         _remove_pending(run)
         config = load()
         seed_from_config(config)

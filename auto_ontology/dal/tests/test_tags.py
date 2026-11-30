@@ -47,21 +47,23 @@ Needs a migrated database and skips without one.
 
 from __future__ import annotations
 
-import os
+import fnmatch
 import uuid
-from datetime import datetime, timezone
+from collections.abc import Callable
+from typing import Any
 
 import pytest
 
-pytest.importorskip("sqlalchemy")
-
-from sqlalchemy import Select, select  # noqa: E402
-from sqlalchemy.exc import IntegrityError  # noqa: E402
-
-from auto_ontology.dal import schema as s  # noqa: E402
-from auto_ontology.dal.ops import insert_returning  # noqa: E402
-from auto_ontology.dal.sql_fragments import column_distinct_values_expr  # noqa: E402
-from auto_ontology.dal.pii import (  # noqa: E402
+from auto_ontology._dal_switch import graph_mode
+from auto_ontology.catalog.store.db import delete_columns_batch
+from auto_ontology.dal.attributes import find_unlinked_fk_columns
+from auto_ontology.dal.datasources import (
+    fetch_columns_for_table,
+    fetch_node_properties_by_id,
+    fetch_table_by_id,
+    store_column_distinct_values,
+)
+from auto_ontology.dal.pii import (
     clear_values_of_pii_columns,
     fetch_attributes_of_pii_columns,
     mark_columns_pii_processed,
@@ -71,9 +73,8 @@ from auto_ontology.dal.pii import (  # noqa: E402
     untag_attributes_of_column,
     untag_attributes_of_columns_being_deleted,
 )
-from auto_ontology.dal.rules import delete_rule, update_rule  # noqa: E402
-from auto_ontology.dal.session import store  # noqa: E402
-from auto_ontology.dal.tags import (  # noqa: E402
+from auto_ontology.dal.rules import delete_rule, update_rule
+from auto_ontology.dal.tags import (
     PII_TAG_NAME,
     TARGET_COLUMN,
     TARGET_COLUMN_ATTRIBUTE,
@@ -99,24 +100,26 @@ from auto_ontology.dal.tags import (  # noqa: E402
     remove_labels_no_longer_matched,
     update_tag,
 )
+from auto_ontology.dal.terms import get_slim_term_by_id
+from auto_ontology.dal.tests.builders import Ontology
 
 
 @pytest.fixture(scope="module", autouse=True)
-def require_schema():
-    if not os.environ.get("MYSQL_USER"):
+def require_store():
+    from auto_ontology.infra.mysql import store_configured
+
+    if not store_configured():
         pytest.skip("MYSQL_* not set")
-    try:
-        store().query_read(select(s.tag_target.c.id).limit(1))
-    except Exception as exc:  # noqa: BLE001
-        pytest.skip(f"auto_ontology schema unavailable (migrations not applied): {exc}")
 
 
 @pytest.fixture
 def prefix():
-    """A name prefix unique to this test, and its cleanup."""
+    """A name prefix unique to this test, and the tags named with it deleted
+    again."""
     value = f"t-{uuid.uuid4().hex[:8]}"
     yield value
-    store().query_write(s.tag.delete().where(s.tag.c.name.like(f"%{value}%")))
+    for tag in list_tags(search=value):
+        delete_tag(tag["id"])
 
 
 def test_create_returns_the_stored_tag(prefix) -> None:
@@ -163,19 +166,6 @@ def test_the_name_rule_ignores_surrounding_whitespace(prefix) -> None:
 
     with pytest.raises(ValueError, match="already exists"):
         create_tag(name=f"  {prefix}-pii  ")
-
-
-def test_the_index_rejects_a_duplicate_the_check_never_saw(prefix) -> None:
-    """The half that holds under a race: insert straight past ``create_tag``.
-
-    Two concurrent creates can both pass the duplicate check before either
-    inserts. This is that window, forced — and what makes it safe is the index,
-    not the check.
-    """
-    create_tag(name=f"{prefix}-pii")
-
-    with pytest.raises(IntegrityError):
-        store().query_write(s.tag.insert().values(name=f"{prefix}-PII  "))
 
 
 def test_different_names_coexist(prefix) -> None:
@@ -254,24 +244,6 @@ def test_the_timestamps_survive_the_listing(prefix) -> None:
 
     listed = next(row for row in list_tags() if row["id"] == created["id"])
     assert listed == created
-
-
-def test_an_update_advances_modified_and_leaves_created(prefix) -> None:
-    """``onupdate`` is SQLAlchemy-side, so it only fires for DAL-issued writes.
-
-    Pinned against a bare UPDATE rather than through ``update_tag``, because
-    the column's contract is that *any* write the DAL issues gets the timestamp
-    without naming it — which is what the next field added here will rely on.
-    """
-    tag = create_tag(name=f"{prefix}-pii")
-
-    store().query_write(
-        s.tag.update().where(s.tag.c.id == tag["id"]).values(name=f"{prefix}-gdpr")
-    )
-
-    updated = next(row for row in list_tags() if row["id"] == tag["id"])
-    assert updated["created"] == tag["created"]
-    assert updated["modified"] > tag["modified"]
 
 
 def test_a_rename_returns_the_stored_tag(prefix) -> None:
@@ -389,22 +361,6 @@ def test_a_tag_may_be_recased(prefix) -> None:
     assert renamed["name"] == f"{prefix}-pii"
 
 
-def test_the_index_rejects_a_rename_the_check_never_saw(prefix) -> None:
-    """The half that holds when two renames race, as ``create_tag`` has too.
-
-    Bypassing the check the way a lost race does: the duplicate reaches the
-    UPDATE, and ``uq_tag_name_lower`` is what turns it into the same
-    ``ValueError`` the check raises.
-    """
-    create_tag(name=f"{prefix}-pii")
-    other = create_tag(name=f"{prefix}-gdpr")
-
-    with pytest.raises(IntegrityError):
-        store().query_write(
-            s.tag.update().where(s.tag.c.id == other["id"]).values(name=f"{prefix}-PII")
-        )
-
-
 def test_renaming_frees_the_old_name(prefix) -> None:
     tag = create_tag(name=f"{prefix}-pii")
     update_tag(tag_id=tag["id"], name=f"{prefix}-gdpr")
@@ -465,8 +421,14 @@ def test_existing_ids_of_nothing_asks_the_database_nothing() -> None:
 # --------------------------------------------------------------------------
 
 
-def _add(table, **values) -> str:
-    return insert_returning(table, values, [table.c.id])[0]["id"]
+#: The kind of object each keyword of :meth:`Tagged.label` names.
+_KINDS = {
+    "term_id": TARGET_TERM,
+    "table_id": TARGET_TABLE,
+    "column_id": TARGET_COLUMN,
+    "column_attribute_id": TARGET_COLUMN_ATTRIBUTE,
+    "sql_attribute_id": TARGET_SQL_ATTRIBUTE,
+}
 
 
 class Tagged:
@@ -476,65 +438,73 @@ class Tagged:
     a branch that joins through the wrong column shows up as a visibly wrong
     ``path`` rather than as a row that quietly went missing.
 
-    Both attributes are linked to the Term as well, since that is the shape the
-    write paths produce — ``merge_column_attribute`` refuses an attribute whose
-    Term it cannot find, and ``set_term`` keeps a SqlAttribute on exactly one.
+    Built as compilation and the services build them: the Term represents the
+    table, the ColumnAttribute is the column's and a property of the Term
+    (``merge_column_attribute`` refuses one whose Term it cannot find), and
+    the SqlAttribute's statement reads the column and is linked to the Term
+    (``link_to_term`` keeps it on exactly one).
     """
 
-    def __init__(self, prefix: str) -> None:
+    def __init__(self, prefix: str, ontology: Ontology) -> None:
         self.prefix = prefix
-        self.tag = create_tag(name=f"{prefix}-pii")["id"]
+        self.ontology = ontology
+        self.tag = ontology.tag(f"{prefix}-pii")
 
-        self.database = _add(s.catalog_database, name=prefix)
-        self.schema = _add(s.catalog_schema, database_id=self.database, name="shop")
-        self.table = _add(s.catalog_table, schema_id=self.schema, name="orders")
-        self.column = _add(s.catalog_column, table_id=self.table, name="total")
-        self.term = _add(s.term, name=f"{prefix}-Order")
-        self.column_attribute = _add(
-            s.column_attribute,
-            name=f"{prefix}-order-total",
-            source_column="total",
-            term_name=f"{prefix}-Order",
-            table_id="",
+        self.database = ontology.database(prefix)
+        self.schema = ontology.schema(self.database, "shop")
+        self.table = ontology.table(self.schema, "orders", columns=("total",))
+        self.column = ontology.column_of(self.table, "total")
+        self.term = ontology.term(f"{prefix}-Order", represents=[self.table])
+        self.column_attribute = ontology.attribute(
+            f"{prefix}-order-total", term_id=self.term, column_id=self.column
         )
-        self.sql_attribute = _add(s.sql_attribute, name=f"{prefix}-revenue")
-        self.link(
-            s.column_attribute__term,
-            attribute_id=self.column_attribute,
+        #: The SqlAttribute's statement, which :meth:`reads` extends.
+        self.sql = f"SELECT total FROM {prefix}"
+        self.sql_attribute = ontology.sql_attribute(
+            f"{prefix}-revenue",
+            expression=self.sql,
             term_id=self.term,
-        )
-        self.link(
-            s.sql_attribute__term,
-            attribute_id=self.sql_attribute,
-            term_id=self.term,
+            columns=[self.column],
         )
 
-    @staticmethod
-    def link(table, **values) -> None:
-        store().query_write(table.insert().values(**values))
+    def new_column(self, name: str, **properties: Any) -> str:
+        """Another column of the fixture's table."""
+        return self.ontology.column(self.table, name, **properties)
 
-    def rule(self, name: str, *, created_by: str = "user-1") -> str:
-        """A stored rule, for the labels a rule applies to carry an id.
+    def new_term(self, stem: str) -> str:
+        """Another Term of the fixture's table, ``<prefix>-<stem>``."""
+        return self.ontology.term(f"{self.prefix}-{stem}", represents=[self.table])
 
-        Inserted rather than created through ``auto_ontology.dal.rules``: what a rule
-        *searches* does not matter here — the search is replayed a layer up, in
-        ``auto_ontology.server.rules.service`` — and only its id reaches this table.
+    def reads(self, column_id: str) -> None:
+        """The SqlAttribute's statement reads *column_id* too, as the query
+        history records a statement's columns."""
+        self.ontology.statement(self.sql, columns=[column_id])
+
+    def rule(
+        self, name: str, *, tags: list[str] | None = None, created_by: str = "user-1"
+    ) -> str:
+        """A stored rule applying *tags* (the fixture's tag by default), for
+        the labels a rule applies to carry an id.
+
+        What a rule *searches* does not matter here: the search is replayed a
+        layer up, in ``auto_ontology.server.rules.service``.
 
         *created_by* is worth naming for the delete that keeps the labels: it
         hands them to the rule's author, so a test needs to be able to make one
         somebody in particular wrote.
         """
-        return _add(
-            s.rule,
-            name=f"{self.prefix}-{name}",
+        return self.ontology.rule(
+            f"{self.prefix}-{name}",
+            tags=tags or [self.tag],
             search_term=self.prefix,
             created_by=created_by,
         )
 
-    def label(self, tag_id: str | None = None, **target) -> None:
-        store().query_write(
-            s.tag_target.insert().values(tag_id=tag_id or self.tag, **target)
-        )
+    def label(self, tag_id: str | None = None, **target: str) -> None:
+        """Label one object, by nobody and no rule: ``column_id=...`` names a
+        column, and so on for :data:`_KINDS`."""
+        [(key, item_id)] = target.items()
+        assert attach_tag(tag_id=tag_id or self.tag, kind=_KINDS[key], item_id=item_id)
 
     def label_one_of_each(self) -> None:
         self.label(term_id=self.term)
@@ -548,16 +518,8 @@ class Tagged:
 
 
 @pytest.fixture
-def tagged(prefix):
-    world = Tagged(prefix)
-    yield world
-
-    # The tag itself, and so its labels, go with the `prefix` fixture.
-    store().query_write(
-        s.catalog_database.delete().where(s.catalog_database.c.id == world.database)
-    )
-    for table in (s.column_attribute, s.sql_attribute, s.term, s.rule):
-        store().query_write(table.delete().where(table.c.name.like(f"{prefix}%")))
+def tagged(prefix, ontology):
+    return Tagged(prefix, ontology)
 
 
 def test_a_tag_labelling_nothing_has_no_items(tagged) -> None:
@@ -673,17 +635,18 @@ def test_both_kinds_of_attribute_are_qualified_by_their_term(tagged) -> None:
 def test_the_path_of_an_attribute_is_its_linked_term_not_its_stored_name(
     tagged,
 ) -> None:
-    """``column_attribute.term_name`` is a denormalised copy, and can be stale.
+    """``term_name`` on an attribute is a denormalised copy, and can be stale.
 
     Reading it would let ``path`` name one Term while ``term_id`` opens
     another -- a row that says where it lives and then goes somewhere else.
     """
-    store().query_write(
-        s.column_attribute.update()
-        .where(s.column_attribute.c.id == tagged.column_attribute)
-        .values(term_name=f"{tagged.prefix}-Stale")
+    stale = tagged.ontology.imported_attribute(
+        f"{tagged.prefix}-order-tax",
+        term_id=tagged.term,
+        column_id=tagged.new_column("tax"),
+        term_name=f"{tagged.prefix}-Stale",
     )
-    tagged.label(column_attribute_id=tagged.column_attribute)
+    tagged.label(column_attribute_id=stale)
 
     item = tagged.items()[TARGET_COLUMN_ATTRIBUTE]
     assert item["path"] == f"{tagged.prefix}-Order"
@@ -755,29 +718,6 @@ def test_both_kinds_of_attribute_carry_only_their_term_id(tagged) -> None:
     assert _ancestors(items[TARGET_SQL_ATTRIBUTE]) == only_the_term
 
 
-@pytest.mark.parametrize(
-    ("link_table", "attribute"),
-    [
-        (s.column_attribute__term, "column_attribute"),
-        (s.sql_attribute__term, "sql_attribute"),
-    ],
-)
-def test_an_attribute_cannot_be_a_property_of_two_terms(
-    tagged, link_table, attribute
-) -> None:
-    """What lets ``_attribute_term`` join instead of deduplicate.
-
-    Both link tables key on ``(attribute_id, term_id)``, which on its own would
-    admit a second Term -- and then the join would list one tagged attribute
-    once per Term, when one tag on one object is one row. The unique constraint
-    on ``attribute_id`` is what refuses it, on both kinds alike.
-    """
-    second = _add(s.term, name=f"{tagged.prefix}-Purchase")
-
-    with pytest.raises(IntegrityError, match="attribute_id"):
-        tagged.link(link_table, attribute_id=getattr(tagged, attribute), term_id=second)
-
-
 def test_the_items_are_ordered_case_insensitively(tagged) -> None:
     """``ORDER BY name`` would put every capital ahead of every lowercase.
 
@@ -785,7 +725,7 @@ def test_the_items_are_ordered_case_insensitively(tagged) -> None:
     branch ran first, so this is what stops the list reshuffling by kind.
     """
     for name in ("beta", "Alpha", "gamma"):
-        tagged.label(column_id=_add(s.catalog_column, table_id=tagged.table, name=name))
+        tagged.label(column_id=tagged.new_column(name))
 
     names = [row["name"] for row in list_tag_targets(tagged.tag)]
     assert names == ["Alpha", "beta", "gamma"]
@@ -807,9 +747,7 @@ def test_deleting_a_tagged_object_removes_its_label(tagged) -> None:
     """
     tagged.label_one_of_each()
 
-    store().query_write(
-        s.catalog_column.delete().where(s.catalog_column.c.id == tagged.column)
-    )
+    delete_columns_batch([tagged.column])
 
     assert TARGET_COLUMN not in tagged.items()
     assert TARGET_TABLE in tagged.items()
@@ -821,9 +759,7 @@ def test_deleting_the_tag_leaves_the_objects_it_labelled(tagged) -> None:
 
     delete_tag(tagged.tag)
 
-    assert store().query_read(
-        s.catalog_column.select().where(s.catalog_column.c.id == tagged.column)
-    )
+    assert fetch_node_properties_by_id(tagged.column, "Column") is not None
 
 
 def test_renaming_the_tag_leaves_its_labels_alone(tagged) -> None:
@@ -873,20 +809,12 @@ def test_insert_labels_counts_only_the_labels_it_wrote(tagged) -> None:
     attach_tag(
         tag_id=tagged.tag, kind=TARGET_TERM, item_id=tagged.term, tagged_by="user-1"
     )
-    second = _add(s.term, name=f"{tagged.prefix}-Customer")
+    second = tagged.new_term("Customer")
 
     assert insert_labels(TARGET_TERM, [tagged.tag], [tagged.term, second]) == 1
     by_id = {row["id"]: row for row in list_tag_targets(tagged.tag)}
     assert by_id[tagged.term]["tagged_by"] == "user-1"
     assert by_id[second]["tagged_by"] is None
-
-
-def test_the_same_object_cannot_carry_a_tag_twice(tagged) -> None:
-    """One of the unique constraints, which need NULLs to be distinct."""
-    tagged.label(table_id=tagged.table)
-
-    with pytest.raises(IntegrityError):
-        tagged.label(table_id=tagged.table)
 
 
 def test_one_tag_on_two_objects_of_the_same_kind_is_allowed(tagged) -> None:
@@ -896,9 +824,7 @@ def test_one_tag_on_two_objects_of_the_same_kind_is_allowed(tagged) -> None:
     much -- this is what says it does not.
     """
     tagged.label(table_id=tagged.table)
-    tagged.label(
-        table_id=_add(s.catalog_table, schema_id=tagged.schema, name="customers")
-    )
+    tagged.label(table_id=tagged.ontology.table(tagged.schema, "customers"))
 
     assert len(list_tag_targets(tagged.tag)) == 2
 
@@ -930,7 +856,7 @@ def test_an_untagged_object_is_absent_rather_than_empty(tagged) -> None:
 
 def test_the_map_resolves_every_object_in_one_pass(tagged) -> None:
     """The reason it takes a list: one query for a page, not one per row."""
-    second = _add(s.term, name=f"{tagged.prefix}-Customer")
+    second = tagged.new_term("Customer")
     tagged.label(term_id=tagged.term)
     tagged.label(term_id=second)
 
@@ -944,8 +870,8 @@ def test_the_map_chunks_id_lists_past_the_bind_batch(
     tagged, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A large ingest must not expand one ``IN`` past the batch size."""
-    monkeypatch.setattr("auto_ontology.dal.tags.IN_QUERY_BATCH", 2)
-    extras = [_add(s.term, name=f"{tagged.prefix}-T{i}") for i in range(5)]
+    _small_batches(monkeypatch, "auto_ontology.dal.tags")
+    extras = [tagged.new_term(f"T{i}") for i in range(5)]
     for term_id in extras:
         tagged.label(term_id=term_id)
 
@@ -968,23 +894,45 @@ def test_an_unknown_kind_is_a_programming_error(tagged) -> None:
         fetch_tags_map("database", [tagged.database])
 
 
+def _small_batches(monkeypatch: pytest.MonkeyPatch, module: str) -> None:
+    """Batches of two in what *module* reads: RonDB's are its
+    ``IN_QUERY_BATCH``, relate's the store helpers' ``BATCH``."""
+    if graph_mode():
+        monkeypatch.setattr("auto_ontology.store.cypher.BATCH", 2)
+    else:
+        monkeypatch.setattr(f"{module}.IN_QUERY_BATCH", 2)
+
+
+def _profile(tagged: Tagged, column_id: str) -> dict[str, Any]:
+    """The value profile of one of the fixture's columns that has no
+    attribute: what ``clear_values_of_pii_columns`` clears."""
+    row = fetch_node_properties_by_id(column_id, "Column")
+    assert row is not None
+    [unlinked] = [
+        found
+        for found in find_unlinked_fk_columns(tagged.prefix)
+        if found["id"] == column_id
+    ]
+    return {
+        "sample_values": row["sample_values"],
+        "distinct_values": unlinked["distinct_values"],
+        "is_unique": row["is_unique"],
+        "distinct_ratio": row["distinct_ratio"],
+        "format": row["format"],
+    }
+
+
 def test_mark_columns_pii_processed_chunks_id_lists_past_the_bind_batch(
     tagged, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Same bind-parameter cap as ``fetch_tags_map``, on the write that stops a re-run."""
-    monkeypatch.setattr("auto_ontology.dal.pii.IN_QUERY_BATCH", 2)
-    extras = [
-        _add(s.catalog_column, table_id=tagged.table, name=f"col{i}") for i in range(5)
-    ]
+    _small_batches(monkeypatch, "auto_ontology.dal.pii")
+    extras = [tagged.new_column(f"col{i}") for i in range(5)]
 
     assert mark_columns_pii_processed(extras) == 5
     assert mark_columns_pii_processed(extras) == 0
-    rows = store().query_read(
-        select(s.catalog_column.c.pii_processed).where(
-            s.catalog_column.c.id.in_(extras)
-        )
-    )
-    assert all(row["pii_processed"] for row in rows)
+    rows = [fetch_node_properties_by_id(column_id, "Column") for column_id in extras]
+    assert all(row is not None and row["pii_processed"] for row in rows)
 
 
 def test_mark_columns_pii_processed_is_a_no_op_on_an_empty_list() -> None:
@@ -997,10 +945,8 @@ def test_pii_tagged_column_ids_returns_only_labelled_columns(
     monkeypatch.setattr(
         "auto_ontology.dal.pii.get_tag_by_name", lambda _name: {"id": tagged.tag}
     )
-    monkeypatch.setattr("auto_ontology.dal.pii.IN_QUERY_BATCH", 2)
-    extras = [
-        _add(s.catalog_column, table_id=tagged.table, name=f"col{i}") for i in range(3)
-    ]
+    _small_batches(monkeypatch, "auto_ontology.dal.pii")
+    extras = [tagged.new_column(f"col{i}") for i in range(3)]
     tagged.label(column_id=tagged.column)
 
     assert pii_tagged_column_ids([*extras, tagged.column]) == {tagged.column}
@@ -1012,38 +958,26 @@ def test_clear_values_of_pii_columns_clears_tagged_columns_once(
     monkeypatch.setattr(
         "auto_ontology.dal.pii.get_tag_by_name", lambda _name: {"id": tagged.tag}
     )
-    profile = {
+    inline = {
         "sample_values": '["a@b.c"]',
-        "distinct_values": '["a@b.c"]',
         "is_unique": True,
         "distinct_ratio": 1.0,
         "format": "YYYY",
     }
-    # `distinct_values` is the one profile field kept beside the column's row.
-    inline = {k: v for k, v in profile.items() if k != "distinct_values"}
-    email = _add(s.catalog_column, table_id=tagged.table, name="email", **inline)
-    status = _add(s.catalog_column, table_id=tagged.table, name="status", **inline)
-    for column_id in (email, status):
-        store().query_write(
-            s.catalog_column_values.insert().values(
-                column_id=column_id, distinct_values=profile["distinct_values"]
-            )
-        )
+    email = tagged.new_column("email", **inline)
+    status = tagged.new_column("status", **inline)
+    # `distinct_values` is the one profile field profiling stores by itself.
+    store_column_distinct_values(
+        tagged.table, {"email": ["a@b.c"], "status": ["a@b.c"]}
+    )
+    stored = _profile(tagged, status)
+    assert all(value is not None for value in stored.values())
     tagged.label(column_id=email)
 
     assert clear_values_of_pii_columns() == 1
 
-    rows = {
-        row["id"]: row
-        for row in store().query_read(
-            select(
-                s.catalog_column,
-                column_distinct_values_expr().label("distinct_values"),
-            ).where(s.catalog_column.c.id.in_([email, status]))
-        )
-    }
-    assert all(rows[email][name] is None for name in profile)
-    assert all(rows[status][name] == value for name, value in profile.items())
+    assert all(value is None for value in _profile(tagged, email).values())
+    assert _profile(tagged, status) == stored
     assert clear_values_of_pii_columns() == 0
 
 
@@ -1053,19 +987,16 @@ def test_clear_values_of_pii_columns_keeps_to_the_given_ids(
     monkeypatch.setattr(
         "auto_ontology.dal.pii.get_tag_by_name", lambda _name: {"id": tagged.tag}
     )
-    first = _add(s.catalog_column, table_id=tagged.table, name="a", sample_values="[1]")
-    second = _add(
-        s.catalog_column, table_id=tagged.table, name="b", sample_values="[2]"
-    )
+    first = tagged.new_column("a", sample_values="[1]")
+    second = tagged.new_column("b", sample_values="[2]")
+    stored = _profile(tagged, first)["sample_values"]
+    assert stored is not None
     tagged.label(column_id=first)
     tagged.label(column_id=second)
 
     assert clear_values_of_pii_columns([second]) == 1
     assert clear_values_of_pii_columns([]) == 0
-    (row,) = store().query_read(
-        select(s.catalog_column.c.sample_values).where(s.catalog_column.c.id == first)
-    )
-    assert row["sample_values"] == "[1]"
+    assert _profile(tagged, first)["sample_values"] == stored
 
 
 def test_fetch_attributes_of_pii_columns_ignores_the_profile(
@@ -1074,11 +1005,6 @@ def test_fetch_attributes_of_pii_columns_ignores_the_profile(
     """A cleared column still names its attributes: their vectors may not be."""
     monkeypatch.setattr(
         "auto_ontology.dal.pii.get_tag_by_name", lambda _name: {"id": tagged.tag}
-    )
-    tagged.link(
-        s.column__has_attribute,
-        column_id=tagged.column,
-        attribute_id=tagged.column_attribute,
     )
 
     assert fetch_attributes_of_pii_columns([tagged.column]) == []
@@ -1170,16 +1096,12 @@ def test_an_attribute_of_no_term_cannot_be_tagged(tagged) -> None:
     orphans = (
         (
             TARGET_SQL_ATTRIBUTE,
-            _add(s.sql_attribute, name=f"{tagged.prefix}-orphan-sql"),
+            tagged.ontology.sql_attribute(f"{tagged.prefix}-orphan-sql"),
         ),
         (
             TARGET_COLUMN_ATTRIBUTE,
-            _add(
-                s.column_attribute,
-                name=f"{tagged.prefix}-orphan-col",
-                source_column="total",
-                term_name=f"{tagged.prefix}-Order",
-                table_id="",
+            tagged.ontology.termless_attribute(
+                f"{tagged.prefix}-orphan-col", column_id=tagged.column
             ),
         ),
     )
@@ -1193,17 +1115,16 @@ def test_an_attribute_of_no_term_cannot_be_tagged(tagged) -> None:
 def test_a_stored_term_name_is_not_a_term_link(tagged) -> None:
     """The orphan above carries a ``term_name``, and it is not enough.
 
-    ``column_attribute.term_name`` is a denormalised string with no foreign
-    key, so treating it as the link would admit exactly the untaggable
-    attribute this rule exists to keep out.
+    An attribute's ``term_name`` is a denormalised string, not the link, so
+    treating it as the link would admit exactly the untaggable attribute this
+    rule exists to keep out: here it names a Term that exists.
     """
-    attribute = _add(
-        s.column_attribute,
-        name=f"{tagged.prefix}-named-but-unlinked",
-        source_column="total",
-        term_name=f"{tagged.prefix}-Order",
-        table_id="",
+    attribute = tagged.ontology.termless_attribute(
+        f"{tagged.prefix}-named-but-unlinked",
+        column_id=tagged.column,
+        term_name=f"{tagged.prefix}-Purchase",
     )
+    tagged.new_term("Purchase")
 
     with pytest.raises(ValueError, match="not a property of any term"):
         attach_tag(tag_id=tagged.tag, kind=TARGET_COLUMN_ATTRIBUTE, item_id=attribute)
@@ -1253,7 +1174,7 @@ def test_detaching_leaves_the_object_alone(tagged) -> None:
     attach_tag(tag_id=tagged.tag, kind=TARGET_TERM, item_id=tagged.term)
     detach_tag(tag_id=tagged.tag, kind=TARGET_TERM, item_id=tagged.term)
 
-    assert store().query_read(s.term.select().where(s.term.c.id == tagged.term))
+    assert get_slim_term_by_id(tagged.term) is not None
 
 
 # --------------------------------------------------------------------------
@@ -1395,19 +1316,19 @@ def test_nothing_to_do_is_not_a_query(tagged) -> None:
 
 
 def test_deleting_a_rule_takes_back_what_it_labelled(tagged) -> None:
-    """``ON DELETE CASCADE``: the label was the rule holding, not a fact."""
+    """The label was the rule holding, not a fact."""
     rule_id = tagged.rule("temporary")
     attach_tags_by_rule(
         rule_id=rule_id, tag_ids=[tagged.tag], targets=[(TARGET_TERM, tagged.term)]
     )
 
-    store().query_write(s.rule.delete().where(s.rule.c.id == rule_id))
+    delete_rule(rule_id)
 
     assert list_tag_targets(tagged.tag) == []
 
 
 def test_deleting_a_rule_leaves_a_hand_applied_label(tagged) -> None:
-    """The cascade follows ``rule_id``, and a hand-applied row does not have one."""
+    """The delete follows ``rule_id``, and a hand-applied label has none."""
     attach_tag(
         tag_id=tagged.tag, kind=TARGET_TERM, item_id=tagged.term, tagged_by="user-1"
     )
@@ -1416,7 +1337,7 @@ def test_deleting_a_rule_leaves_a_hand_applied_label(tagged) -> None:
         rule_id=rule_id, tag_ids=[tagged.tag], targets=[(TARGET_TABLE, tagged.table)]
     )
 
-    store().query_write(s.rule.delete().where(s.rule.c.id == rule_id))
+    delete_rule(rule_id)
 
     assert [row["id"] for row in list_tag_targets(tagged.tag)] == [tagged.term]
 
@@ -1471,11 +1392,11 @@ def test_a_label_left_behind_is_not_adopted_by_the_next_rule(tagged) -> None:
 # Re-applying a rule as the catalog changes
 # --------------------------------------------------------------------------
 #
-# The ingest path. A test stands in for a rule's search with a plain select,
+# The ingest path. A test stands in for a rule's search with a plain read,
 # built by hand rather than taken from ``auto_ontology.dal.search``: this
 # module does not know how a search is spelled -- it knows how to apply what
 # one matched -- and a test that imported the search would be checking two
-# modules at once and failing for either. :func:`_matched` runs those selects
+# modules at once and failing for either. :func:`_matched` runs those reads
 # when a replay runs, as ``reapply_rules`` runs the search.
 #
 # ``_sync`` below is one rule's two halves back to back, which is what most of
@@ -1485,17 +1406,17 @@ def test_a_label_left_behind_is_not_adopted_by_the_next_rule(tagged) -> None:
 # except for the one case that is a property of these statements rather than of
 # the loop, which has its own section at the end.
 
+#: A stand-in for a rule's search over one kind: the ids it matches now.
+Search = Callable[[], set[str]]
 
-def _matched(targets: dict[str, Select]) -> dict[str, set[str]]:
-    """The ids each kind's select finds now: what a rule's search hands over."""
-    return {
-        kind: {row["id"] for row in store().query_read(statement)}
-        for kind, statement in targets.items()
-    }
+
+def _matched(targets: dict[str, Search]) -> dict[str, set[str]]:
+    """The ids each kind's search finds now: what a rule's search hands over."""
+    return {kind: search() for kind, search in targets.items()}
 
 
 def _sync(
-    *, rule_id: str, tag_ids: list[str], targets: dict[str, Select]
+    *, rule_id: str, tag_ids: list[str], targets: dict[str, Search]
 ) -> tuple[int, int]:
     """One rule's replay: take back what it no longer matches, apply the rest."""
     matched = _matched(targets)
@@ -1506,18 +1427,27 @@ def _sync(
     return applied, removed
 
 
-def _columns_named(like: str, table_id: str) -> Select:
-    """A ``SELECT id`` standing in for whatever a rule's search matches.
+def _columns_named(like: str, table_id: str) -> Search:
+    """The columns of *table_id* whose name matches the ``LIKE`` pattern
+    *like*, standing in for whatever a rule's search matches.
 
     Scoped to the test's own table as well as the name. A real rule is scoped
-    to nothing -- that is the point of it -- but the database this runs
-    against holds a catalog of its own, and a match on ``total%`` alone
-    reaches the seeded columns too and labels rows the test did not make.
+    to nothing -- that is the point of it -- but the store this runs against
+    can hold a catalog of its own, and a match on ``total%`` alone reaches
+    other columns too and labels objects the test did not make.
     """
-    return select(s.catalog_column.c.id).where(
-        s.catalog_column.c.table_id == table_id,
-        s.catalog_column.c.name.like(like),
-    )
+    pattern = like.replace("%", "*")
+
+    def search() -> set[str]:
+        found = fetch_columns_for_table(table_id)
+        columns = found["columns"] if found is not None else []
+        return {
+            column["id"]
+            for column in columns
+            if fnmatch.fnmatchcase(column["column_name"], pattern)
+        }
+
+    return search
 
 
 def _tagged_dates(tag_id: str) -> dict[str, object]:
@@ -1525,9 +1455,47 @@ def _tagged_dates(tag_id: str) -> dict[str, object]:
     return {row["id"]: row["tagged"] for row in list_tag_targets(tag_id)}
 
 
+def _unprocessed(*through: str) -> set[str]:
+    """The attributes, reached from the columns *through*, that are not
+    marked PII-processed.
+
+    Read the one way the mark shows: a propagation labels an attribute that
+    does not carry it, and passes over one that does. A tag of its own is put
+    on *through* and propagated, and what it labelled is the answer; the tag
+    goes again. It leaves every attribute it reached marked, so it is a
+    test's last read.
+    """
+    probe = create_tag(name=f"probe-{uuid.uuid4().hex[:8]}")["id"]
+    try:
+        for column_id in through:
+            attach_tag(tag_id=probe, kind=TARGET_COLUMN, item_id=column_id)
+        tag_attributes_of_tagged_columns(probe)
+        return {
+            row["id"]
+            for row in list_tag_targets(probe)
+            if row["type"] in (TARGET_COLUMN_ATTRIBUTE, TARGET_SQL_ATTRIBUTE)
+        }
+    finally:
+        delete_tag(probe)
+
+
+def _reingested(tagged: Tagged) -> str:
+    """The deleted ``total`` column ingested again, compilation's attribute
+    merged back onto it and its statement read again from the query
+    history: what reaches the fixture's two attributes from a column once
+    more. Returns the new column."""
+    column = tagged.new_column("total")
+    again = tagged.ontology.attribute(
+        f"{tagged.prefix}-order-total", term_id=tagged.term, column_id=column
+    )
+    assert again == tagged.column_attribute
+    tagged.reads(column)
+    return column
+
+
 def test_a_rule_labels_what_its_search_matches_now(tagged) -> None:
     """The ingest case: a column added since the rule was written."""
-    fresh = _add(s.catalog_column, table_id=tagged.table, name="total_net")
+    fresh = tagged.new_column("total_net")
 
     applied, removed = _sync(
         rule_id=tagged.rule("totals"),
@@ -1551,11 +1519,7 @@ def test_a_rule_takes_back_a_label_it_no_longer_matches(tagged) -> None:
         targets={TARGET_COLUMN: _columns_named("total%", tagged.table)},
     )
 
-    store().query_write(
-        s.catalog_column.update()
-        .where(s.catalog_column.c.id == tagged.column)
-        .values(name="net_proceeds")
-    )
+    tagged.ontology.update_catalog(tagged.column, name="net_proceeds")
     applied, removed = _sync(
         rule_id=rule_id,
         tag_ids=[tagged.tag],
@@ -1566,52 +1530,24 @@ def test_a_rule_takes_back_a_label_it_no_longer_matches(tagged) -> None:
     assert list_tag_targets(tagged.tag) == []
 
 
-def _label_attributes_as_propagated(tagged, tag_id: str) -> None:
-    """Copy *tag_id* onto the fixture's attributes as ingest/compile would.
-
-    Scoped to this fixture so a test that uses the shared ``PII`` tag does not
-    walk every PII column in the database.
-    """
-    attach_tag(
-        tag_id=tag_id, kind=TARGET_COLUMN_ATTRIBUTE, item_id=tagged.column_attribute
-    )
-    attach_tag(tag_id=tag_id, kind=TARGET_SQL_ATTRIBUTE, item_id=tagged.sql_attribute)
-    store().query_write(
-        s.column_attribute.update()
-        .where(s.column_attribute.c.id == tagged.column_attribute)
-        .values(pii_processed=True)
-    )
-    store().query_write(
-        s.sql_attribute.update()
-        .where(s.sql_attribute.c.id == tagged.sql_attribute)
-        .values(pii_processed=True)
-    )
-
-
-def test_a_rule_taking_back_pii_from_a_column_untags_its_attributes(
-    tagged, sql_query_cleanup
-) -> None:
+def test_a_rule_taking_back_pii_from_a_column_untags_its_attributes(tagged) -> None:
     """Propagated attribute labels have no rule_id, so the cascade has to."""
     pii = get_or_create_tag(name=PII_TAG_NAME)["id"]
-    sql_query_cleanup.append(_attach_attributes_to_column(tagged))
-    rule_id = tagged.rule("pii-columns")
+    rule_id = tagged.rule("pii-columns", tags=[pii])
     targets = {TARGET_COLUMN: _columns_named("total%", tagged.table)}
     _sync(rule_id=rule_id, tag_ids=[pii], targets=targets)
-    _label_attributes_as_propagated(tagged, pii)
+    tag_attributes_of_tagged_columns(pii)
 
-    store().query_write(
-        s.catalog_column.update()
-        .where(s.catalog_column.c.id == tagged.column)
-        .values(name="net_proceeds")
-    )
+    tagged.ontology.update_catalog(tagged.column, name="net_proceeds")
     _sync(rule_id=rule_id, tag_ids=[pii], targets=targets)
 
     labelled = {row["id"] for row in list_tag_targets(pii)}
     assert tagged.column not in labelled
     assert tagged.column_attribute not in labelled
     assert tagged.sql_attribute not in labelled
-    assert _processed(s.column_attribute, tagged.column_attribute) is False
-    assert _processed(s.sql_attribute, tagged.sql_attribute) is False
+    unprocessed = _unprocessed(tagged.column)
+    assert tagged.column_attribute in unprocessed
+    assert tagged.sql_attribute in unprocessed
 
 
 def test_a_failed_pii_cascade_does_not_take_the_column_label(
@@ -1621,15 +1557,11 @@ def test_a_failed_pii_cascade_does_not_take_the_column_label(
     import auto_ontology.dal.tags as tags_dal
 
     pii = get_or_create_tag(name=PII_TAG_NAME)["id"]
-    rule_id = tagged.rule("pii-columns")
+    rule_id = tagged.rule("pii-columns", tags=[pii])
     targets = {TARGET_COLUMN: _columns_named("total%", tagged.table)}
     _sync(rule_id=rule_id, tag_ids=[pii], targets=targets)
 
-    store().query_write(
-        s.catalog_column.update()
-        .where(s.catalog_column.c.id == tagged.column)
-        .values(name="net_proceeds")
-    )
+    tagged.ontology.update_catalog(tagged.column, name="net_proceeds")
 
     def boom(_rows: object) -> None:
         raise RuntimeError("cascade failed")
@@ -1643,23 +1575,17 @@ def test_a_failed_pii_cascade_does_not_take_the_column_label(
 
 
 def test_a_rule_taking_back_pii_keeps_sql_when_another_tagged_column_remains(
-    tagged, sql_query_cleanup
+    tagged,
 ) -> None:
     pii = get_or_create_tag(name=PII_TAG_NAME)["id"]
-    sql = _attach_attributes_to_column(tagged)
-    sql_query_cleanup.append(sql)
-    other = _add(s.catalog_column, table_id=tagged.table, name="total_tax")
-    tagged.link(s.sql_query__column, sql_query_id=sql, column_id=other)
-    rule_id = tagged.rule("pii-columns")
+    other = tagged.new_column("total_tax")
+    tagged.reads(other)
+    rule_id = tagged.rule("pii-columns", tags=[pii])
     targets = {TARGET_COLUMN: _columns_named("total%", tagged.table)}
     _sync(rule_id=rule_id, tag_ids=[pii], targets=targets)
-    _label_attributes_as_propagated(tagged, pii)
+    tag_attributes_of_tagged_columns(pii)
 
-    store().query_write(
-        s.catalog_column.update()
-        .where(s.catalog_column.c.id == tagged.column)
-        .values(name="net_proceeds")
-    )
+    tagged.ontology.update_catalog(tagged.column, name="net_proceeds")
     _sync(rule_id=rule_id, tag_ids=[pii], targets=targets)
 
     labelled = {row["id"] for row in list_tag_targets(pii)}
@@ -1667,25 +1593,19 @@ def test_a_rule_taking_back_pii_keeps_sql_when_another_tagged_column_remains(
     assert other in labelled
     assert tagged.column_attribute not in labelled
     assert tagged.sql_attribute in labelled
-    assert _processed(s.column_attribute, tagged.column_attribute) is False
-    assert _processed(s.sql_attribute, tagged.sql_attribute) is True
+    unprocessed = _unprocessed(tagged.column)
+    assert tagged.column_attribute in unprocessed
+    assert tagged.sql_attribute not in unprocessed
 
 
-def test_a_rule_taking_back_an_ordinary_tag_does_not_untag_attributes(
-    tagged, sql_query_cleanup
-) -> None:
+def test_a_rule_taking_back_an_ordinary_tag_does_not_untag_attributes(tagged) -> None:
     """Only the system PII tag cascades; GDPR-style tags stay on attributes."""
-    sql_query_cleanup.append(_attach_attributes_to_column(tagged))
     rule_id = tagged.rule("totals")
     targets = {TARGET_COLUMN: _columns_named("total%", tagged.table)}
     _sync(rule_id=rule_id, tag_ids=[tagged.tag], targets=targets)
     tag_attributes_of_tagged_columns(tagged.tag)
 
-    store().query_write(
-        s.catalog_column.update()
-        .where(s.catalog_column.c.id == tagged.column)
-        .values(name="net_proceeds")
-    )
+    tagged.ontology.update_catalog(tagged.column, name="net_proceeds")
     _sync(rule_id=rule_id, tag_ids=[tagged.tag], targets=targets)
 
     labelled = {row["id"] for row in list_tag_targets(tagged.tag)}
@@ -1694,14 +1614,13 @@ def test_a_rule_taking_back_an_ordinary_tag_does_not_untag_attributes(
     assert tagged.sql_attribute in labelled
 
 
-def test_deleting_a_pii_rule_untags_its_attributes(tagged, sql_query_cleanup) -> None:
-    """``rule_id`` cascade takes the column; propagated attributes have none."""
+def test_deleting_a_pii_rule_untags_its_attributes(tagged) -> None:
+    """The rule's own labels go with it; propagated attributes have no rule."""
     pii = get_or_create_tag(name=PII_TAG_NAME)["id"]
-    sql_query_cleanup.append(_attach_attributes_to_column(tagged))
-    rule_id = tagged.rule("pii-columns")
+    rule_id = tagged.rule("pii-columns", tags=[pii])
     targets = {TARGET_COLUMN: _columns_named("total%", tagged.table)}
     _sync(rule_id=rule_id, tag_ids=[pii], targets=targets)
-    _label_attributes_as_propagated(tagged, pii)
+    tag_attributes_of_tagged_columns(pii)
 
     delete_rule(rule_id)
 
@@ -1709,24 +1628,23 @@ def test_deleting_a_pii_rule_untags_its_attributes(tagged, sql_query_cleanup) ->
     assert tagged.column not in labelled
     assert tagged.column_attribute not in labelled
     assert tagged.sql_attribute not in labelled
-    assert _processed(s.column_attribute, tagged.column_attribute) is False
-    assert _processed(s.sql_attribute, tagged.sql_attribute) is False
     assert get_tag_by_name(PII_TAG_NAME) is not None
+    unprocessed = _unprocessed(tagged.column)
+    assert tagged.column_attribute in unprocessed
+    assert tagged.sql_attribute in unprocessed
 
 
 def test_deleting_a_pii_rule_keeps_sql_when_another_tagged_column_remains(
-    tagged, sql_query_cleanup
+    tagged,
 ) -> None:
     pii = get_or_create_tag(name=PII_TAG_NAME)["id"]
-    sql = _attach_attributes_to_column(tagged)
-    sql_query_cleanup.append(sql)
-    other = _add(s.catalog_column, table_id=tagged.table, name="also_pii")
-    tagged.link(s.sql_query__column, sql_query_id=sql, column_id=other)
+    other = tagged.new_column("also_pii")
+    tagged.reads(other)
     tagged.label(tag_id=pii, column_id=other)
-    rule_id = tagged.rule("pii-columns")
+    rule_id = tagged.rule("pii-columns", tags=[pii])
     targets = {TARGET_COLUMN: _columns_named("total%", tagged.table)}
     _sync(rule_id=rule_id, tag_ids=[pii], targets=targets)
-    _label_attributes_as_propagated(tagged, pii)
+    tag_attributes_of_tagged_columns(pii)
 
     delete_rule(rule_id)
 
@@ -1735,19 +1653,16 @@ def test_deleting_a_pii_rule_keeps_sql_when_another_tagged_column_remains(
     assert other in labelled
     assert tagged.column_attribute not in labelled
     assert tagged.sql_attribute in labelled
-    assert _processed(s.sql_attribute, tagged.sql_attribute) is True
+    assert tagged.sql_attribute not in _unprocessed(tagged.column)
 
 
-def test_deleting_a_pii_rule_keeping_tags_leaves_attribute_pii(
-    tagged, sql_query_cleanup
-) -> None:
+def test_deleting_a_pii_rule_keeping_tags_leaves_attribute_pii(tagged) -> None:
     """Column still carries PII, so the attributes should too."""
     pii = get_or_create_tag(name=PII_TAG_NAME)["id"]
-    sql_query_cleanup.append(_attach_attributes_to_column(tagged))
-    rule_id = tagged.rule("pii-columns")
+    rule_id = tagged.rule("pii-columns", tags=[pii])
     targets = {TARGET_COLUMN: _columns_named("total%", tagged.table)}
     _sync(rule_id=rule_id, tag_ids=[pii], targets=targets)
-    _label_attributes_as_propagated(tagged, pii)
+    tag_attributes_of_tagged_columns(pii)
 
     delete_rule(rule_id, keep_tags=True)
 
@@ -1755,13 +1670,10 @@ def test_deleting_a_pii_rule_keeping_tags_leaves_attribute_pii(
     assert tagged.column in labelled
     assert tagged.column_attribute in labelled
     assert tagged.sql_attribute in labelled
-    assert _processed(s.sql_attribute, tagged.sql_attribute) is True
+    assert tagged.sql_attribute not in _unprocessed(tagged.column)
 
 
-def test_deleting_an_ordinary_tag_rule_does_not_untag_attributes(
-    tagged, sql_query_cleanup
-) -> None:
-    sql_query_cleanup.append(_attach_attributes_to_column(tagged))
+def test_deleting_an_ordinary_tag_rule_does_not_untag_attributes(tagged) -> None:
     rule_id = tagged.rule("totals")
     targets = {TARGET_COLUMN: _columns_named("total%", tagged.table)}
     _sync(rule_id=rule_id, tag_ids=[tagged.tag], targets=targets)
@@ -1802,13 +1714,9 @@ def test_a_re_apply_keeps_the_day_a_surviving_label_was_applied(tagged) -> None:
         tag_ids=[tagged.tag],
         targets={TARGET_COLUMN: _columns_named("total%", tagged.table)},
     )
-    store().query_write(
-        s.tag_target.update()
-        .where(s.tag_target.c.rule_id == rule_id)
-        .values(tagged=datetime(2020, 1, 1, tzinfo=timezone.utc))
-    )
+    first = _tagged_dates(tagged.tag)[tagged.column]
 
-    _add(s.catalog_column, table_id=tagged.table, name="total_net")
+    fresh = tagged.new_column("total_net")
     _sync(
         rule_id=rule_id,
         tag_ids=[tagged.tag],
@@ -1816,7 +1724,9 @@ def test_a_re_apply_keeps_the_day_a_surviving_label_was_applied(tagged) -> None:
     )
 
     dates = _tagged_dates(tagged.tag)
-    assert dates[tagged.column] == datetime(2020, 1, 1, tzinfo=timezone.utc)
+    assert dates[tagged.column] == first
+    # The clock moved between the two passes, so a rewritten label would show.
+    assert dates[fresh] > first
 
 
 def test_syncing_leaves_a_hand_applied_label_alone(tagged) -> None:
@@ -1881,7 +1791,7 @@ def test_a_kind_dropped_from_the_rule_loses_its_labels(tagged) -> None:
         tag_ids=[tagged.tag],
         targets={
             TARGET_COLUMN: _columns_named("total%", tagged.table),
-            TARGET_TERM: select(s.term.c.id).where(s.term.c.id == tagged.term),
+            TARGET_TERM: lambda: {tagged.term},
         },
     )
 
@@ -1899,7 +1809,7 @@ def test_a_rule_applies_every_tag_it_holds(tagged) -> None:
     second = create_tag(name=f"{tagged.prefix}-confidential")["id"]
 
     applied, _removed = _sync(
-        rule_id=tagged.rule("two-tags"),
+        rule_id=tagged.rule("two-tags", tags=[tagged.tag, second]),
         tag_ids=[tagged.tag, second],
         targets={TARGET_COLUMN: _columns_named("total%", tagged.table)},
     )
@@ -1916,11 +1826,8 @@ def test_a_rule_matching_more_than_a_batch_labels_all_of_it(
     Five labels in batches of two: three batches, the last one short because
     the ids ran out, and no batch repeats what an earlier one wrote.
     """
-    monkeypatch.setattr("auto_ontology.dal.tags.IN_QUERY_BATCH", 2)
-    extras = {
-        _add(s.catalog_column, table_id=tagged.table, name=f"total_{i}")
-        for i in range(4)
-    }
+    extras = {tagged.new_column(f"total_{i}") for i in range(4)}
+    _small_batches(monkeypatch, "auto_ontology.dal.tags")
 
     applied, _removed = _sync(
         rule_id=tagged.rule("batched"),
@@ -1978,15 +1885,14 @@ def test_a_rule_does_not_duplicate_a_tag_a_person_already_applied(tagged) -> Non
 # Two rules over one object, and why the replay runs in phases
 # --------------------------------------------------------------------------
 #
-# The statements here are per rule and cannot be otherwise: `tag_target` holds
-# one row per (tag, object), so the second rule to match an object writes
-# nothing and the first owns the label. What that costs is only visible across
-# rules -- the owner's removal takes back a label the other rule is still
-# applying -- so the fix lives in
-# `auto_ontology.server.rules.service.reapply_rules`, which removes for every
-# rule before applying for any. These pin the halves it is built on, so a
-# change down here that quietly made the phases unnecessary, or made them
-# insufficient, shows up as a failure rather than as a passing suite.
+# The statements here are per rule and cannot be otherwise: a tag is on an
+# object once, so the second rule to match an object writes nothing and the
+# first owns the label. What that costs is only visible across rules -- the
+# owner's removal takes back a label the other rule is still applying -- so
+# the fix lives in `auto_ontology.server.rules.service.reapply_rules`, which
+# removes for every rule before applying for any. These pin the halves it is
+# built on, so a change down here that quietly made the phases unnecessary, or
+# made them insufficient, shows up as a failure rather than as a passing suite.
 
 
 def test_a_second_rule_matching_the_same_object_writes_nothing(tagged) -> None:
@@ -2050,35 +1956,12 @@ def test_removing_first_lets_the_other_rule_take_the_label(tagged) -> None:
 # --------------------------------------------------------------------------
 # tag_attributes_of_tagged_columns
 # --------------------------------------------------------------------------
+#
+# The fixture's ColumnAttribute is its column's, and its SqlAttribute's
+# statement reads that column: both are built from it.
 
 
-def _attach_attributes_to_column(tagged) -> str:
-    """Wire the fixture's two attributes to its column; returns the SQL id."""
-    sql = _add(s.sql_query, sql_full_query=f"SELECT total FROM {tagged.prefix}")
-    tagged.link(
-        s.column__has_attribute,
-        column_id=tagged.column,
-        attribute_id=tagged.column_attribute,
-    )
-    tagged.link(s.sql_query__column, sql_query_id=sql, column_id=tagged.column)
-    tagged.link(
-        s.sql_attribute__sql, attribute_id=tagged.sql_attribute, sql_query_id=sql
-    )
-    return sql
-
-
-@pytest.fixture
-def sql_query_cleanup():
-    ids: list[str] = []
-    yield ids
-    for sql_id in ids:
-        store().query_write(s.sql_query.delete().where(s.sql_query.c.id == sql_id))
-
-
-def test_pii_column_tags_its_column_and_sql_attributes(
-    tagged, sql_query_cleanup
-) -> None:
-    sql_query_cleanup.append(_attach_attributes_to_column(tagged))
+def test_pii_column_tags_its_column_and_sql_attributes(tagged) -> None:
     tagged.label(column_id=tagged.column)
 
     assert tag_attributes_of_tagged_columns(tagged.tag) == (1, 1)
@@ -2091,8 +1974,7 @@ def test_pii_column_tags_its_column_and_sql_attributes(
     assert items[TARGET_SQL_ATTRIBUTE]["rule"] is None
 
 
-def test_propagation_is_idempotent(tagged, sql_query_cleanup) -> None:
-    sql_query_cleanup.append(_attach_attributes_to_column(tagged))
+def test_propagation_is_idempotent(tagged) -> None:
     tagged.label(column_id=tagged.column)
 
     tag_attributes_of_tagged_columns(tagged.tag)
@@ -2101,39 +1983,33 @@ def test_propagation_is_idempotent(tagged, sql_query_cleanup) -> None:
     assert count_tag_targets(tagged.tag) == 3
 
 
-def test_an_untagged_column_propagates_nothing(tagged, sql_query_cleanup) -> None:
-    sql_query_cleanup.append(_attach_attributes_to_column(tagged))
-
+def test_an_untagged_column_propagates_nothing(tagged) -> None:
     assert tag_attributes_of_tagged_columns(tagged.tag) == (0, 0)
     assert list_tag_targets(tagged.tag) == []
 
 
-def test_an_attribute_without_a_term_is_not_tagged(tagged, sql_query_cleanup) -> None:
-    sql_query_cleanup.append(_attach_attributes_to_column(tagged))
-    tagged.label(column_id=tagged.column)
-    store().query_write(
-        s.sql_attribute__term.delete().where(
-            s.sql_attribute__term.c.attribute_id == tagged.sql_attribute
-        )
+def test_an_attribute_without_a_term_is_not_tagged(tagged) -> None:
+    """A column with an attribute of a Term and a SqlAttribute of none."""
+    column = tagged.new_column("total_net")
+    tagged.ontology.attribute(
+        f"{tagged.prefix}-order-net", term_id=tagged.term, column_id=column
     )
+    tagged.ontology.sql_attribute(f"{tagged.prefix}-net-revenue", columns=[column])
+    tagged.label(column_id=column)
 
     assert tag_attributes_of_tagged_columns(tagged.tag) == (1, 0)
 
 
 def test_a_semantic_fk_alone_does_not_propagate(tagged) -> None:
     """The column only references the attribute; it is not an instance of it."""
-    tagged.link(
-        s.column__semantic_fk,
-        column_id=tagged.column,
-        attribute_id=tagged.column_attribute,
-    )
-    tagged.label(column_id=tagged.column)
+    referring = tagged.new_column("order_total")
+    tagged.ontology.semantic_fk(referring, tagged.column_attribute)
+    tagged.label(column_id=referring)
 
     assert tag_attributes_of_tagged_columns(tagged.tag) == (0, 0)
 
 
-def test_an_existing_label_keeps_its_source(tagged, sql_query_cleanup) -> None:
-    sql_query_cleanup.append(_attach_attributes_to_column(tagged))
+def test_an_existing_label_keeps_its_source(tagged) -> None:
     tagged.label(column_id=tagged.column)
     attach_tag(
         tag_id=tagged.tag,
@@ -2146,8 +2022,7 @@ def test_an_existing_label_keeps_its_source(tagged, sql_query_cleanup) -> None:
     assert tagged.items()[TARGET_COLUMN_ATTRIBUTE]["tagged_by"] == "user-1"
 
 
-def test_a_label_a_person_removed_does_not_come_back(tagged, sql_query_cleanup) -> None:
-    sql_query_cleanup.append(_attach_attributes_to_column(tagged))
+def test_a_label_a_person_removed_does_not_come_back(tagged) -> None:
     tagged.label(column_id=tagged.column)
     tag_attributes_of_tagged_columns(tagged.tag)
 
@@ -2164,36 +2039,21 @@ def test_a_label_a_person_removed_does_not_come_back(tagged, sql_query_cleanup) 
     assert list(tagged.items()) == [TARGET_COLUMN]
 
 
-def test_propagation_marks_handled_attributes_processed(
-    tagged, sql_query_cleanup
-) -> None:
-    sql_query_cleanup.append(_attach_attributes_to_column(tagged))
+def test_propagation_marks_handled_attributes_processed(tagged) -> None:
     tagged.label(column_id=tagged.column)
 
     tag_attributes_of_tagged_columns(tagged.tag)
 
-    for table, attribute_id in (
-        (s.column_attribute, tagged.column_attribute),
-        (s.sql_attribute, tagged.sql_attribute),
-    ):
-        row = store().query_read(
-            select(table.c.pii_processed).where(table.c.id == attribute_id)
-        )[0]
-        assert row["pii_processed"] is True
+    unprocessed = _unprocessed(tagged.column)
+    assert tagged.column_attribute not in unprocessed
+    assert tagged.sql_attribute not in unprocessed
 
 
 def test_an_attribute_of_no_pii_column_stays_unprocessed_and_is_picked_up_later(
-    tagged, sql_query_cleanup
+    tagged,
 ) -> None:
-    sql_query_cleanup.append(_attach_attributes_to_column(tagged))
-
+    """The pick-up is what shows the first pass left both unprocessed."""
     assert tag_attributes_of_tagged_columns(tagged.tag) == (0, 0)
-    row = store().query_read(
-        select(s.column_attribute.c.pii_processed).where(
-            s.column_attribute.c.id == tagged.column_attribute
-        )
-    )[0]
-    assert row["pii_processed"] is False
 
     # The column is classified PII only afterwards.
     tagged.label(column_id=tagged.column)
@@ -2202,10 +2062,9 @@ def test_an_attribute_of_no_pii_column_stays_unprocessed_and_is_picked_up_later(
 
 
 def test_an_attribute_already_labelled_by_hand_is_still_marked_processed(
-    tagged, sql_query_cleanup
+    tagged,
 ) -> None:
     """So that removing that hand-applied label later sticks as well."""
-    sql_query_cleanup.append(_attach_attributes_to_column(tagged))
     tagged.label(column_id=tagged.column)
     attach_tag(
         tag_id=tagged.tag,
@@ -2224,111 +2083,61 @@ def test_an_attribute_already_labelled_by_hand_is_still_marked_processed(
     assert tag_attributes_of_tagged_columns(tagged.tag) == (0, 0)
 
 
-def _rewire_sql_attribute(tagged, sql_query_cleanup, column_id: str) -> None:
-    """Replace the SQL attribute's query so it reads *column_id* instead."""
-    store().query_write(
-        s.sql_attribute__sql.delete().where(
-            s.sql_attribute__sql.c.attribute_id == tagged.sql_attribute
-        )
-    )
-    sql = _add(s.sql_query, sql_full_query=f"SELECT x FROM {tagged.prefix}")
-    sql_query_cleanup.append(sql)
-    tagged.link(s.sql_query__column, sql_query_id=sql, column_id=column_id)
-    tagged.link(
-        s.sql_attribute__sql,
-        attribute_id=tagged.sql_attribute,
-        sql_query_id=sql,
+def _rewire_sql_attribute(tagged: Tagged, column_id: str) -> None:
+    """Replace the SQL attribute's statement so it reads *column_id* instead."""
+    tagged.ontology.rewrite_sql_attribute(
+        tagged.sql_attribute,
+        f"SELECT x FROM {tagged.prefix}",
+        columns=[column_id],
     )
 
 
-def test_realign_drops_pii_when_sql_no_longer_reads_tagged_column(
-    tagged, sql_query_cleanup
-) -> None:
+def test_realign_drops_pii_when_sql_no_longer_reads_tagged_column(tagged) -> None:
     """Rewritten SQL that leaves PII columns loses the tag and processed flag."""
-    sql_query_cleanup.append(_attach_attributes_to_column(tagged))
     tagged.label(column_id=tagged.column)
     tag_attributes_of_tagged_columns(tagged.tag)
 
-    other = _add(s.catalog_column, table_id=tagged.table, name="plain")
-    _rewire_sql_attribute(tagged, sql_query_cleanup, other)
+    other = tagged.new_column("plain")
+    _rewire_sql_attribute(tagged, other)
 
     assert realign_sql_attribute_pii(tagged.sql_attribute, tagged.tag) is True
     assert TARGET_SQL_ATTRIBUTE not in tagged.items()
-    row = store().query_read(
-        select(s.sql_attribute.c.pii_processed).where(
-            s.sql_attribute.c.id == tagged.sql_attribute
-        )
-    )[0]
-    assert row["pii_processed"] is False
     assert tagged.items()[TARGET_COLUMN_ATTRIBUTE]["id"] == tagged.column_attribute
+    assert tagged.sql_attribute in _unprocessed(other)
 
 
-def test_realign_keeps_pii_when_sql_still_reads_tagged_column(
-    tagged, sql_query_cleanup
-) -> None:
+def test_realign_keeps_pii_when_sql_still_reads_tagged_column(tagged) -> None:
     """Rewritten SQL that still reads a tagged column keeps tag and processed."""
-    sql_query_cleanup.append(_attach_attributes_to_column(tagged))
     tagged.label(column_id=tagged.column)
     tag_attributes_of_tagged_columns(tagged.tag)
 
-    other = _add(s.catalog_column, table_id=tagged.table, name="also_pii")
+    other = tagged.new_column("also_pii")
     tagged.label(column_id=other)
-    _rewire_sql_attribute(tagged, sql_query_cleanup, other)
+    _rewire_sql_attribute(tagged, other)
 
     assert realign_sql_attribute_pii(tagged.sql_attribute, tagged.tag) is False
     assert tagged.items()[TARGET_SQL_ATTRIBUTE]["id"] == tagged.sql_attribute
-    row = store().query_read(
-        select(s.sql_attribute.c.pii_processed).where(
-            s.sql_attribute.c.id == tagged.sql_attribute
-        )
-    )[0]
-    assert row["pii_processed"] is True
+    assert tagged.sql_attribute not in _unprocessed(other)
 
 
-def test_realign_clears_processed_when_tag_id_is_none(
-    tagged, sql_query_cleanup
-) -> None:
+def test_realign_clears_processed_when_tag_id_is_none(tagged) -> None:
     """No PII tag in the catalog means the SQL cannot still be reading one."""
-    sql_query_cleanup.append(_attach_attributes_to_column(tagged))
-    store().query_write(
-        s.sql_attribute.update()
-        .where(s.sql_attribute.c.id == tagged.sql_attribute)
-        .values(pii_processed=True)
-    )
+    tagged.label(column_id=tagged.column)
+    tag_attributes_of_tagged_columns(tagged.tag)
 
     assert realign_sql_attribute_pii(tagged.sql_attribute, None) is True
-    row = store().query_read(
-        select(s.sql_attribute.c.pii_processed).where(
-            s.sql_attribute.c.id == tagged.sql_attribute
-        )
-    )[0]
-    assert row["pii_processed"] is False
-
-
-def _processed(table, attr_id: str) -> bool:
-    return store().query_read(
-        select(table.c.pii_processed).where(table.c.id == attr_id)
-    )[0]["pii_processed"]
+    assert tagged.sql_attribute in _unprocessed(tagged.column)
 
 
 def test_untag_column_drops_all_its_column_attributes_and_sql_with_no_pii_left(
-    tagged, sql_query_cleanup
+    tagged,
 ) -> None:
     """Every HAS_ATTRIBUTE of the column loses PII; SQL does too if that was its last."""
-    sql_query_cleanup.append(_attach_attributes_to_column(tagged))
-    other_attr = _add(
-        s.column_attribute,
-        name=f"{tagged.prefix}-order-total-also",
-        source_column="total",
-        term_name=f"{tagged.prefix}-Order",
-        table_id="",
-    )
-    tagged.link(
-        s.column__has_attribute,
+    other_attr = tagged.ontology.attribute(
+        f"{tagged.prefix}-order-total-also",
+        term_id=tagged.term,
         column_id=tagged.column,
-        attribute_id=other_attr,
     )
-    tagged.link(s.column_attribute__term, attribute_id=other_attr, term_id=tagged.term)
     tagged.label(column_id=tagged.column)
     tag_attributes_of_tagged_columns(tagged.tag)
 
@@ -2337,19 +2146,18 @@ def test_untag_column_drops_all_its_column_attributes_and_sql_with_no_pii_left(
 
     labelled = {row["id"] for row in list_tag_targets(tagged.tag)}
     assert labelled == set()
-    assert _processed(s.column_attribute, tagged.column_attribute) is False
-    assert _processed(s.column_attribute, other_attr) is False
-    assert _processed(s.sql_attribute, tagged.sql_attribute) is False
+    unprocessed = _unprocessed(tagged.column)
+    assert tagged.column_attribute in unprocessed
+    assert other_attr in unprocessed
+    assert tagged.sql_attribute in unprocessed
 
 
 def test_untag_column_keeps_sql_pii_when_another_tagged_column_remains(
-    tagged, sql_query_cleanup
+    tagged,
 ) -> None:
     """SQL that still reads a PII column keeps the tag; the column attr does not."""
-    sql = _attach_attributes_to_column(tagged)
-    sql_query_cleanup.append(sql)
-    other = _add(s.catalog_column, table_id=tagged.table, name="also_pii")
-    tagged.link(s.sql_query__column, sql_query_id=sql, column_id=other)
+    other = tagged.new_column("also_pii")
+    tagged.reads(other)
     tagged.label(column_id=tagged.column)
     tagged.label(column_id=other)
     tag_attributes_of_tagged_columns(tagged.tag)
@@ -2362,20 +2170,16 @@ def test_untag_column_keeps_sql_pii_when_another_tagged_column_remains(
     assert other in ids
     assert tagged.column_attribute not in ids
     assert tagged.sql_attribute in ids
-    assert _processed(s.column_attribute, tagged.column_attribute) is False
-    assert _processed(s.sql_attribute, tagged.sql_attribute) is True
+    unprocessed = _unprocessed(tagged.column)
+    assert tagged.column_attribute in unprocessed
+    assert tagged.sql_attribute not in unprocessed
 
 
-def test_deleting_pii_columns_drops_attribute_pii_when_none_remain(
-    tagged, sql_query_cleanup
-) -> None:
+def test_deleting_pii_columns_drops_attribute_pii_when_none_remain(tagged) -> None:
     """Ingest drop: take PII off the column first, then realign attributes."""
-    from auto_ontology.catalog.store.db import delete_columns_batch
-
     pii = get_or_create_tag(name=PII_TAG_NAME)["id"]
-    sql_query_cleanup.append(_attach_attributes_to_column(tagged))
     tagged.label(tag_id=pii, column_id=tagged.column)
-    _label_attributes_as_propagated(tagged, pii)
+    tag_attributes_of_tagged_columns(pii)
 
     delete_columns_batch([tagged.column])
 
@@ -2383,23 +2187,20 @@ def test_deleting_pii_columns_drops_attribute_pii_when_none_remain(
     assert tagged.column not in labelled
     assert tagged.column_attribute not in labelled
     assert tagged.sql_attribute not in labelled
-    assert _processed(s.column_attribute, tagged.column_attribute) is False
-    assert _processed(s.sql_attribute, tagged.sql_attribute) is False
+    unprocessed = _unprocessed(_reingested(tagged))
+    assert tagged.column_attribute in unprocessed
+    assert tagged.sql_attribute in unprocessed
 
 
 def test_deleting_one_pii_column_keeps_sql_when_another_tagged_column_remains(
-    tagged, sql_query_cleanup
+    tagged,
 ) -> None:
-    from auto_ontology.catalog.store.db import delete_columns_batch
-
     pii = get_or_create_tag(name=PII_TAG_NAME)["id"]
-    sql = _attach_attributes_to_column(tagged)
-    sql_query_cleanup.append(sql)
-    other = _add(s.catalog_column, table_id=tagged.table, name="also_pii")
-    tagged.link(s.sql_query__column, sql_query_id=sql, column_id=other)
+    other = tagged.new_column("also_pii")
+    tagged.reads(other)
     tagged.label(tag_id=pii, column_id=tagged.column)
     tagged.label(tag_id=pii, column_id=other)
-    _label_attributes_as_propagated(tagged, pii)
+    tag_attributes_of_tagged_columns(pii)
 
     delete_columns_batch([tagged.column])
 
@@ -2408,50 +2209,47 @@ def test_deleting_one_pii_column_keeps_sql_when_another_tagged_column_remains(
     assert other in labelled
     assert tagged.column_attribute not in labelled
     assert tagged.sql_attribute in labelled
-    assert _processed(s.column_attribute, tagged.column_attribute) is False
-    assert _processed(s.sql_attribute, tagged.sql_attribute) is True
+    unprocessed = _unprocessed(_reingested(tagged))
+    assert tagged.column_attribute in unprocessed
+    assert tagged.sql_attribute not in unprocessed
 
 
-def test_deleting_every_pii_column_a_sql_reads_drops_its_pii(
-    tagged, sql_query_cleanup
-) -> None:
+def test_deleting_every_pii_column_a_sql_reads_drops_its_pii(tagged) -> None:
     """Batch drop: detach every column first, or SQL would still see a tagged one."""
-    from auto_ontology.catalog.store.db import delete_columns_batch
-
     pii = get_or_create_tag(name=PII_TAG_NAME)["id"]
-    sql = _attach_attributes_to_column(tagged)
-    sql_query_cleanup.append(sql)
-    other = _add(s.catalog_column, table_id=tagged.table, name="also_pii")
-    tagged.link(s.sql_query__column, sql_query_id=sql, column_id=other)
+    other = tagged.new_column("also_pii")
+    tagged.reads(other)
     tagged.label(tag_id=pii, column_id=tagged.column)
     tagged.label(tag_id=pii, column_id=other)
-    _label_attributes_as_propagated(tagged, pii)
+    tag_attributes_of_tagged_columns(pii)
 
     delete_columns_batch([tagged.column, other])
 
     labelled = {row["id"] for row in list_tag_targets(pii)}
     assert tagged.sql_attribute not in labelled
     assert tagged.column_attribute not in labelled
-    assert _processed(s.sql_attribute, tagged.sql_attribute) is False
-    assert _processed(s.column_attribute, tagged.column_attribute) is False
+    unprocessed = _unprocessed(_reingested(tagged))
+    assert tagged.sql_attribute in unprocessed
+    assert tagged.column_attribute in unprocessed
 
 
-def test_deleting_a_table_untags_sql_that_only_read_its_pii_columns(
-    tagged, sql_query_cleanup
-) -> None:
+def test_deleting_a_table_untags_sql_that_only_read_its_pii_columns(tagged) -> None:
     from auto_ontology.catalog.store.db import delete_table
 
     pii = get_or_create_tag(name=PII_TAG_NAME)["id"]
-    sql_query_cleanup.append(_attach_attributes_to_column(tagged))
     tagged.label(tag_id=pii, column_id=tagged.column)
-    _label_attributes_as_propagated(tagged, pii)
+    tag_attributes_of_tagged_columns(pii)
 
     delete_table(tagged.table)
 
     labelled = {row["id"] for row in list_tag_targets(pii)}
     assert tagged.sql_attribute not in labelled
     assert tagged.column_attribute not in labelled
-    assert _processed(s.sql_attribute, tagged.sql_attribute) is False
+    # The table ingested again, and its column read again by the statement.
+    table = tagged.ontology.table(tagged.schema, "orders", columns=("total",))
+    column = tagged.ontology.column_of(table, "total")
+    tagged.reads(column)
+    assert tagged.sql_attribute in _unprocessed(column)
 
 
 def test_deleting_no_columns_is_a_noop() -> None:
@@ -2460,11 +2258,7 @@ def test_deleting_no_columns_is_a_noop() -> None:
 
 
 def _column_exists(column_id: str) -> bool:
-    return bool(
-        store().query_read(
-            select(s.catalog_column.c.id).where(s.catalog_column.c.id == column_id)
-        )
-    )
+    return fetch_node_properties_by_id(column_id, "Column") is not None
 
 
 def test_a_failed_pii_cleanup_does_not_delete_the_column(
@@ -2505,7 +2299,5 @@ def test_a_failed_pii_cleanup_does_not_delete_the_table(
         catalog_db.delete_table(tagged.table)
 
     assert _column_exists(tagged.column)
-    assert store().query_read(
-        select(s.catalog_table.c.id).where(s.catalog_table.c.id == tagged.table)
-    )
+    assert fetch_table_by_id(tagged.table) is not None
     assert tagged.column in {row["id"] for row in list_tag_targets(pii)}

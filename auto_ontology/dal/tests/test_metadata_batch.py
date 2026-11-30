@@ -21,37 +21,19 @@ has nothing to say about it.
 
 from __future__ import annotations
 
-import os
-import uuid
-
 import pytest
 
-pytest.importorskip("sqlalchemy")
-
-from sqlalchemy import select  # noqa: E402
-
-from auto_ontology.dal import schema as s  # noqa: E402
-from auto_ontology.dal.ops import insert_returning  # noqa: E402
-from auto_ontology.dal.datasources import apply_metadata_batch  # noqa: E402
-from auto_ontology.dal.session import store  # noqa: E402
+from auto_ontology.dal.datasources import (
+    apply_metadata_batch,
+    fetch_node_properties_by_id,
+)
+from auto_ontology.dal.tests.builders import Ontology
 
 
-@pytest.fixture(scope="module", autouse=True)
-def require_schema():
-    if not os.environ.get("MYSQL_USER"):
-        pytest.skip("MYSQL_* not set")
-    try:
-        store().query_read(f"SELECT 1 FROM {s.catalog_column.name} LIMIT 1")
-    except Exception as exc:  # noqa: BLE001
-        pytest.skip(f"auto_ontology schema unavailable: {exc}")
-
-
-def _add(table, **values) -> str:
-    return insert_returning(table, values, [table.c.id])[0]["id"]
-
-
-def _row(table, row_id: str) -> dict:
-    return dict(store().query_read(select(table).where(table.c.id == row_id))[0])
+def _row(label: str, row_id: str) -> dict:
+    row = fetch_node_properties_by_id(row_id, label)
+    assert row is not None
+    return row
 
 
 class _Catalog:
@@ -61,28 +43,23 @@ class _Catalog:
     that forgets to qualify by table would hit both.
     """
 
-    def __init__(self, name: str) -> None:
+    def __init__(self, ontology: Ontology, name: str) -> None:
         self.name = name
-        self.db = _add(s.catalog_database, name=name)
-        self.schema = _add(s.catalog_schema, database_id=self.db, name="public")
-        self.orders = _add(s.catalog_table, schema_id=self.schema, name="orders")
-        self.items = _add(s.catalog_table, schema_id=self.schema, name="items")
-        self.orders_id = _add(s.catalog_column, table_id=self.orders, name="id")
-        self.orders_total = _add(s.catalog_column, table_id=self.orders, name="total")
-        self.items_id = _add(s.catalog_column, table_id=self.items, name="id")
+        self.db = ontology.database(name)
+        self.schema = ontology.schema(self.db, "public")
+        self.orders = ontology.table(self.schema, "orders", columns=["id", "total"])
+        self.items = ontology.table(self.schema, "items", columns=["id"])
+        self.orders_id = ontology.column_of(self.orders, "id")
+        self.orders_total = ontology.column_of(self.orders, "total")
+        self.items_id = ontology.column_of(self.items, "id")
 
 
 @pytest.fixture
-def catalogs():
+def catalogs(ontology: Ontology):
     """Two catalogs with identical names inside them."""
-    prefix = f"mdb-{uuid.uuid4().hex[:8]}"
-    target = _Catalog(f"{prefix}-target")
-    other = _Catalog(f"{prefix}-other")
-    yield target, other
-    for db in (target.db, other.db):
-        store().query_write(
-            s.catalog_database.delete().where(s.catalog_database.c.id == db)
-        )
+    target = _Catalog(ontology, f"{ontology.prefix}-target")
+    other = _Catalog(ontology, f"{ontology.prefix}-other")
+    return target, other
 
 
 def test_fills_empty_descriptions(catalogs):
@@ -100,8 +77,8 @@ def test_fills_empty_descriptions(catalogs):
         ],
     )
 
-    assert _row(s.catalog_table, target.orders)["description"] == "customer orders"
-    column = _row(s.catalog_column, target.orders_total)
+    assert _row("Table", target.orders)["description"] == "customer orders"
+    column = _row("Column", target.orders_total)
     assert column["description"] == "order total"
     assert column["sample_values"] == "1,2,3"
 
@@ -129,8 +106,8 @@ def test_curated_values_survive_a_batch_with_nothing_to_say(catalogs):
         [{"table_name": "orders", "column_name": "total"}],
     )
 
-    assert _row(s.catalog_table, target.orders)["description"] == "curated"
-    column = _row(s.catalog_column, target.orders_total)
+    assert _row("Table", target.orders)["description"] == "curated"
+    column = _row("Column", target.orders_total)
     assert column["description"] == "curated"
     assert column["sample_values"] == "a,b"
 
@@ -144,8 +121,8 @@ def test_columns_are_scoped_to_their_table(catalogs):
         [{"table_name": "orders", "column_name": "id", "description": "order id"}],
     )
 
-    assert _row(s.catalog_column, target.orders_id)["description"] == "order id"
-    assert _row(s.catalog_column, target.items_id)["description"] is None
+    assert _row("Column", target.orders_id)["description"] == "order id"
+    assert _row("Column", target.items_id)["description"] is None
 
 
 def test_never_crosses_a_database(catalogs):
@@ -164,9 +141,9 @@ def test_never_crosses_a_database(catalogs):
     )
 
     for row_id in (other.orders, other.items):
-        assert _row(s.catalog_table, row_id)["description"] is None
+        assert _row("Table", row_id)["description"] is None
     for row_id in (other.orders_id, other.items_id):
-        assert _row(s.catalog_column, row_id)["description"] is None
+        assert _row("Column", row_id)["description"] is None
 
 
 def test_multi_row_batch_applies_to_every_row(catalogs):
@@ -185,11 +162,11 @@ def test_multi_row_batch_applies_to_every_row(catalogs):
         ],
     )
 
-    assert _row(s.catalog_table, target.orders)["description"] == "orders desc"
-    assert _row(s.catalog_table, target.items)["description"] == "items desc"
-    assert _row(s.catalog_column, target.orders_id)["description"] == "oid"
-    assert _row(s.catalog_column, target.orders_total)["description"] == "tot"
-    assert _row(s.catalog_column, target.items_id)["description"] == "iid"
+    assert _row("Table", target.orders)["description"] == "orders desc"
+    assert _row("Table", target.items)["description"] == "items desc"
+    assert _row("Column", target.orders_id)["description"] == "oid"
+    assert _row("Column", target.orders_total)["description"] == "tot"
+    assert _row("Column", target.items_id)["description"] == "iid"
 
 
 @pytest.mark.parametrize("empty", [[], None])
@@ -201,7 +178,7 @@ def test_empty_batch_is_a_no_op(catalogs, empty):
     )
     apply_metadata_batch(target.name, empty, empty)
 
-    assert _row(s.catalog_table, target.orders)["description"] == "d"
+    assert _row("Table", target.orders)["description"] == "d"
 
 
 def test_unknown_names_are_ignored(catalogs):
@@ -213,4 +190,4 @@ def test_unknown_names_are_ignored(catalogs):
         [{"table_name": "not_a_table", "column_name": "id", "description": "x"}],
     )
 
-    assert _row(s.catalog_table, target.orders)["description"] is None
+    assert _row("Table", target.orders)["description"] is None

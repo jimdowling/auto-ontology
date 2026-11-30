@@ -19,35 +19,19 @@ Needs a migrated database and skips without one.
 
 from __future__ import annotations
 
-import os
 import uuid
 
 import pytest
 
-pytest.importorskip("sqlalchemy")
-
-from auto_ontology.dal import schema as s  # noqa: E402
-from auto_ontology.dal.session import store  # noqa: E402
-from auto_ontology.dal.types import new_id  # noqa: E402
-from auto_ontology.dal.users import (  # noqa: E402
+from auto_ontology.dal.tests.builders import Ontology
+from auto_ontology.dal.users import (
     get_accessible_catalog_ids_for_zones,
     resolve_accessible_catalog_ids,
-    resolve_table_filter,
 )
 
 
-@pytest.fixture(scope="module", autouse=True)
-def require_schema():
-    if not os.environ.get("MYSQL_USER"):
-        pytest.skip("MYSQL_* not set")
-    try:
-        store().query_read(f"SELECT 1 FROM {s.zone_target.name} LIMIT 1")
-    except Exception as exc:  # noqa: BLE001
-        pytest.skip(f"auto_ontology schema unavailable: {exc}")
-
-
 @pytest.fixture
-def catalog():
+def catalog(ontology: Ontology) -> dict[str, str]:
     """Two databases, each with two schemas of two tables.
 
     Enough shape that "everything" and "the right subset" are different
@@ -56,44 +40,29 @@ def catalog():
     """
     prefix = f"z-{uuid.uuid4().hex[:8]}"
     ids: dict[str, str] = {"prefix": prefix}
-
-    def insert(table, **values) -> str:
-        values["id"] = new_id()
-        store().query_write(table.insert().values(**values))
-        return values["id"]
-
     for db_n in (1, 2):
-        db_name = f"{prefix}-db{db_n}"
-        db_id = insert(s.catalog_database, name=db_name)
+        db_id = ontology.database(f"{prefix}-db{db_n}")
         ids[f"db{db_n}"] = db_id
         for sch_n in (1, 2):
-            schema_id = insert(s.catalog_schema, database_id=db_id, name=f"sch{sch_n}")
+            schema_id = ontology.schema(db_id, f"sch{sch_n}")
             ids[f"db{db_n}.sch{sch_n}"] = schema_id
             for tbl_n in (1, 2):
-                table_id = insert(
-                    s.catalog_table, schema_id=schema_id, name=f"t{tbl_n}"
+                ids[f"db{db_n}.sch{sch_n}.t{tbl_n}"] = ontology.table(
+                    schema_id, f"t{tbl_n}"
                 )
-                ids[f"db{db_n}.sch{sch_n}.t{tbl_n}"] = table_id
-
-    yield ids
-
-    # Zones share the fixture's prefix so they can be cleaned up with it. They
-    # did not, originally, and leaked ~8 rows per run into a shared store --
-    # which `test_golden`'s `zones.list_zones` comparison eventually caught,
-    # since it reads whatever is actually there.
-    store().query_write(s.zone.delete().where(s.zone.c.name.like(f"{prefix}%")))
-    store().query_write(
-        s.catalog_database.delete().where(s.catalog_database.c.name.like(f"{prefix}%"))
-    )
+    return ids
 
 
-def _zone_over(prefix: str, **target) -> str:
-    zone_id = new_id()
-    store().query_write(
-        s.zone.insert().values(id=zone_id, name=f"{prefix}-zone-{uuid.uuid4().hex[:8]}")
-    )
-    store().query_write(s.zone_target.insert().values(zone_id=zone_id, **target))
-    return zone_id
+@pytest.fixture
+def zone_over(ontology: Ontology, catalog: dict[str, str]):
+    """A zone over one catalog item, by its id."""
+
+    def make(item_id: str) -> str:
+        return ontology.zone(
+            f"{catalog['prefix']}-zone-{uuid.uuid4().hex[:8]}", items=[item_id]
+        )
+
+    return make
 
 
 # --------------------------------------------------------------------------
@@ -101,8 +70,8 @@ def _zone_over(prefix: str, **target) -> str:
 # --------------------------------------------------------------------------
 
 
-def test_database_grant_admits_its_schemas_and_tables(catalog) -> None:
-    zone = _zone_over(catalog["prefix"], database_id=catalog["db1"])
+def test_database_grant_admits_its_schemas_and_tables(catalog, zone_over) -> None:
+    zone = zone_over(catalog["db1"])
     got = get_accessible_catalog_ids_for_zones([zone])
 
     assert got["db_ids"] == {catalog["db1"]}
@@ -115,8 +84,8 @@ def test_database_grant_admits_its_schemas_and_tables(catalog) -> None:
     }
 
 
-def test_schema_grant_admits_its_parent_and_its_tables(catalog) -> None:
-    zone = _zone_over(catalog["prefix"], schema_id=catalog["db1.sch1"])
+def test_schema_grant_admits_its_parent_and_its_tables(catalog, zone_over) -> None:
+    zone = zone_over(catalog["db1.sch1"])
     got = get_accessible_catalog_ids_for_zones([zone])
 
     assert got["db_ids"] == {catalog["db1"]}, "the parent database is needed to render"
@@ -124,14 +93,14 @@ def test_schema_grant_admits_its_parent_and_its_tables(catalog) -> None:
     assert got["table_ids"] == {catalog["db1.sch1.t1"], catalog["db1.sch1.t2"]}
 
 
-def test_table_grant_admits_its_ancestors_only(catalog) -> None:
+def test_table_grant_admits_its_ancestors_only(catalog, zone_over) -> None:
     """The case a transitive expansion gets wrong.
 
     Granting one table admits its schema so the tree can be drawn — but must
     **not** then admit that schema's other tables, which would hand over data
     the zone never granted.
     """
-    zone = _zone_over(catalog["prefix"], table_id=catalog["db1.sch1.t1"])
+    zone = zone_over(catalog["db1.sch1.t1"])
     got = get_accessible_catalog_ids_for_zones([zone])
 
     assert got["db_ids"] == {catalog["db1"]}
@@ -142,9 +111,9 @@ def test_table_grant_admits_its_ancestors_only(catalog) -> None:
     )
 
 
-def test_grants_from_several_zones_are_unioned(catalog) -> None:
-    zone_a = _zone_over(catalog["prefix"], table_id=catalog["db1.sch1.t1"])
-    zone_b = _zone_over(catalog["prefix"], table_id=catalog["db2.sch2.t2"])
+def test_grants_from_several_zones_are_unioned(catalog, zone_over) -> None:
+    zone_a = zone_over(catalog["db1.sch1.t1"])
+    zone_b = zone_over(catalog["db2.sch2.t2"])
 
     got = get_accessible_catalog_ids_for_zones([zone_a, zone_b])
 
@@ -152,8 +121,8 @@ def test_grants_from_several_zones_are_unioned(catalog) -> None:
     assert got["db_ids"] == {catalog["db1"], catalog["db2"]}
 
 
-def test_other_databases_are_never_admitted(catalog) -> None:
-    zone = _zone_over(catalog["prefix"], database_id=catalog["db1"])
+def test_other_databases_are_never_admitted(catalog, zone_over) -> None:
+    zone = zone_over(catalog["db1"])
     got = get_accessible_catalog_ids_for_zones([zone])
 
     assert catalog["db2"] not in got["db_ids"]
@@ -173,51 +142,33 @@ def test_unknown_zone_grants_nothing(catalog) -> None:
 # --------------------------------------------------------------------------
 # The filter contract
 # --------------------------------------------------------------------------
+#
+# A reader binds ``resolve_accessible_catalog_ids(...)["table_ids"]`` as its
+# filter (plan D18): ``None`` for none, an empty set denying. The SQL
+# predicate it replaces is tested in ``test_users_sql_only.py``.
 
 
 def test_none_means_unscoped_not_empty(catalog) -> None:
     """``None`` is the whole catalog; ``[]`` is nothing. Conflating them is a bug."""
     assert resolve_accessible_catalog_ids(None) is None
 
-    predicate = resolve_table_filter(None, s.catalog_table.c.id)
-    assert predicate is None, "None must mean no restriction at all"
-
 
 def test_empty_zone_list_denies_everything(catalog) -> None:
-    predicate = resolve_table_filter([], s.catalog_table.c.id)
-    assert predicate is not None, "an empty zone list must deny, not permit"
-
-    rows = store().query_read(s.catalog_table.select().where(predicate))
-    assert rows == []
+    granted = resolve_accessible_catalog_ids([])
+    assert granted is not None, "an empty zone list must deny, not permit"
+    assert granted["table_ids"] == set()
 
 
-def test_filter_admits_exactly_the_granted_tables(catalog) -> None:
-    zone = _zone_over(catalog["prefix"], schema_id=catalog["db1.sch1"])
-    predicate = resolve_table_filter([zone], s.catalog_table.c.id)
+def test_filter_admits_exactly_the_granted_tables(catalog, zone_over) -> None:
+    zone = zone_over(catalog["db1.sch1"])
 
-    rows = store().query_read(s.catalog_table.select().where(predicate))
-    assert {r["id"] for r in rows} == {
-        catalog["db1.sch1.t1"],
-        catalog["db1.sch1.t2"],
-    }
+    granted = resolve_accessible_catalog_ids([zone])
 
-
-def test_filter_works_on_a_plain_id_column_too(catalog) -> None:
-    """``column_attribute.table_id`` is a bare text column, not a foreign key.
-
-    The filter has to apply to it as readily as to a real key, since that is
-    how the semantic tier is scoped.
-    """
-    zone = _zone_over(catalog["prefix"], table_id=catalog["db1.sch1.t1"])
-    predicate = resolve_table_filter([zone], s.column_attribute.c.table_id)
-    assert predicate is not None
+    assert granted is not None
+    assert granted["table_ids"] == {catalog["db1.sch1.t1"], catalog["db1.sch1.t2"]}
 
 
 def test_prefetched_ids_are_reused_not_requeried(catalog) -> None:
     """Threading a resolved result through must not re-resolve it."""
     prefetched = {"db_ids": set(), "schema_ids": set(), "table_ids": {"sentinel"}}
-    predicate = resolve_table_filter(
-        ["ignored"], s.catalog_table.c.id, data_ids_by_zone=prefetched
-    )
-    compiled = str(predicate.compile(compile_kwargs={"literal_binds": True}))
-    assert "sentinel" in compiled
+    assert resolve_accessible_catalog_ids(["ignored"], prefetched) is prefetched

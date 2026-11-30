@@ -25,134 +25,103 @@ import uuid
 
 import pytest
 
-pytest.importorskip("sqlalchemy")
-
-from sqlalchemy import select  # noqa: E402
-
-from auto_ontology.dal import model_interchange as mi  # noqa: E402
-from auto_ontology.dal import session  # noqa: E402
-from auto_ontology.dal import schema as s  # noqa: E402
-from auto_ontology.dal.ops import insert_returning  # noqa: E402
-from auto_ontology.dal.session import store  # noqa: E402
-from auto_ontology.semantic.constants import SEMANTIC_SOURCE  # noqa: E402
-from auto_ontology.server.model_interchange.schemas import (  # noqa: E402
+from auto_ontology._dal_switch import graph_mode
+from auto_ontology.catalog.store.rows import resolve_id
+from auto_ontology.catalog.store.schemas import get_schema_tables
+from auto_ontology.dal import model_interchange as mi
+from auto_ontology.dal import session
+from auto_ontology.dal.attributes import fetch_semantic_fk_join_groups
+from auto_ontology.dal.datasources import fetch_node_properties_by_id
+from auto_ontology.dal.terms import (
+    fetch_all_terms,
+    fetch_term_table_pairs,
+    fetch_terms_by_ids,
+    upsert_table_term,
+)
+from auto_ontology.dal.tests.builders import Ontology
+from auto_ontology.server.model_interchange.schemas import (
     ModelSqlAttribute,
 )
-
-
-@pytest.fixture(scope="module", autouse=True)
-def require_schema():
-    if not os.environ.get("MYSQL_USER"):
-        pytest.skip("MYSQL_* not set")
-    try:
-        store().query_read(f"SELECT 1 FROM {s.catalog_database.name} LIMIT 1")
-    except Exception as exc:  # noqa: BLE001
-        pytest.skip(f"auto_ontology schema unavailable: {exc}")
-
-
-def _add(table, **values) -> str:
-    return insert_returning(table, values, [table.c.id])[0]["id"]
-
-
-def _link(table, **values) -> None:
-    store().query_write(table.insert().values(**values))
 
 
 class World:
     """A small but complete catalog: two tables, a key, a term, an attribute."""
 
-    def __init__(self, prefix: str) -> None:
-        self.prefix = prefix
-        self.database = _add(s.catalog_database, name=prefix)
-        self.schema = _add(s.catalog_schema, database_id=self.database, name="public")
+    def __init__(self, ontology: Ontology, schema: str = "public") -> None:
+        self.ontology = ontology
+        self.prefix = prefix = ontology.prefix
+        self.database = ontology.database(prefix)
+        self.schema = ontology.schema(self.database, schema)
 
-        self.orders = _add(
-            s.catalog_table,
-            schema_id=self.schema,
-            name="orders",
+        self.orders = ontology.table(
+            self.schema,
+            "orders",
             description="an order",
             table_type="base table",
             pk=["id"],
         )
-        self.customers = _add(s.catalog_table, schema_id=self.schema, name="customers")
-        self.order_id = _add(
-            s.catalog_column,
-            table_id=self.orders,
-            name="id",
+        self.customers = ontology.table(self.schema, "customers")
+        self.order_id = ontology.column(
+            self.orders,
+            "id",
             data_type="integer",
             ordinal_position=1,
             is_nullable=False,
         )
-        self.customer_ref = _add(
-            s.catalog_column,
-            table_id=self.orders,
-            name="customer_id",
+        self.customer_ref = ontology.column(
+            self.orders,
+            "customer_id",
             data_type="integer",
             ordinal_position=2,
             is_nullable=True,
         )
-        self.customer_id = _add(
-            s.catalog_column,
-            table_id=self.customers,
-            name="id",
+        self.customer_id = ontology.column(
+            self.customers,
+            "id",
             data_type="integer",
             ordinal_position=1,
             is_nullable=False,
         )
-        _link(
-            s.column__foreign_key,
-            source_column_id=self.customer_ref,
-            target_column_id=self.customer_id,
-        )
-        _link(
-            s.table__join,
-            source_table_id=self.orders,
-            target_table_id=self.customers,
-            join_columns=[{"source": "customer_id", "target": "id"}],
+        ontology.foreign_key(self.customer_ref, self.customer_id)
+        ontology.table_join(
+            self.orders, self.customers, [{"source": "customer_id", "target": "id"}]
         )
 
-        self.term = _add(
-            s.term,
-            name=f"{prefix}-Order",
-            description="a purchase",
-            source=SEMANTIC_SOURCE,
+        self.term = ontology.term(
+            f"{prefix}-Order", represents=[self.orders], description="a purchase"
         )
-        _link(s.table__term, table_id=self.orders, term_id=self.term)
-        self.attribute = _add(
-            s.column_attribute,
-            name=f"{prefix}-order-id",
-            description="the identifier",
-            source_column="id",
-            term_name=f"{prefix}-Order",
-            table_id=self.orders,
-        )
-        _link(
-            s.column__has_attribute,
+        self.attribute = ontology.attribute(
+            f"{prefix}-order-id",
+            term_id=self.term,
             column_id=self.order_id,
-            attribute_id=self.attribute,
+            description="the identifier",
         )
-        _link(s.column_attribute__term, attribute_id=self.attribute, term_id=self.term)
-        _link(
-            s.column__semantic_fk,
-            column_id=self.customer_ref,
-            attribute_id=self.attribute,
-        )
+        ontology.semantic_fk(self.customer_ref, self.attribute)
 
+    def copy(self) -> str:
+        """The name an import copies this catalog to, deleted with the test's
+        ontology."""
+        target = f"{self.prefix}-copy"
+        self.ontology.adopt_database(target)
+        return target
 
-def _cleanup(prefix: str) -> None:
-    store().query_write(
-        s.catalog_database.delete().where(s.catalog_database.c.name.like(f"{prefix}%"))
-    )
-    for table in (s.term, s.column_attribute, s.sql_attribute, s.custom_analysis):
-        store().query_write(table.delete().where(table.c.name.like(f"{prefix}%")))
+    def other_table(self, name: str = "elsewhere") -> str:
+        """A table of another database of the test's."""
+        database = self.ontology.database(f"{self.prefix}-other")
+        return self.ontology.table(self.ontology.schema(database), name)
 
 
 @pytest.fixture
-def world():
-    prefix = f"m-{uuid.uuid4().hex[:8]}"
-    w = World(prefix)
-    yield w
-    _cleanup(prefix)
+def world(ontology: Ontology) -> World:
+    return World(ontology)
+
+
+def _database_id(name: str) -> str | None:
+    return resolve_id("Database", {"name": name})
+
+
+def _term_exists(term_id: str) -> bool:
+    return bool(fetch_terms_by_ids([term_id]))
 
 
 def _reid(document, seed: str):
@@ -218,7 +187,7 @@ def _document(world: World):
     ids=["valid-control", "unresolved-column"],
 )
 def test_bound_import_does_not_publish_analysis_with_an_unresolved_column(
-    world: World,
+    ontology: Ontology,
     monkeypatch: pytest.MonkeyPatch,
     condition_column: str,
     should_publish: bool,
@@ -258,11 +227,7 @@ def test_bound_import_does_not_publish_analysis_with_an_unresolved_column(
             f"CREATE TABLE {schema}.orders (id integer, customer_id integer)"
         )
         source.execute(f"INSERT INTO {schema}.orders VALUES (1, 9), (2, 20)")
-        store().query_write(
-            s.catalog_schema.update()
-            .where(s.catalog_schema.c.id == world.schema)
-            .values(name=schema)
-        )
+        world = World(ontology, schema=schema)
         sql = (
             f"SELECT SUM(CASE WHEN {condition_column} >= 20 THEN customer_id END) "
             f"AS bulk_units FROM {schema}.orders"
@@ -325,35 +290,45 @@ def test_bound_import_does_not_publish_analysis_with_an_unresolved_column(
 # --------------------------------------------------------------------------
 
 
+def _columns_of(document, table_name: str) -> dict:
+    return {
+        column.name: column
+        for database in document.data_layer.databases
+        for schema in database.schemas
+        for table in schema.tables
+        if table.name == table_name
+        for column in table.columns
+    }
+
+
 def test_nullability_survives_the_export(world) -> None:
     """Bug 3, asserted against both stored values.
 
     `bool('NO')` is `True`, so before this every column exported as nullable —
     and nothing failed, because a bool is exactly what the schema expects.
     """
-    document = _document(world)
-    columns = {
-        column.name: column
-        for database in document.data_layer.databases
-        for schema in database.schemas
-        for table in schema.tables
-        if table.name == "orders"
-        for column in table.columns
-    }
+    columns = _columns_of(_document(world), "orders")
     assert columns["id"].is_nullable is False
     assert columns["customer_id"].is_nullable is True
 
 
-def test_an_undetermined_column_exports_as_nullable() -> None:
+def test_an_undetermined_column_exports_as_nullable(world, ontology) -> None:
     """NULL means the connector could not tell, and absent has always meant
     nullable — the permissive reading for a constraint we cannot prove.
 
     The export schema types ``is_nullable`` as a plain ``bool``, so this is the
     one place the store's three states collapse into two.
     """
-    assert mi._nullable_or_default(None) is True
-    assert mi._nullable_or_default(True) is True
-    assert mi._nullable_or_default(False) is False
+    notes = ontology.table(world.schema, "notes")
+    ontology.column(notes, "unknown", ordinal_position=1)
+    ontology.column(notes, "yes", ordinal_position=2, is_nullable=True)
+    ontology.column(notes, "no", ordinal_position=3, is_nullable=False)
+
+    columns = _columns_of(_document(world), "notes")
+
+    assert columns["unknown"].is_nullable is True
+    assert columns["yes"].is_nullable is True
+    assert columns["no"].is_nullable is False
 
 
 # --------------------------------------------------------------------------
@@ -396,7 +371,7 @@ def test_export_carries_keys_joins_and_semantics(world) -> None:
     ] == [(world.customer_ref, world.attribute, True)]
 
 
-def test_an_empty_id_list_exports_everything_not_nothing(world) -> None:
+def test_an_empty_id_list_exports_everything_not_nothing(world, ontology) -> None:
     """
 
     Reading it the other way would silently produce an empty document, which
@@ -414,32 +389,21 @@ def test_an_empty_id_list_exports_everything_not_nothing(world) -> None:
     # A *second* database, created here rather than assumed: the fixture builds
     # exactly one, so asserting `> 1` against whatever else happens to be in the
     # store passes only on a developer's dirty database and fails on a clean one.
-    other = _add(s.catalog_database, name=f"{world.prefix}-second")
+    other = ontology.database(f"{world.prefix}-second")
     # Down to a column: the export walks the whole hierarchy and joins through
     # catalog_column, so a database with no columns does not appear at all.
-    other_schema = _add(s.catalog_schema, database_id=other, name="shop")
-    other_table = _add(s.catalog_table, schema_id=other_schema, name="elsewhere")
-    _add(
-        s.catalog_column,
-        table_id=other_table,
-        name="id",
-        data_type="integer",
-        ordinal_position=1,
-    )
-    try:
-        ids_again = {
-            database.id
-            for database in mi.assemble_export_document(
-                mi.fetch_export_rows([]),
-                dialect_by_db_name={},
-                sql_column_resolver=lambda sql, database_name: [],
-            ).data_layer.databases
-        }
-        assert {world.database, other} <= ids_again
-    finally:
-        store().query_write(
-            s.catalog_database.delete().where(s.catalog_database.c.id == other)
-        )
+    other_table = ontology.table(ontology.schema(other, "shop"), "elsewhere")
+    ontology.column(other_table, "id", data_type="integer", ordinal_position=1)
+
+    ids_again = {
+        database.id
+        for database in mi.assemble_export_document(
+            mi.fetch_export_rows([]),
+            dialect_by_db_name={},
+            sql_column_resolver=lambda sql, database_name: [],
+        ).data_layer.databases
+    }
+    assert {world.database, other} <= ids_again
 
 
 def test_validate_database_ids_rejects_an_unknown_one(world) -> None:
@@ -454,18 +418,10 @@ def test_validate_accepts_an_empty_list() -> None:
     mi.validate_database_ids([])
 
 
-def test_a_join_leaving_the_scope_is_not_exported(world) -> None:
+def test_a_join_leaving_the_scope_is_not_exported(world, ontology) -> None:
     """Otherwise the document carries a join the importer cannot resolve."""
-    other_prefix = f"{world.prefix}-other"
-    other_db = _add(s.catalog_database, name=other_prefix)
-    other_schema = _add(s.catalog_schema, database_id=other_db, name="public")
-    outside = _add(s.catalog_table, schema_id=other_schema, name="elsewhere")
-    _link(
-        s.table__join,
-        source_table_id=world.orders,
-        target_table_id=outside,
-        join_columns=[{"source": "x", "target": "y"}],
-    )
+    outside = world.other_table()
+    ontology.table_join(world.orders, outside, [{"source": "x", "target": "y"}])
 
     document = _document(world)
     targets = {join.target_table_id for join in document.data_layer.joins}
@@ -478,78 +434,58 @@ def test_a_join_leaving_the_scope_is_not_exported(world) -> None:
 # --------------------------------------------------------------------------
 
 
-def test_importing_an_export_into_an_empty_store_recreates_it(world) -> None:
-    target = f"{world.prefix}-copy"
+def _copy(world: World):
+    """An export of *world* as another deployment's, for the copy database."""
+    target = world.copy()
     document = _reid(_document(world), target)
     document.data_layer.databases[0].schemas[0].database_name = target
+    return target, document
+
+
+def test_importing_an_export_into_an_empty_store_recreates_it(world) -> None:
+    target, document = _copy(world)
     document.semantic_layer.semantic_fks[0].use_in_join_paths = False
 
-    try:
-        summary = mi.apply_import_model(document, replace=False)
+    summary = mi.apply_import_model(document, replace=False)
 
-        assert summary["created"]["databases"] == 1
-        assert summary["created"]["tables"] == 2
-        assert summary["created"]["columns"] == 3
-        assert summary["created"]["terms"] == 1
-        assert summary["created"]["column_attributes"] == 1
+    assert summary["created"]["databases"] == 1
+    assert summary["created"]["tables"] == 2
+    assert summary["created"]["columns"] == 3
+    assert summary["created"]["terms"] == 1
+    assert summary["created"]["column_attributes"] == 1
 
-        copied = store().query_read(
-            select(s.catalog_database.c.id).where(s.catalog_database.c.name == target)
-        )
-        assert copied
-        copied_semantic_fk = store().query_read(
-            select(s.column__semantic_fk.c.use_in_join_paths)
-            .select_from(
-                s.column__semantic_fk.join(
-                    s.catalog_column,
-                    s.catalog_column.c.id == s.column__semantic_fk.c.column_id,
-                )
-            )
-            .where(
-                s.catalog_column.c.imported_id
-                == document.semantic_layer.semantic_fks[0].column_id
-            )
-        )
-        assert copied_semantic_fk == [{"use_in_join_paths": False}]
-    finally:
-        _cleanup(f"{world.prefix}-copy")
+    assert _database_id(target)
+    copied_semantic_fk = [
+        row["use_in_join_paths"] for row in fetch_semantic_fk_join_groups(target)
+    ]
+    assert copied_semantic_fk == [False]
 
 
 def test_fallback_term_provenance_survives_the_round_trip(world) -> None:
-    store().query_write(
-        s.term.update()
-        .where(s.term.c.id == world.term)
-        .values(
-            generation_status="fallback",
-            generation_note="the model returned no structured result",
-        )
+    upsert_table_term(
+        f"{world.prefix}-Order",
+        "a purchase",
+        world.orders,
+        fallback_reason="the model returned no structured result",
     )
-    target = f"{world.prefix}-copy"
-    document = _reid(_document(world), target)
-    document.data_layer.databases[0].schemas[0].database_name = target
+    target, document = _copy(world)
     exported_term = document.semantic_layer.terms[0]
 
-    try:
-        assert exported_term.generation_status == "fallback"
-        assert (
-            exported_term.generation_note == "the model returned no structured result"
-        )
+    assert exported_term.generation_status == "fallback"
+    assert exported_term.generation_note == "the model returned no structured result"
 
-        mi.apply_import_model(document, replace=False)
+    mi.apply_import_model(document, replace=False)
 
-        imported = store().query_read(
-            select(s.term.c.generation_status, s.term.c.generation_note).where(
-                s.term.c.imported_id == exported_term.id
-            )
-        )
-        assert imported == [
-            {
-                "generation_status": "fallback",
-                "generation_note": "the model returned no structured result",
-            }
-        ]
-    finally:
-        _cleanup(f"{world.prefix}-copy")
+    copied_id = _database_id(target)
+    assert copied_id is not None
+    imported = mi.assemble_export_document(
+        mi.fetch_export_rows([copied_id]),
+        dialect_by_db_name={},
+        sql_column_resolver=lambda sql, database_name: [],
+    ).semantic_layer.terms
+    assert [(term.generation_status, term.generation_note) for term in imported] == [
+        ("fallback", "the model returned no structured result")
+    ]
 
 
 def test_the_round_trip_is_idempotent(world) -> None:
@@ -559,21 +495,16 @@ def test_the_round_trip_is_idempotent(world) -> None:
     `imported_id` buys, and it is the difference between a re-import being a
     no-op and a re-import doubling the catalog.
     """
-    target = f"{world.prefix}-copy"
-    document = _reid(_document(world), target)
-    document.data_layer.databases[0].schemas[0].database_name = target
+    _, document = _copy(world)
 
-    try:
-        mi.apply_import_model(document, replace=False)
-        second = mi.apply_import_model(document, replace=False)
+    mi.apply_import_model(document, replace=False)
+    second = mi.apply_import_model(document, replace=False)
 
-        assert sum(second["created"].values()) == 0, second["created"]
-        assert second["skipped"]["databases"] == 1
-        assert second["skipped"]["tables"] == 2
-        assert second["skipped"]["columns"] == 3
-        assert second["skipped"]["terms"] == 1
-    finally:
-        _cleanup(f"{world.prefix}-copy")
+    assert sum(second["created"].values()) == 0, second["created"]
+    assert second["skipped"]["databases"] == 1
+    assert second["skipped"]["tables"] == 2
+    assert second["skipped"]["columns"] == 3
+    assert second["skipped"]["terms"] == 1
 
 
 def test_importing_onto_the_source_catalog_adopts_it(world) -> None:
@@ -592,23 +523,28 @@ def test_reimport_updates_semantic_fk_join_path_selection(world) -> None:
 
     mi.apply_import_model(document, replace=False)
 
-    selected = store().query_read(
-        select(s.column__semantic_fk.c.use_in_join_paths).where(
-            s.column__semantic_fk.c.column_id == world.customer_ref,
-            s.column__semantic_fk.c.attribute_id == world.attribute,
-        )
-    )
-    assert selected == [{"use_in_join_paths": False}]
+    selected = [
+        row["use_in_join_paths"]
+        for row in fetch_semantic_fk_join_groups(world.prefix)
+        if row["source_column_id"] == world.customer_ref
+        and row["target_attribute_id"] == world.attribute
+    ]
+    assert selected == [False]
 
 
 def test_an_adopted_row_is_stamped_so_the_next_import_is_faster(world) -> None:
+    # A column: the fixture's join, which only an import writes, adopted the
+    # tables already.
+    def stamp() -> str | None:
+        column = fetch_node_properties_by_id(world.order_id, "Column")
+        assert column is not None
+        return column["imported_id"]
+
+    assert stamp() is None
+
     mi.apply_import_model(_document(world), replace=False)
-    row = store().query_read(
-        select(s.catalog_table.c.imported_id).where(
-            s.catalog_table.c.id == world.orders
-        )
-    )[0]
-    assert row["imported_id"] == world.orders
+
+    assert stamp() == world.order_id
 
 
 def test_nullability_survives_the_whole_round_trip(world) -> None:
@@ -617,32 +553,20 @@ def test_nullability_survives_the_whole_round_trip(world) -> None:
     The export path alone can look correct while the import path writes a value
     that reads back inverted; only a round trip catches that.
     """
-    target = f"{world.prefix}-copy"
-    document = _reid(_document(world), target)
-    document.data_layer.databases[0].schemas[0].database_name = target
+    target, document = _copy(world)
 
-    try:
-        mi.apply_import_model(document, replace=False)
-        copied_id = store().query_read(
-            select(s.catalog_database.c.id).where(s.catalog_database.c.name == target)
-        )[0]["id"]
+    mi.apply_import_model(document, replace=False)
+    copied_id = _database_id(target)
+    assert copied_id is not None
 
-        reexported = mi.assemble_export_document(
-            mi.fetch_export_rows([copied_id]),
-            dialect_by_db_name={},
-            sql_column_resolver=lambda sql, database_name: [],
-        )
-        columns = {
-            column.name: column
-            for schema in reexported.data_layer.databases[0].schemas
-            for table in schema.tables
-            if table.name == "orders"
-            for column in table.columns
-        }
-        assert columns["id"].is_nullable is False
-        assert columns["customer_id"].is_nullable is True
-    finally:
-        _cleanup(f"{world.prefix}-copy")
+    reexported = mi.assemble_export_document(
+        mi.fetch_export_rows([copied_id]),
+        dialect_by_db_name={},
+        sql_column_resolver=lambda sql, database_name: [],
+    )
+    columns = _columns_of(reexported, "orders")
+    assert columns["id"].is_nullable is False
+    assert columns["customer_id"].is_nullable is True
 
 
 def test_an_unresolvable_reference_is_rejected(world) -> None:
@@ -660,101 +584,59 @@ def test_a_failed_import_leaves_nothing_behind(world) -> None:
     The import commits in batches, so this is what keeps a document naming an
     id it does not carry from leaving a catalog with half its semantics on top.
     """
-    target = f"{world.prefix}-copy"
-    document = _reid(_document(world), target)
-    document.data_layer.databases[0].schemas[0].database_name = target
+    target, document = _copy(world)
     # A structural reference, not a `represents` entry: an unresolvable foreign
     # key endpoint is a corrupt document and still raises, whereas a term
     # representing a table outside the export is expected and now skipped.
     document.data_layer.foreign_keys[0].target_column_id = "no-such-column"
 
-    try:
-        with pytest.raises(mi.ModelImportValidationError):
-            mi.apply_import_model(document, replace=False)
+    with pytest.raises(mi.ModelImportValidationError):
+        mi.apply_import_model(document, replace=False)
 
-        assert (
-            store().query_read(
-                select(s.catalog_database.c.id).where(
-                    s.catalog_database.c.name == target
-                )
-            )
-            == []
-        )
-    finally:
-        _cleanup(f"{world.prefix}-copy")
+    assert _database_id(target) is None
 
 
 def test_a_sql_attribute_naming_a_missing_term_is_rejected_first(world) -> None:
-    target = f"{world.prefix}-copy"
-    document = _reid(_document(world), target)
-    document.data_layer.databases[0].schemas[0].database_name = target
+    target, document = _copy(world)
     document.semantic_layer.sql_attributes.manual.append(
         ModelSqlAttribute(
             id=f"{target}-attr", name=f"{target}-attr", sql="SELECT 1", term_id="nope"
         )
     )
 
-    try:
-        with pytest.raises(mi.ModelImportValidationError, match="sql attribute term"):
-            mi.apply_import_model(document, replace=False)
-        assert (
-            store().query_read(
-                select(s.catalog_database.c.id).where(
-                    s.catalog_database.c.name == target
-                )
-            )
-            == []
-        )
-    finally:
-        _cleanup(target)
+    with pytest.raises(mi.ModelImportValidationError, match="sql attribute term"):
+        mi.apply_import_model(document, replace=False)
+    assert _database_id(target) is None
 
 
-def test_an_import_spanning_many_batches_lands_whole(world, monkeypatch) -> None:
+def test_an_import_spanning_many_batches_lands_whole(
+    world, ontology, monkeypatch
+) -> None:
     """Every phase crosses a batch boundary, and the import is the same import."""
-    monkeypatch.setattr(session, "IN_QUERY_BATCH", 2)
-    monkeypatch.setattr(mi, "_DELETE_BATCH", 1)
-    target = f"{world.prefix}-copy"
-    document = _reid(_document(world), target)
-    document.data_layer.databases[0].schemas[0].database_name = target
+    # The batch each store writes and deletes in.
+    if graph_mode():
+        from auto_ontology.store import cypher
 
-    try:
-        first = mi.apply_import_model(document, replace=True)
-        copied = store().query_read(
-            select(s.catalog_database.c.id).where(s.catalog_database.c.name == target)
-        )[0]["id"]
-        copied_table = store().query_read(
-            select(s.catalog_table.c.id)
-            .select_from(
-                s.catalog_table.join(
-                    s.catalog_schema,
-                    s.catalog_schema.c.id == s.catalog_table.c.schema_id,
-                )
-            )
-            .where(s.catalog_schema.c.database_id == copied)
-            .limit(1)
-        )[0]["id"]
-        stale = [
-            _add(s.term, name=f"{target}-Stale{i}", source=SEMANTIC_SOURCE)
-            for i in range(3)
-        ]
-        for term_id in stale:
-            _link(s.table__term, table_id=copied_table, term_id=term_id)
+        monkeypatch.setattr(cypher, "BATCH", 2)
+    else:
+        monkeypatch.setattr(session, "IN_QUERY_BATCH", 2)
+        monkeypatch.setattr(mi, "_DELETE_BATCH", 1)
+    target, document = _copy(world)
 
-        second = mi.apply_import_model(document, replace=True)
+    first = mi.apply_import_model(document, replace=True)
+    copied_table = get_schema_tables(target, "public")["id"].iloc[0]
+    stale = [
+        ontology.term(f"{target}-Stale{i}", represents=[copied_table]) for i in range(3)
+    ]
 
-        assert first["created"]["columns"] == 3
-        assert first["created"]["column_attributes"] == 1
-        assert sum(second["created"].values()) == 0
-        assert (
-            store().query_read(select(s.term.c.id).where(s.term.c.id.in_(stale))) == []
-        )
-        assert store().query_read(
-            select(s.term.c.id).where(
-                s.term.c.imported_id == document.semantic_layer.terms[0].id
-            )
-        )
-    finally:
-        _cleanup(target)
+    second = mi.apply_import_model(document, replace=True)
+
+    assert first["created"]["columns"] == 3
+    assert first["created"]["column_attributes"] == 1
+    assert sum(second["created"].values()) == 0
+    assert fetch_terms_by_ids(stale) == []
+    imported = document.semantic_layer.terms[0].name
+    assert [row["name"] for row in fetch_all_terms(search=imported)] == [imported]
 
 
 # --------------------------------------------------------------------------
@@ -762,22 +644,17 @@ def test_an_import_spanning_many_batches_lands_whole(world, monkeypatch) -> None
 # --------------------------------------------------------------------------
 
 
-def test_replace_drops_a_term_the_payload_omits(world) -> None:
+def test_replace_drops_a_term_the_payload_omits(world, ontology) -> None:
     document = _document(world)
-    stale = _add(
-        s.term,
-        name=f"{world.prefix}-Stale",
-        source=SEMANTIC_SOURCE,
-    )
-    _link(s.table__term, table_id=world.orders, term_id=stale)
+    stale = ontology.term(f"{world.prefix}-Stale", represents=[world.orders])
 
     mi.apply_import_model(document, replace=True)
 
-    assert store().query_read(select(s.term.c.id).where(s.term.c.id == stale)) == []
-    assert store().query_read(select(s.term.c.id).where(s.term.c.id == world.term))
+    assert not _term_exists(stale)
+    assert _term_exists(world.term)
 
 
-def test_a_cross_database_term_stays_importable(world) -> None:
+def test_a_cross_database_term_stays_importable(world, ontology) -> None:
     """A scoped export must be importable on its own.
 
     A Term can be represented by tables in more than one database. `_scoped_ids`
@@ -790,14 +667,8 @@ def test_a_cross_database_term_stays_importable(world) -> None:
     import. Either alone leaves a gap — before both, such an export raised
     ModelImportValidationError and could not be imported anywhere.
     """
-    other_prefix = f"{world.prefix}-other"
-    other_db = _add(s.catalog_database, name=other_prefix)
-    other_schema = _add(s.catalog_schema, database_id=other_db, name="public")
-    outside = _add(s.catalog_table, schema_id=other_schema, name="elsewhere")
-
-    shared = _add(s.term, name=f"{world.prefix}-Shared", source=SEMANTIC_SOURCE)
-    _link(s.table__term, table_id=world.orders, term_id=shared)
-    _link(s.table__term, table_id=outside, term_id=shared)
+    outside = world.other_table()
+    shared = ontology.term(f"{world.prefix}-Shared", represents=[world.orders, outside])
 
     document = _document(world)
     represents = {term.id: term.represents for term in document.semantic_layer.terms}
@@ -811,40 +682,34 @@ def test_a_cross_database_term_stays_importable(world) -> None:
     mi.apply_import_model(document, replace=True)
 
     linked = {
-        row["table_id"]
-        for row in store().query_read(
-            select(s.table__term.c.table_id).where(s.table__term.c.term_id == shared)
-        )
+        pair["table_id"]
+        for pair in fetch_term_table_pairs(term_ids=[shared])
+        if pair["path"] == "REPRESENTS"
     }
     assert world.orders in linked, "the in-scope table is represented"
 
 
-def test_replace_keeps_a_term_that_left_this_databases_scope(world) -> None:
+def test_replace_keeps_a_term_that_left_this_databases_scope(world, ontology) -> None:
     """A term representing a table outside the import is not `replace`'s to drop.
 
     The same all-or-nothing rule the reads and the reset apply: it belongs to
     that other database too.
     """
-    other_prefix = f"{world.prefix}-other"
-    other_db = _add(s.catalog_database, name=other_prefix)
-    other_schema = _add(s.catalog_schema, database_id=other_db, name="public")
-    outside = _add(s.catalog_table, schema_id=other_schema, name="elsewhere")
+    outside = world.other_table()
 
     document = _document(world)
 
     # Created *after* the export, so the payload does not mention it at all.
-    shared = _add(s.term, name=f"{world.prefix}-Shared", source=SEMANTIC_SOURCE)
-    _link(s.table__term, table_id=world.orders, term_id=shared)
-    _link(s.table__term, table_id=outside, term_id=shared)
+    shared = ontology.term(f"{world.prefix}-Shared", represents=[world.orders, outside])
 
     mi.apply_import_model(document, replace=True)
 
-    assert store().query_read(select(s.term.c.id).where(s.term.c.id == shared))
+    assert _term_exists(shared)
 
 
-def test_replace_leaves_the_catalog_alone(world) -> None:
+def test_replace_leaves_the_catalog_alone(world, ontology) -> None:
     """`replace` is about semantics; a table the payload omits is not deleted."""
-    extra = _add(s.catalog_table, schema_id=world.schema, name="untouched")
+    extra = ontology.table(world.schema, "untouched")
     document = _document(world)
     document.data_layer.databases[0].schemas[0].tables = [
         table
@@ -854,9 +719,7 @@ def test_replace_leaves_the_catalog_alone(world) -> None:
 
     mi.apply_import_model(document, replace=True)
 
-    assert store().query_read(
-        select(s.catalog_table.c.id).where(s.catalog_table.c.id == extra)
-    )
+    assert fetch_node_properties_by_id(extra, "Table") is not None
 
 
 def test_an_import_cannot_duplicate_a_term_name(world) -> None:
@@ -869,13 +732,10 @@ def test_an_import_cannot_duplicate_a_term_name(world) -> None:
     terms, and swallowing it would leave a duplicate no read can choose
     between.
     """
-    document = _reid(_document(world), f"{world.prefix}-copy")
-    document.data_layer.databases[0].schemas[0].database_name = f"{world.prefix}-copy"
+    _, document = _copy(world)
     # Same name as the term already in the store, but a foreign id.
     document.semantic_layer.terms[0].name = f"{world.prefix}-Order"
 
-    try:
-        with pytest.raises(Exception, match="uq_term_name_source|already exists"):
-            mi.apply_import_model(document, replace=False)
-    finally:
-        _cleanup(f"{world.prefix}-copy")
+    # RonDB names its index, relate its node key (test_interchange_named_cases).
+    with pytest.raises(Exception, match="uq_term_name_source|already exists|term_key"):
+        mi.apply_import_model(document, replace=False)

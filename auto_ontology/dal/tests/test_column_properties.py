@@ -14,78 +14,52 @@ promises (JSON-encoding, bool coercion, skip-if-falsy).
 from __future__ import annotations
 
 import json
-import os
 import uuid
 
 import pytest
 
-pytest.importorskip("sqlalchemy")
-
-from sqlalchemy import select  # noqa: E402
-
-from auto_ontology.dal import datasources as d  # noqa: E402
-from auto_ontology.dal import schema as s  # noqa: E402
-from auto_ontology.dal.ops import insert_returning  # noqa: E402
-from auto_ontology.dal.session import store  # noqa: E402
-from auto_ontology.dal.sql_fragments import column_distinct_values_expr  # noqa: E402
-
-
-@pytest.fixture(scope="module", autouse=True)
-def require_schema():
-    if not os.environ.get("MYSQL_USER"):
-        pytest.skip("MYSQL_* not set")
-    try:
-        store().query_read(f"SELECT 1 FROM {s.catalog_column.name} LIMIT 1")
-    except Exception as exc:  # noqa: BLE001
-        pytest.skip(f"auto_ontology schema unavailable: {exc}")
-
-
-def _add(table, **values) -> str:
-    return insert_returning(table, values, [table.c.id])[0]["id"]
+from auto_ontology.dal import attributes as a
+from auto_ontology.dal import datasources as d
+from auto_ontology.dal.tests.builders import Ontology
 
 
 class World:
-    def __init__(self, prefix: str) -> None:
-        self.prefix = prefix
-        self.db = _add(s.catalog_database, name=prefix)
-        self.schema = _add(s.catalog_schema, database_id=self.db, name="public")
+    def __init__(self, ontology: Ontology) -> None:
+        self.ontology = ontology
+        self.prefix = ontology.prefix
+        self.db = ontology.database(self.prefix)
+        self.schema = ontology.schema(self.db, "public")
         self.tables: dict[str, str] = {}
         self.columns: dict[str, str] = {}
 
-    def table(self, name: str) -> str:
-        tid = _add(s.catalog_table, schema_id=self.schema, name=name)
+    def table(self, name: str, **properties) -> str:
+        tid = self.ontology.table(self.schema, name, **properties)
         self.tables[name] = tid
         return tid
 
     def column(self, table: str, name: str, position: int = 1) -> str:
-        cid = _add(
-            s.catalog_column,
-            table_id=self.tables[table],
-            name=name,
-            ordinal_position=position,
-        )
+        cid = self.ontology.column(self.tables[table], name, ordinal_position=position)
         self.columns[f"{table}.{name}"] = cid
         return cid
 
+    def distinct_values(self) -> dict[str, str | None]:
+        """Each column's stored distinct values, by id. None of these columns
+        has an attribute, so the work list of FK resolution reads them all."""
+        return {
+            row["id"]: row["distinct_values"]
+            for row in a.find_unlinked_fk_columns(self.prefix)
+        }
+
 
 @pytest.fixture
-def world():
-    w = World(f"cp-{uuid.uuid4().hex[:8]}")
-    yield w
-    store().query_write(
-        s.catalog_database.delete().where(s.catalog_database.c.id == w.db)
-    )
+def world(ontology: Ontology) -> World:
+    return World(ontology)
 
 
 def _row(column_id: str) -> dict:
-    return store().query_read(
-        select(
-            s.catalog_column.c.sample_values,
-            s.catalog_column.c.is_unique,
-            s.catalog_column.c.distinct_ratio,
-            s.catalog_column.c.format,
-        ).where(s.catalog_column.c.id == column_id)
-    )[0]
+    row = d.fetch_node_properties_by_id(column_id, "Column")
+    assert row is not None
+    return row
 
 
 # --------------------------------------------------------------------------
@@ -157,14 +131,9 @@ def test_store_column_distinct_values_keeps_them_apart_from_samples(world) -> No
 
     d.store_column_distinct_values(orders, {"id": [1, 2, 3]})
 
-    row = store().query_read(
-        select(
-            s.catalog_column.c.sample_values,
-            column_distinct_values_expr().label("distinct_values"),
-        ).where(s.catalog_column.c.id == world.columns["orders.id"])
-    )[0]
-    assert json.loads(row["distinct_values"]) == [1, 2, 3]
-    assert json.loads(row["sample_values"]) == [7, 3]
+    column = world.columns["orders.id"]
+    assert json.loads(world.distinct_values()[column]) == [1, 2, 3]
+    assert json.loads(_row(column)["sample_values"]) == [7, 3]
 
 
 def test_clear_column_values_nulls_only_the_named_columns(world) -> None:
@@ -180,18 +149,13 @@ def test_clear_column_values_nulls_only_the_named_columns(world) -> None:
 
     d.clear_column_values(users, ["email"])
 
+    distinct = world.distinct_values()
     rows = {
-        row["name"]: row
-        for row in store().query_read(
-            select(
-                s.catalog_column.c.name,
-                s.catalog_column.c.sample_values,
-                column_distinct_values_expr().label("distinct_values"),
-                s.catalog_column.c.is_unique,
-                s.catalog_column.c.distinct_ratio,
-                s.catalog_column.c.format,
-            ).where(s.catalog_column.c.table_id == users)
-        )
+        name: {
+            **_row(world.columns[f"users.{name}"]),
+            "distinct_values": distinct[world.columns[f"users.{name}"]],
+        }
+        for name in ("email", "status")
     }
     assert rows["email"]["sample_values"] is None
     assert rows["email"]["distinct_values"] is None
@@ -224,13 +188,10 @@ def test_key_columns_count_only_fully_distinct_unique_columns(world) -> None:
 
 def test_table_key_profile_keeps_the_columns_that_repeat(world: World) -> None:
     """The fanout check needs the measured repeats, not only the unique columns."""
-    world.table("asn")
+    world.table("asn", pk=["ID"])
     for position, name in enumerate(("ID", "supplier_id", "note"), 1):
         world.column("asn", name, position=position)
     asn = world.tables["asn"]
-    store().query_write(
-        s.catalog_table.update().where(s.catalog_table.c.id == asn).values(pk=["ID"])
-    )
     d.store_column_uniqueness(asn, {"ID": True, "supplier_id": False})
     d.store_column_distinct_ratios(asn, {"ID": 1.0, "supplier_id": 0.25})
 

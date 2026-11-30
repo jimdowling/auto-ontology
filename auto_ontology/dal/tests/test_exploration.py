@@ -20,49 +20,28 @@ count as nothing.
 
 from __future__ import annotations
 
-import os
-import uuid
-
 import pytest
 
-pytest.importorskip("sqlalchemy")
+from auto_ontology.dal import exploration as e
+from auto_ontology.dal.tests.builders import Ontology
+from auto_ontology.infra.mysql import store_configured
 
-from auto_ontology.dal import exploration as e  # noqa: E402
-from auto_ontology.dal import schema as s  # noqa: E402
-from auto_ontology.dal.ops import insert_returning  # noqa: E402
-from auto_ontology.dal.session import store  # noqa: E402
-from auto_ontology.semantic.constants import SEMANTIC_SOURCE  # noqa: E402
-
-
-@pytest.fixture(scope="module", autouse=True)
-def require_schema():
-    if not os.environ.get("MYSQL_USER"):
-        pytest.skip("MYSQL_* not set")
-    try:
-        store().query_read(f"SELECT 1 FROM {s.sql_query__table.name} LIMIT 1")
-    except Exception as exc:  # noqa: BLE001
-        pytest.skip(f"auto_ontology schema unavailable: {exc}")
-
-
-def _add(table, **values) -> str:
-    return insert_returning(table, values, [table.c.id])[0]["id"]
-
-
-def _link(table, **values) -> None:
-    store().query_write(table.insert().values(**values))
+pytestmark = pytest.mark.skipif(not store_configured(), reason="MYSQL_* not set")
 
 
 class World:
-    def __init__(self, prefix: str) -> None:
-        self.prefix = prefix
-        self.database = _add(s.catalog_database, name=prefix)
-        self.schema = _add(s.catalog_schema, database_id=self.database, name="public")
-        self.extra_databases: list[str] = []
+    """A database named by the prefix with one schema; its tables are named
+    ``<prefix>_<name>``, its Terms and zones ``<prefix>-<name>``."""
+
+    def __init__(self, ontology: Ontology) -> None:
+        self.ontology = ontology
+        self.prefix = ontology.prefix
+        self.database = ontology.database(self.prefix)
+        self.schema = ontology.schema(self.database)
         self.tables: dict[str, str] = {}
         self.columns: dict[str, str] = {}
         self.terms: dict[str, str] = {}
         self.zones: dict[str, str] = {}
-        self.queries: list[str] = []
 
     def table(
         self,
@@ -70,69 +49,47 @@ class World:
         columns: tuple[str, ...] = ("id",),
         schema_id: str | None = None,
     ) -> str:
-        tid = _add(
-            s.catalog_table,
-            schema_id=schema_id or self.schema,
-            name=f"{self.prefix}_{name}",
+        tid = self.ontology.table(
+            schema_id or self.schema, f"{self.prefix}_{name}", columns=columns
         )
         self.tables[name] = tid
-        for position, column in enumerate(columns, start=1):
-            self.columns[f"{name}.{column}"] = _add(
-                s.catalog_column,
-                table_id=tid,
-                name=column,
-                ordinal_position=position,
-            )
+        for column in columns:
+            self.columns[f"{name}.{column}"] = self.ontology.column_of(tid, column)
         return tid
 
     def add_database(self, name: str) -> tuple[str, str]:
-        db_id = _add(s.catalog_database, name=f"{self.prefix}_{name}")
-        schema_id = _add(s.catalog_schema, database_id=db_id, name="public")
-        self.extra_databases.append(db_id)
-        return db_id, schema_id
+        db_id = self.ontology.database(f"{self.prefix}_{name}")
+        return db_id, self.ontology.schema(db_id)
 
-    def statement(self, sql: str, *tables: str) -> str:
-        qid = _add(s.sql_query, sql_full_query=sql)
-        self.queries.append(qid)
-        for table in tables:
-            _link(s.sql_query__table, sql_query_id=qid, table_id=self.tables[table])
-        return qid
-
-    def foreign_key(self, source: str, target: str) -> None:
-        _link(
-            s.column__foreign_key,
-            source_column_id=self.columns[source],
-            target_column_id=self.columns[target],
+    def statement(self, sql: str, *tables: str, columns: tuple[str, ...] = ()) -> str:
+        return self.ontology.statement(
+            sql,
+            tables=[self.tables[table] for table in tables],
+            columns=[self.columns[column] for column in columns],
         )
 
+    def foreign_key(self, source: str, target: str) -> None:
+        self.ontology.foreign_key(self.columns[source], self.columns[target])
+
     def term(self, name: str, *, represents: tuple[str, ...] = ()) -> str:
-        tid = _add(s.term, name=f"{self.prefix}-{name}", source=SEMANTIC_SOURCE)
+        tid = self.ontology.term(
+            f"{self.prefix}-{name}",
+            represents=[self.tables[table] for table in represents],
+        )
         self.terms[name] = tid
-        for table in represents:
-            _link(s.table__term, table_id=self.tables[table], term_id=tid)
         return tid
 
     def zone(self, name: str, *tables: str) -> str:
-        zid = _add(s.zone, name=f"{self.prefix}-{name}")
+        zid = self.ontology.zone(
+            f"{self.prefix}-{name}", items=[self.tables[table] for table in tables]
+        )
         self.zones[name] = zid
-        for table in tables:
-            _link(s.zone_target, zone_id=zid, table_id=self.tables[table])
         return zid
 
 
 @pytest.fixture
-def world():
-    w = World(f"x-{uuid.uuid4().hex[:8]}")
-    yield w
-    for zone_id in w.zones.values():
-        store().query_write(s.zone.delete().where(s.zone.c.id == zone_id))
-    for db_id in [w.database, *w.extra_databases]:
-        store().query_write(
-            s.catalog_database.delete().where(s.catalog_database.c.id == db_id)
-        )
-    store().query_write(s.term.delete().where(s.term.c.name.like(f"{w.prefix}%")))
-    for query_id in w.queries:
-        store().query_write(s.sql_query.delete().where(s.sql_query.c.id == query_id))
+def world(ontology: Ontology) -> World:
+    return World(ontology)
 
 
 @pytest.fixture
@@ -355,22 +312,11 @@ def test_table_details_finds_terms_by_either_route(world) -> None:
     world.table("orders", columns=("id",))
     world.term("Order", represents=("orders",))
     world.term("Customer")
-    attribute = _add(
-        s.column_attribute,
-        name=f"{world.prefix}-customer-id",
-        source_column="id",
-        term_name=f"{world.prefix}-Customer",
-        table_id=world.tables["orders"],
-    )
-    _link(
-        s.column_attribute__term,
-        attribute_id=attribute,
+    world.ontology.orphan_attribute(
+        f"{world.prefix}-customer-id",
         term_id=world.terms["Customer"],
-    )
-    _link(
-        s.column__semantic_fk,
-        column_id=world.columns["orders.id"],
-        attribute_id=attribute,
+        table_id=world.tables["orders"],
+        referred_by=[world.columns["orders.id"]],
     )
 
     details = e.fetch_table_exploration_details(world.tables["orders"])
@@ -379,10 +325,6 @@ def test_table_details_finds_terms_by_either_route(world) -> None:
         f"{world.prefix}-Customer": ["SEMANTIC_FK"],
     }
     assert details["terms_total"] == 2
-
-    store().query_write(
-        s.column_attribute.delete().where(s.column_attribute.c.id == attribute)
-    )
 
 
 def test_table_details_pages_terms_and_reports_the_full_total(world) -> None:
@@ -450,34 +392,19 @@ def linked(world):
     world.table("customers", columns=("id",))
     world.foreign_key("orders.customer_id", "customers.id")
     world.term("Customer", represents=("customers",))
-    world.attribute = _add(
-        s.column_attribute,
-        name=f"{world.prefix}-customer-id",
-        source_column="customer_id",
-        term_name=f"{world.prefix}-Customer",
-        table_id=world.tables["orders"],
-    )
-    _link(
-        s.column_attribute__term,
-        attribute_id=world.attribute,
+    world.attribute = world.ontology.attribute(
+        f"{world.prefix}-customer-id",
         term_id=world.terms["Customer"],
-    )
-    for link in (s.column__has_attribute, s.column__semantic_fk):
-        _link(
-            link,
-            column_id=world.columns["orders.customer_id"],
-            attribute_id=world.attribute,
-        )
-    world.query = world.statement(f"SELECT 1 -- {world.prefix}", "orders", "customers")
-    _link(
-        s.sql_query__column,
-        sql_query_id=world.query,
         column_id=world.columns["orders.customer_id"],
     )
-    yield world
-    store().query_write(
-        s.column_attribute.delete().where(s.column_attribute.c.id == world.attribute)
+    world.ontology.semantic_fk(world.columns["orders.customer_id"], world.attribute)
+    world.query = world.statement(
+        f"SELECT 1 -- {world.prefix}",
+        "orders",
+        "customers",
+        columns=("orders.customer_id",),
     )
+    return world
 
 
 def test_term_details_label_each_table_by_how_it_is_reached(linked) -> None:

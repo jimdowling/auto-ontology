@@ -2,55 +2,47 @@
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Suggested custom analyses: the columns the suggestions step added, and the
-reads and writes on them, against the store the session migrated."""
+"""Suggested custom analyses: the reads and writes on them, through the public
+surface on both stores. The RonDB columns and checks that hold them are in
+``test_custom_analyses_sql_only.py``."""
 
 from __future__ import annotations
 
-import os
 import uuid
 from collections.abc import Iterator
+from typing import Any
+from unittest import mock
 
 import pytest
 
-pytest.importorskip("sqlalchemy")
-
-from sqlalchemy import delete, select, text  # noqa: E402
-from sqlalchemy.exc import DBAPIError  # noqa: E402
-
-from auto_ontology.dal import custom_analyses as ca  # noqa: E402
-from auto_ontology.dal import migrations  # noqa: E402
-from auto_ontology.dal import schema as s  # noqa: E402
-from auto_ontology.dal.ops import insert_returning  # noqa: E402
-from auto_ontology.dal.session import store  # noqa: E402
-
-STEP = "alter:custom_analysis:suggestions"
-
-
-@pytest.fixture(scope="module", autouse=True)
-def require_schema() -> None:
-    if not os.environ.get("MYSQL_USER"):
-        pytest.skip("MYSQL_* not set")
+from auto_ontology.dal import custom_analyses as ca
+from auto_ontology.dal import schema as s
+from auto_ontology.dal.tests.builders import Ontology
 
 
 @pytest.fixture
-def database() -> Iterator[str]:
+def database(ontology: Ontology) -> Iterator[str]:
     """A database name of this test's own; its analyses are removed after it."""
     name = f"db_{uuid.uuid4().hex[:8]}"
     yield name
-    ids = [row["id"] for row in ca.list_suggestions(name)]
-    ids += [
-        row["id"]
-        for row in store().query_read(
-            select(s.custom_analysis.c.id).where(
-                s.custom_analysis.c.name.like(f"%{name}%")
-            )
-        )
-    ]
-    if ids:
-        store().query_write(
-            delete(s.custom_analysis).where(s.custom_analysis.c.id.in_(ids))
-        )
+    ids = {row["id"] for row in ca.list_suggestions(name)}
+    ids |= {row["id"] for row in ca.list_custom_analyses(search=name)}
+    for analysis_id in ids:
+        ca.delete_custom_analysis_node(analysis_id)
+
+
+def _embedded_texts(analysis_id: str) -> list[str]:
+    """The texts ``embed_custom_analyses`` hands the embedder for
+    *analysis_id*."""
+    rows: list[dict[str, Any]] = []
+
+    def record(batch: list[dict[str, Any]], *_: object, **__: object) -> int:
+        rows.extend(batch)
+        return len(batch)
+
+    with mock.patch("auto_ontology.utils.embedding.embed_rows_into_vdb", record):
+        ca.embed_custom_analyses(None, None, analysis_id)  # type: ignore[arg-type]
+    return [row["text"] for row in rows]
 
 
 def _query(database: str, name: str = "revenue_by_country", **parts: object) -> dict:
@@ -70,55 +62,13 @@ def _query(database: str, name: str = "revenue_by_country", **parts: object) -> 
     }
 
 
-def test_the_step_adds_its_columns_after_the_create() -> None:
-    by_id = {step.id: step for step in migrations.steps()}
-    create = by_id["create:custom_analysis"].sql
-    alter = by_id[STEP].sql
-    for added in ("origin", "state", "structured_query"):
-        assert f"`{added}`" not in create and f" {added} " not in create
-        assert f"ADD COLUMN `{added}`" in alter
-    assert "ck_custom_analysis_origin_value" in alter
-    assert "ck_custom_analysis_state_value" in alter
-
-
-def test_the_step_is_applied_and_the_table_has_its_columns() -> None:
-    assert STEP in migrations.applied_steps()
-    columns = {
-        row["COLUMN_NAME"]: row
-        for row in store().query_read(
-            text(
-                "SELECT COLUMN_NAME, IS_NULLABLE, COLUMN_DEFAULT "
-                "FROM information_schema.COLUMNS "
-                "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = :table"
-            ).bindparams(table=s.custom_analysis.name)
-        )
-    }
-    assert columns["origin"]["IS_NULLABLE"] == "NO"
-    assert columns["state"]["IS_NULLABLE"] == "NO"
-    assert columns["structured_query"]["IS_NULLABLE"] == "YES"
-
-
-def test_an_analysis_a_person_writes_is_theirs_and_certified(database: str) -> None:
-    [row] = insert_returning(
-        s.custom_analysis,
-        {"name": f"by hand {database}", "description": "x"},
-        [s.custom_analysis.c.origin, s.custom_analysis.c.state],
-    )
-    assert row == {"origin": "person", "state": "certified"}
-
-
-@pytest.mark.parametrize(
-    "values", [{"origin": "robot"}, {"state": "maybe"}], ids=["origin", "state"]
-)
-def test_the_checks_refuse_a_value_outside_the_vocabulary(
-    database: str, values: dict[str, str]
+def test_an_analysis_a_person_writes_is_theirs_and_certified(
+    ontology: Ontology, database: str
 ) -> None:
-    with pytest.raises(DBAPIError):
-        store().query_write(
-            s.custom_analysis.insert().values(
-                id=str(uuid.uuid4()), name=f"bad {database}", **values
-            )
-        )
+    ontology.custom_analysis(f"by hand {database}", description="x")
+
+    [row] = ca.list_custom_analyses(search=database)
+    assert (row["origin"], row["state"]) == ("person", "certified")
 
 
 def test_a_suggestion_is_stored_and_read_back(database: str) -> None:
@@ -156,15 +106,13 @@ def test_the_state_moves_and_filters_the_reads(database: str) -> None:
     }
 
 
-def test_only_a_suggestion_changes_state(database: str) -> None:
-    [person] = insert_returning(
-        s.custom_analysis, {"name": f"mine {database}"}, [s.custom_analysis.c.id]
-    )
-    assert ca.set_suggestion_state(person["id"], "rejected") is None
+def test_only_a_suggestion_changes_state(ontology: Ontology, database: str) -> None:
+    person = ontology.custom_analysis(f"mine {database}")
+    assert ca.set_suggestion_state(person, "rejected") is None
     assert ca.set_suggestion_state(str(uuid.uuid4()), "rejected") is None
-    assert ca.get_suggestion(person["id"]) is None
+    assert ca.get_suggestion(person) is None
     with pytest.raises(ValueError):
-        ca.set_suggestion_state(person["id"], "maybe")
+        ca.set_suggestion_state(person, "maybe")
 
 
 def test_the_analyses_list_shows_suggestions_but_not_rejected_ones(
@@ -186,13 +134,13 @@ def test_the_analyses_list_shows_suggestions_but_not_rejected_ones(
 def test_only_a_certified_suggestion_is_embedded_and_found(database: str) -> None:
     row = ca.insert_suggestion(f"Embed {database}", "Why.", _query(database))
 
-    assert ca._custom_analysis_docs(row["id"]) == []
+    assert _embedded_texts(row["id"]) == []
     assert not ca.custom_analysis_exists(database)
 
     ca.set_suggestion_state(row["id"], s.ANALYSIS_STATE_CERTIFIED)
 
-    [doc] = ca._custom_analysis_docs(row["id"])
-    assert doc["text"] == (
+    [text] = _embedded_texts(row["id"])
+    assert text == (
         f"custom_analysis: Embed {database}, description: Why., semantic_query: "
         "metrics total_revenue by customer_id__country order by -total_revenue "
         "limit 10"

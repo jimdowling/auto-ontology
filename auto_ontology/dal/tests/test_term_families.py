@@ -6,118 +6,79 @@
 
 from __future__ import annotations
 
-import os
-import uuid
-
 import pytest
 
-pytest.importorskip("sqlalchemy")
+from auto_ontology.catalog.store.queries import get_sql_by_full_query
+from auto_ontology.dal import term_families as tf
+from auto_ontology.dal.tests.builders import Ontology
+from auto_ontology.infra.mysql import store_configured
 
-from sqlalchemy import select  # noqa: E402
-
-from auto_ontology.dal import schema as s  # noqa: E402
-from auto_ontology.dal import term_families as tf  # noqa: E402
-from auto_ontology.dal.ops import insert_returning  # noqa: E402
-from auto_ontology.dal.session import store  # noqa: E402
-
-
-@pytest.fixture(scope="module", autouse=True)
-def require_schema():
-    if not os.environ.get("MYSQL_USER"):
-        pytest.skip("MYSQL_* not set")
-    try:
-        store().query_read(select(s.term_family.c.id).limit(1))
-    except Exception as exc:  # noqa: BLE001
-        pytest.skip(f"auto_ontology schema unavailable (migrations not applied): {exc}")
-
-
-def _add(table, **values) -> str:
-    return insert_returning(table, values, [table.c.id])[0]["id"]
-
-
-def _link(table, **values) -> None:
-    store().query_write(table.insert().values(**values))
+pytestmark = pytest.mark.skipif(not store_configured(), reason="MYSQL_* not set")
 
 
 class Database:
     """One database with one schema; tables get a Term and named columns."""
 
-    def __init__(self, prefix: str, label: str) -> None:
-        self.prefix = prefix
-        self.name = f"{prefix}-{label}"
-        self.id = _add(s.catalog_database, name=self.name)
-        self.schema = _add(s.catalog_schema, database_id=self.id, name="dw")
+    def __init__(self, ontology: Ontology, label: str) -> None:
+        self.ontology = ontology
+        self.prefix = ontology.prefix
+        self.name = f"{self.prefix}-{label}"
+        self.id = ontology.database(self.name)
+        self.schema = ontology.schema(self.id, "dw")
         self.columns: dict[str, str] = {}
+        self._terms: dict[str, str] = {}
 
     def table(self, name: str, columns: list[str], *, term: bool = True) -> str:
-        table_id = _add(s.catalog_table, schema_id=self.schema, name=name)
-        # Inserted out of order, so the ordinal sort is what the read relies on.
+        table_id = self.ontology.table(self.schema, name)
+        # Made out of order, so the ordinal sort is what the read relies on.
         for position, column in reversed(list(enumerate(columns, start=1))):
-            self.columns[f"{name}.{column}"] = _add(
-                s.catalog_column,
-                table_id=table_id,
-                name=column,
-                ordinal_position=position,
+            self.columns[f"{name}.{column}"] = self.ontology.column(
+                table_id, column, ordinal_position=position
             )
         if term:
-            term_id = _add(s.term, name=f"{self.prefix}-{self.name}-{name}")
-            _link(s.table__term, table_id=table_id, term_id=term_id)
+            self._terms[table_id] = self.ontology.term(
+                f"{self.prefix}-{self.name}-{name}", represents=[table_id]
+            )
         return table_id
 
     def term_of(self, table_id: str) -> str:
-        return store().query_read(
-            select(s.table__term.c.term_id).where(s.table__term.c.table_id == table_id)
-        )[0]["term_id"]
+        return self._terms[table_id]
 
-    def statement(self, label: str, owner=None) -> str:
-        query = _add(s.sql_query, sql_full_query=f"SELECT 1 -- {self.prefix}-{label}")
-        if owner is not None:
-            owner_table, link_table, owner_column = owner
-            owner_id = _add(owner_table, name=f"{self.prefix}-{label}")
-            _link(link_table, **{owner_column: owner_id, "sql_query_id": query})
-        return query
+    def statement(self, label: str, owner: str | None = None) -> str:
+        """A statement of the query history, or of a SqlAttribute or a
+        CustomAnalysis when *owner* says so; returns its id."""
+        sql = f"SELECT 1 -- {self.prefix}-{label}"
+        name = f"{self.prefix}-{label}"
+        if owner == _SQL_ATTRIBUTE:
+            self.ontology.sql_attribute(name, expression=sql)
+        elif owner == _CUSTOM_ANALYSIS:
+            self.ontology.custom_analysis(name, sql=sql)
+        else:
+            return self.ontology.statement(sql)
+        statement_id = get_sql_by_full_query(sql)
+        assert statement_id is not None
+        return statement_id
 
     def join(self, source: str, target: str, *statements: str) -> None:
-        _link(
-            s.column__join,
-            source_column_id=self.columns[source],
-            target_column_id=self.columns[target],
-            refs=[f"{sql_id}|{source} = {target}" for sql_id in statements],
-        )
+        for statement_id in statements:
+            self.ontology.column_join(
+                self.columns[source], self.columns[target], statement_id=statement_id
+            )
 
     def fk(self, source: str, target: str) -> None:
-        _link(
-            s.column__foreign_key,
-            source_column_id=self.columns[source],
-            target_column_id=self.columns[target],
-        )
+        self.ontology.foreign_key(self.columns[source], self.columns[target])
 
 
 @pytest.fixture
-def world():
-    prefix = f"tf-{uuid.uuid4().hex[:8]}"
-    created: list[Database] = []
-
+def world(ontology: Ontology):
     def make(label: str) -> Database:
-        database = Database(prefix, label)
-        created.append(database)
-        return database
+        return Database(ontology, label)
 
-    yield make
-
-    for database in created:
-        store().query_write(
-            s.catalog_database.delete().where(s.catalog_database.c.id == database.id)
-        )
-    for table in (s.term, s.sql_attribute, s.custom_analysis):
-        store().query_write(table.delete().where(table.c.name.like(f"{prefix}%")))
-    store().query_write(
-        s.sql_query.delete().where(s.sql_query.c.sql_full_query.like(f"%{prefix}%"))
-    )
+    return make
 
 
-_SQL_ATTRIBUTE = (s.sql_attribute, s.sql_attribute__sql, "attribute_id")
-_CUSTOM_ANALYSIS = (s.custom_analysis, s.custom_analysis__sql, "analysis_id")
+_SQL_ATTRIBUTE = "SqlAttribute"
+_CUSTOM_ANALYSIS = "CustomAnalysis"
 
 
 def _pairs(rows: list[dict]) -> set[tuple[str, str, str]]:
@@ -165,30 +126,23 @@ def test_edges_stay_inside_the_database(world) -> None:
     shop, warehouse = world("shop"), world("warehouse")
     shop.table("ROOMS", ["BUILDING_ID"])
     warehouse.table("BUILDING", ["BUILDING_ID"])
-    shop.columns.update(warehouse.columns)
-    shop.fk("ROOMS.BUILDING_ID", "BUILDING.BUILDING_ID")
+    # Ingestion records keys within one database; an import may record one
+    # across two.
+    shop.ontology.imported_foreign_key(
+        shop.columns["ROOMS.BUILDING_ID"], warehouse.columns["BUILDING.BUILDING_ID"]
+    )
 
     assert tf.fetch_family_edges(shop.name) == []
     assert tf.fetch_family_edges(warehouse.name) == []
 
 
-def _families(database_id: str) -> dict[str, set[tuple[str, str]]]:
-    rows = store().query_read(
-        select(
-            s.term_family.c.prefix,
-            s.term__term_family.c.term_id,
-            s.term__term_family.c.base_name,
-        )
-        .join(
-            s.term__term_family,
-            s.term__term_family.c.family_id == s.term_family.c.id,
-        )
-        .join(s.catalog_schema, s.catalog_schema.c.id == s.term_family.c.schema_id)
-        .where(s.catalog_schema.c.database_id == database_id)
-    )
+def _families(database: Database) -> dict[str, set[tuple[str, str]]]:
+    """``{prefix: {(term id, base name)}}`` of the families of *database*."""
     out: dict[str, set[tuple[str, str]]] = {}
-    for row in rows:
-        out.setdefault(row["prefix"], set()).add((row["term_id"], row["base_name"]))
+    for row in tf.fetch_table_families(database.name):
+        out.setdefault(row["prefix"], set()).add(
+            (database.term_of(row["table_id"]), row["base_name"])
+        )
     return out
 
 
@@ -210,8 +164,8 @@ def test_replace_swaps_out_the_previous_families(world) -> None:
     )
 
     assert linked == 1
-    assert _families(shop.id) == {"NEW": {(new, "ROOMS")}}
-    assert _families(warehouse.id) == {"V1": {(theirs, "STOCK")}}
+    assert _families(shop) == {"NEW": {(new, "ROOMS")}}
+    assert _families(warehouse) == {"V1": {(theirs, "STOCK")}}
 
 
 def test_table_families_map_tables_through_their_terms(world) -> None:

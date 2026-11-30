@@ -15,70 +15,48 @@ of its rules fail quietly when wrong:
 
 The second is the one a positive-form check ("does it touch an allowed table?")
 gets wrong while looking correct, so the fixture builds exactly that case.
+
+Built and read through the public surface
+(:mod:`auto_ontology.dal.tests.builders`), so it runs on both stores.
 """
 
 from __future__ import annotations
 
-import os
-import uuid
-
 import pytest
 
-pytest.importorskip("sqlalchemy")
-
-from sqlalchemy import select  # noqa: E402
-
-from auto_ontology.dal import schema as s  # noqa: E402
-from auto_ontology.dal import sql_attributes as sa  # noqa: E402
-from auto_ontology.dal.ops import insert_returning  # noqa: E402
-from auto_ontology.dal.session import store  # noqa: E402
-from auto_ontology.semantic.constants import SQL_ATTR_SOURCE_BRIDGE  # noqa: E402
-
-
-@pytest.fixture(scope="module", autouse=True)
-def require_schema():
-    if not os.environ.get("MYSQL_USER"):
-        pytest.skip("MYSQL_* not set")
-    try:
-        store().query_read(f"SELECT 1 FROM {s.sql_attribute.name} LIMIT 1")
-    except Exception as exc:  # noqa: BLE001
-        pytest.skip(f"auto_ontology schema unavailable: {exc}")
-
-
-def _add(table, **values) -> str:
-    return insert_returning(table, values, [table.c.id])[0]["id"]
-
-
-def _link(table, **values) -> None:
-    store().query_write(table.insert().values(**values))
+from auto_ontology.catalog.model.node import CatalogNode
+from auto_ontology.catalog.store.queries import get_sql_by_full_query
+from auto_ontology.dal import sql_attributes as sa
+from auto_ontology.dal.pii import tag_attributes_of_tagged_columns
+from auto_ontology.dal.tags import TARGET_COLUMN, TARGET_SQL_ATTRIBUTE, fetch_tags_map
+from auto_ontology.dal.tests.builders import SQL_ATTRIBUTE, Ontology
+from auto_ontology.semantic.constants import SQL_ATTR_SOURCE_BRIDGE
 
 
 class World:
-    def __init__(self, prefix: str) -> None:
-        self.prefix = prefix
-        self.database = _add(s.catalog_database, name=prefix)
-        self.schema = _add(s.catalog_schema, database_id=self.database, name="public")
+    def __init__(self, ontology: Ontology) -> None:
+        self.ontology = ontology
+        self.prefix = ontology.prefix
+        self.database = ontology.database(self.prefix)
+        self.schema = ontology.schema(self.database, "public")
         self.tables: dict[str, str] = {}
         self.terms: dict[str, str] = {}
         self.attributes: dict[str, str] = {}
-        self.zones: list[str] = []
-        self.queries: list[str] = []
 
     def table(self, name: str, columns: tuple[str, ...] = ("id",)) -> str:
-        tid = _add(s.catalog_table, schema_id=self.schema, name=name)
+        tid = self.ontology.table(self.schema, name)
         self.tables[name] = tid
         for position, column in enumerate(columns, start=1):
-            _add(
-                s.catalog_column,
-                table_id=tid,
-                name=column,
-                data_type="integer",
-                ordinal_position=position,
+            self.ontology.column(
+                tid, column, data_type="integer", ordinal_position=position
             )
         return tid
 
-    def term(self, name: str) -> str:
-        tid = _add(s.term, name=f"{self.prefix}-{name}")
+    def term(self, name: str, *, represents: tuple[str, ...] = ()) -> str:
+        tid = self.ontology.term(
+            f"{self.prefix}-{name}",
+            represents=[self.tables[table] for table in represents],
+        )
         self.terms[name] = tid
         return tid
 
@@ -89,45 +67,64 @@ class World:
         *,
         sql: str | None = None,
         tables: tuple[str, ...] = (),
+        columns: tuple[str, ...] = (),
         expression: str | None = None,
         source: str | None = None,
+        **properties,
     ) -> str:
-        aid = _add(
-            s.sql_attribute,
-            name=f"{self.prefix}-{name}",
-            expression=expression,
+        """An attribute of *term* whose statement *sql* reads *tables* and the
+        ``table.column`` *columns*; with no *sql*, one whose statement was
+        detached, as an edit that fails to re-parse leaves it."""
+        aid = self.ontology.sql_attribute(
+            f"{self.prefix}-{name}",
+            expression=expression or sql,
+            statement=sql if expression else None,
+            term_id=self.terms[term],
+            tables=[self.tables[table] for table in tables],
+            columns=[
+                self.ontology.column_of(
+                    self.tables[column.split(".")[0]], column.split(".")[1]
+                )
+                for column in columns
+            ],
             source=source,
+            **properties,
         )
+        if sql is None:
+            sa.detach_existing_sql_edges(aid)
         self.attributes[name] = aid
-        _link(s.sql_attribute__term, attribute_id=aid, term_id=self.terms[term])
-        if sql is not None:
-            qid = _add(s.sql_query, sql_full_query=sql)
-            self.queries.append(qid)
-            _link(s.sql_attribute__sql, attribute_id=aid, sql_query_id=qid)
-            for table in tables:
-                _link(s.sql_query__table, sql_query_id=qid, table_id=self.tables[table])
         return aid
 
-    def zone(self, name: str, *, table: str, enabled: bool = True) -> str:
-        zid = _add(s.zone, name=f"{self.prefix}-{name}", enabled=enabled)
-        self.zones.append(zid)
-        _link(s.zone_target, zone_id=zid, table_id=self.tables[table])
-        return zid
+    def statement_of(self, attribute: str, sql: str) -> None:
+        """A further statement the attribute *attribute* has."""
+        owner = CatalogNode(
+            name=attribute,
+            label=SQL_ATTRIBUTE,
+            props={"name": attribute},
+            existing_id=attribute,
+            match_props={"id": attribute},
+        )
+        self.ontology.statement(sql, owner=owner)
+
+    def zone(
+        self,
+        name: str,
+        *,
+        table: str | None = None,
+        item: str | None = None,
+        enabled: bool = True,
+    ) -> str:
+        """A zone over the table *table*, or over the catalog node *item*."""
+        return self.ontology.zone(
+            f"{self.prefix}-{name}",
+            items=[item if item is not None else self.tables[table]],  # type: ignore[index]
+            enabled=enabled,
+        )
 
 
 @pytest.fixture
-def world():
-    w = World(f"q-{uuid.uuid4().hex[:8]}")
-    yield w
-    for zone_id in w.zones:
-        store().query_write(s.zone.delete().where(s.zone.c.id == zone_id))
-    store().query_write(
-        s.catalog_database.delete().where(s.catalog_database.c.id == w.database)
-    )
-    for table in (s.sql_attribute, s.term):
-        store().query_write(table.delete().where(table.c.name.like(f"{w.prefix}%")))
-    for query_id in w.queries:
-        store().query_write(s.sql_query.delete().where(s.sql_query.c.id == query_id))
+def world(ontology: Ontology) -> World:
+    return World(ontology)
 
 
 @pytest.fixture
@@ -231,12 +228,7 @@ def test_zone_chips_come_from_the_sql_not_the_term(world) -> None:
     """
     world.table("orders")
     world.table("customers")
-    world.term("Customer")
-    _link(
-        s.table__term,
-        table_id=world.tables["customers"],
-        term_id=world.terms["Customer"],
-    )
+    world.term("Customer", represents=("customers",))
     attr = world.attribute("revenue", "Customer", sql="SELECT 1", tables=("orders",))
     orders_zone = world.zone("Orders", table="orders")
     world.zone("Customers", table="customers")
@@ -250,9 +242,7 @@ def test_a_zone_on_the_schema_covers_its_tables(world) -> None:
     world.table("orders")
     world.term("Revenue")
     attr = world.attribute("revenue", "Revenue", sql="SELECT 1", tables=("orders",))
-    zone_id = _add(s.zone, name=f"{world.prefix}-SchemaWide")
-    world.zones.append(zone_id)
-    _link(s.zone_target, zone_id=zone_id, schema_id=world.schema)
+    zone_id = world.zone("SchemaWide", item=world.schema)
 
     chips = sa.get_full_sql_attribute_by_id(attr, None)["zones"]
     assert [z["id"] for z in chips] == [zone_id]
@@ -262,9 +252,7 @@ def test_a_zone_on_the_database_covers_its_tables(world) -> None:
     world.table("orders")
     world.term("Revenue")
     attr = world.attribute("revenue", "Revenue", sql="SELECT 1", tables=("orders",))
-    zone_id = _add(s.zone, name=f"{world.prefix}-DatabaseWide")
-    world.zones.append(zone_id)
-    _link(s.zone_target, zone_id=zone_id, database_id=world.database)
+    zone_id = world.zone("DatabaseWide", item=world.database)
 
     chips = sa.get_full_sql_attribute_by_id(attr, None)["zones"]
     assert [z["id"] for z in chips] == [zone_id]
@@ -323,9 +311,7 @@ def test_several_statements_still_yield_one_row(world) -> None:
     """
     world.term("Revenue")
     attr = world.attribute("revenue", "Revenue", sql="SELECT 1")
-    second = _add(s.sql_query, sql_full_query="SELECT 2")
-    world.queries.append(second)
-    _link(s.sql_attribute__sql, attribute_id=attr, sql_query_id=second)
+    world.statement_of(attr, "SELECT 2")
 
     rows = sa.fetch_sql_attributes_by_term_id(world.terms["Revenue"], None)
     assert len(rows) == 1
@@ -437,22 +423,13 @@ def test_get_by_id_is_an_existence_check(world) -> None:
 def test_detaching_sql_leaves_the_statement_alone(world) -> None:
     """Sql rows are shared with query history; deleting one here is not ours."""
     world.term("Revenue")
-    attr = world.attribute("revenue", "Revenue", sql="SELECT 1")
-    query_id = world.queries[-1]
+    statement = f"SELECT 1 -- {world.prefix}"
+    attr = world.attribute("revenue", "Revenue", sql=statement)
 
     sa.detach_existing_sql_edges(attr)
 
-    assert (
-        store().query_read(
-            select(s.sql_attribute__sql.c.sql_query_id).where(
-                s.sql_attribute__sql.c.attribute_id == attr
-            )
-        )
-        == []
-    )
-    assert store().query_read(
-        select(s.sql_query.c.id).where(s.sql_query.c.id == query_id)
-    )
+    assert sa.fetch_sql_attribute_docs(attr) == []
+    assert get_sql_by_full_query(statement) is not None
 
 
 def test_link_to_term_replaces_the_previous_link(world) -> None:
@@ -462,12 +439,10 @@ def test_link_to_term_replaces_the_previous_link(world) -> None:
 
     sa.link_to_term(attr, world.terms["Profit"])
 
-    linked = store().query_read(
-        select(s.sql_attribute__term.c.term_id).where(
-            s.sql_attribute__term.c.attribute_id == attr
-        )
-    )
-    assert [r["term_id"] for r in linked] == [world.terms["Profit"]]
+    assert [
+        r["id"] for r in sa.fetch_sql_attributes_by_term_id(world.terms["Profit"], None)
+    ] == [attr]
+    assert sa.fetch_sql_attributes_by_term_id(world.terms["Revenue"], None) == []
 
 
 def test_link_to_term_is_idempotent(world) -> None:
@@ -476,12 +451,8 @@ def test_link_to_term_is_idempotent(world) -> None:
     sa.link_to_term(attr, world.terms["Revenue"])
     sa.link_to_term(attr, world.terms["Revenue"])
 
-    linked = store().query_read(
-        select(s.sql_attribute__term.c.term_id).where(
-            s.sql_attribute__term.c.attribute_id == attr
-        )
-    )
-    assert len(linked) == 1
+    assert len(sa.fetch_sql_attributes_by_term_id(world.terms["Revenue"], None)) == 1
+    assert sa.count_sql_attributes_by_term_id(world.terms["Revenue"], None) == 1
 
 
 def test_update_leaves_omitted_fields_alone(world) -> None:
@@ -491,9 +462,7 @@ def test_update_leaves_omitted_fields_alone(world) -> None:
     sa.update_sql_attribute(attr, description="first", certified=True)
     sa.update_sql_attribute(attr, expression="SELECT 2")
 
-    row = store().query_read(
-        select(s.sql_attribute).where(s.sql_attribute.c.id == attr)
-    )[0]
+    row = sa.get_full_sql_attribute_by_id(attr, None)
     assert row["description"] == "first"
     assert row["certified"] is True
     assert row["expression"] == "SELECT 2"
@@ -507,29 +476,46 @@ def test_update_with_nothing_set_is_a_no_op(world) -> None:
 
     sa.update_sql_attribute(attr)
 
-    row = store().query_read(
-        select(s.sql_attribute).where(s.sql_attribute.c.id == attr)
-    )[0]
+    row = sa.get_full_sql_attribute_by_id(attr, None)
     assert row["name"] == f"{world.prefix}-revenue"
     assert row["source"] == "manual"
 
 
 def test_update_leaves_pii_processed_alone(world) -> None:
-    """PII realign lives on the service, not on this row patch."""
+    """PII realign lives on the service, not on this row patch.
+
+    Seen through what the mark guards: PII propagation labels an attribute
+    reading a tagged column once, and never one marked processed. The control
+    is the same attribute unmarked.
+    """
+    world.table("people", columns=("email",))
     world.term("Revenue")
-    attr = world.attribute("revenue", "Revenue", sql="SELECT 1", source="manual")
-    store().query_write(
-        s.sql_attribute.update()
-        .where(s.sql_attribute.c.id == attr)
-        .values(pii_processed=True)
+    marked = world.attribute(
+        "revenue",
+        "Revenue",
+        sql=f"SELECT email -- {world.prefix} marked",
+        tables=("people",),
+        columns=("people.email",),
+        source="manual",
+        pii_processed=True,
+    )
+    control = world.attribute(
+        "control",
+        "Revenue",
+        sql=f"SELECT email -- {world.prefix} control",
+        tables=("people",),
+        columns=("people.email",),
+        source="manual",
+    )
+    pii = world.ontology.tag(f"{world.prefix}-pii")
+    world.ontology.label(
+        pii, TARGET_COLUMN, world.ontology.column_of(world.tables["people"], "email")
     )
 
-    sa.update_sql_attribute(attr, description="metadata only", expression="SELECT 2")
+    sa.update_sql_attribute(marked, description="metadata only", expression="SELECT 2")
 
-    row = store().query_read(
-        select(s.sql_attribute.c.pii_processed).where(s.sql_attribute.c.id == attr)
-    )[0]
-    assert row["pii_processed"] is True
+    assert tag_attributes_of_tagged_columns(pii) == (0, 1)
+    assert set(fetch_tags_map(TARGET_SQL_ATTRIBUTE, [marked, control])) == {control}
 
 
 def test_description_suggestions_round_trip(world) -> None:
@@ -575,11 +561,10 @@ def test_delete_cascades_its_links(world) -> None:
     sa.delete_sql_attribute_node(attr)
 
     assert sa.get_sql_attribute_by_id(attr) is None
-    for table, column in (
-        (s.sql_attribute__term, s.sql_attribute__term.c.attribute_id),
-        (s.sql_attribute__sql, s.sql_attribute__sql.c.attribute_id),
-    ):
-        assert store().query_read(select(column).where(column == attr)) == []
+    assert sa.fetch_sql_attribute_docs(attr) == []
+    assert sa.fetch_sql_attributes_by_term_id(world.terms["Revenue"], None) == []
+    assert sa.count_sql_attributes_by_term_id(world.terms["Revenue"], None) == 0
+    assert sa.fetch_sql_attribute_counts(None, term_ids=[world.terms["Revenue"]]) == []
 
 
 # --------------------------------------------------------------------------

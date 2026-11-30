@@ -11,27 +11,16 @@ table, so a member is reported by its stored id. Needs a migrated database.
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
-import os
 import uuid
 
 import pytest
 
-pytest.importorskip("sqlalchemy")
-
-from auto_ontology.dal import groups as dal  # noqa: E402
-from auto_ontology.dal import schema as s  # noqa: E402
-from auto_ontology.dal.session import store  # noqa: E402
-
-
-@pytest.fixture(scope="module", autouse=True)
-def require_schema() -> None:
-    if not os.environ.get("MYSQL_USER"):
-        pytest.skip("MYSQL_* not set")
-    store().query_read(f"SELECT 1 FROM {s.user_group.name} LIMIT 1")
+from auto_ontology.dal import groups as dal
+from auto_ontology.dal.tests.builders import Ontology
 
 
 @pytest.fixture
-def accounts() -> Iterator[Callable[..., str]]:
+def accounts(ontology: Ontology) -> Iterator[Callable[..., str]]:
     """Usernames sharing a prefix, removed with the groups this test creates."""
     prefix = f"grp-{uuid.uuid4().hex[:8]}"
     created: list[str] = []
@@ -43,9 +32,9 @@ def accounts() -> Iterator[Callable[..., str]]:
 
     yield make
 
-    store().query_write(
-        s.user_group.delete().where(s.user_group.c.name.like(f"{prefix}%"))
-    )
+    for group in dal.list_groups():
+        if group["name"].startswith(prefix):
+            dal.delete_group(group["id"])
 
 
 def test_a_group_keeps_its_members(accounts) -> None:

@@ -6,42 +6,88 @@
 
 from __future__ import annotations
 
-import os
-from collections.abc import Iterator
+from dataclasses import dataclass, field
 
 import pytest
+import relate
+from sqlalchemy.exc import IntegrityError
 
-pytest.importorskip("sqlalchemy")
+from auto_ontology.catalog.store.db import delete_columns_batch
+from auto_ontology.dal import datasources as d
+from auto_ontology.dal import entity_columns as ec
+from auto_ontology.dal.reset import delete_semantic_layer
+from auto_ontology.dal.tags import PII_TAG_NAME, TARGET_COLUMN, get_or_create_tag
+from auto_ontology.dal.tests.builders import Ontology
+from auto_ontology.infra.mysql import store_configured
 
-from sqlalchemy.exc import IntegrityError  # noqa: E402
+pytestmark = pytest.mark.skipif(not store_configured(), reason="MYSQL_* not set")
 
-from auto_ontology.dal import entity_columns as ec  # noqa: E402
-from auto_ontology.dal import migrations  # noqa: E402
-from auto_ontology.dal import schema as s  # noqa: E402
-from auto_ontology.dal.session import store  # noqa: E402
-from auto_ontology.entities.tests import catalog as seeded  # noqa: E402
+COLUMNS = {
+    "accounts": [
+        ("account_id", "varchar(32)"),
+        ("name", "varchar(200)"),
+        ("country", "varchar(64)"),
+        ("status", "varchar(16)"),
+        ("contact_name", "varchar(200)"),
+        ("employees", "integer"),
+    ],
+    "customers": [
+        ("customer_id", "integer"),
+        ("company", "varchar(200)"),
+        ("city", "varchar(64)"),
+    ],
+}
 
 
-@pytest.fixture(scope="module", autouse=True)
-def require_schema() -> None:
-    if not os.environ.get("MYSQL_USER"):
-        pytest.skip("MYSQL_* not set")
+@dataclass
+class Catalog:
+    """A two-source catalog: ``crm`` with an ``accounts`` table that
+    represents a Customer Term, ``billing`` with a ``customers`` table that
+    represents a Client Term, a contact name tagged ``PII``. Names carry a
+    suffix of their own."""
+
+    suffix: str
+    tables: dict[str, str] = field(default_factory=dict)
+    #: ``"<table>.<column>"`` to column id.
+    columns: dict[str, str] = field(default_factory=dict)
+    terms: dict[str, str] = field(default_factory=dict)
+
+    def database(self, name: str) -> str:
+        return f"{name}_{self.suffix}"
+
+    def term_name(self, name: str) -> str:
+        return f"{name} {self.suffix}"
 
 
 @pytest.fixture
-def catalog() -> Iterator[seeded.Catalog]:
-    found = seeded.seed()
-    yield found
-    seeded.drop(found)
-
-
-def test_the_table_is_created_by_its_own_step() -> None:
-    by_id = {step.id: step for step in migrations.steps()}
-    create = by_id["create:column__names"]
-    assert create.table == s.column__names.name
-    assert "PRIMARY KEY (column_id, term_id)" in create.sql
-    assert "ON DELETE CASCADE" in create.sql
-    assert "INDEX `ix_column__names_term_id` (`term_id`)" in create.sql
+def catalog(ontology: Ontology) -> Catalog:
+    found = Catalog(ontology.prefix)
+    layout = {
+        "crm": ("public", "accounts", "Customer", "Companies that buy from us."),
+        "billing": ("main", "customers", "Client", "Who invoices are sent to."),
+    }
+    for source, (schema, table, term, description) in layout.items():
+        database_id = ontology.database(found.database(source), dialect="sqlite")
+        table_id = ontology.table(ontology.schema(database_id, schema), table)
+        found.tables[table] = table_id
+        for position, (column, data_type) in enumerate(COLUMNS[table], start=1):
+            found.columns[f"{table}.{column}"] = ontology.column(
+                table_id, column, data_type=data_type, ordinal_position=position
+            )
+        d.store_column_sample_values(
+            table_id,
+            {
+                column: ["Contoso Ltd", "IBM"]
+                for column, _ in COLUMNS[table]
+                if column in ("name", "company")
+            },
+        )
+        found.terms[term] = ontology.term(
+            found.term_name(term), represents=[table_id], description=description
+        )
+    pii = get_or_create_tag(name=PII_TAG_NAME)
+    ontology.label(pii["id"], TARGET_COLUMN, found.columns["accounts.contact_name"])
+    return found
 
 
 def test_a_proposal_waits_for_a_person(catalog) -> None:
@@ -186,13 +232,15 @@ def test_a_link_goes_with_its_column_or_its_term(catalog) -> None:
     ec.certify(name, customer, by="ada")
     ec.certify(company, client, by="ada")
 
-    store().query_write(s.catalog_column.delete().where(s.catalog_column.c.id == name))
-    store().query_write(s.term.delete().where(s.term.c.id == client))
+    delete_columns_batch([name])
+    # Only billing's table represents Client, so its semantic reset takes it.
+    delete_semantic_layer(catalog.database("billing"))
 
     assert ec.get_link(name, customer) is None
     assert ec.get_link(company, client) is None
 
 
 def test_a_link_to_nothing_is_refused(catalog) -> None:
-    with pytest.raises(IntegrityError):
+    # Each store's own IntegrityError: test_a_link_to_nothing_is_refused_and_writes_nothing.
+    with pytest.raises((IntegrityError, relate.IntegrityError)):
         ec.propose("no-such-column", catalog.terms["Customer"])

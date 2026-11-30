@@ -18,6 +18,8 @@ otherwise be discovered by a user:
   database, so there is no scope to match it by -- and a scoped reset silently
   wiping every predictive analysis in the deployment would be worse.
 
+The batching the RonDB reset needs is in ``test_reset_sql_only.py``.
+
 The vector side is stubbed. These tests are about which rows the store keeps,
 and a real embedding round trip would only add a way for them to fail for an
 unrelated reason.
@@ -31,20 +33,21 @@ version of this file did exactly that. :func:`_rolled_back` contains them.
 
 from __future__ import annotations
 
-import os
-import uuid
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 
 import pytest
 
-pytest.importorskip("sqlalchemy")
-
-from sqlalchemy import func, or_, select  # noqa: E402
-
-from auto_ontology.dal import reset as r  # noqa: E402
-from auto_ontology.dal import schema as s  # noqa: E402
-from auto_ontology.dal.ops import insert_returning  # noqa: E402
-from auto_ontology.dal.session import store, write_transaction  # noqa: E402
+from auto_ontology._dal_switch import graph_mode
+from auto_ontology.dal import reset as r
+from auto_ontology.dal.attributes import fetch_attr_column_contexts
+from auto_ontology.dal.custom_analyses import get_custom_analysis_by_id
+from auto_ontology.dal.datasources import fetch_node_properties_by_id
+from auto_ontology.dal.pql_analyses import get_pql_analysis_by_id
+from auto_ontology.dal.sql_attributes import get_sql_attribute_by_id
+from auto_ontology.dal.term_families import fetch_table_families, replace_term_families
+from auto_ontology.dal.terms import fetch_terms_by_ids
+from auto_ontology.dal.tests.builders import Ontology
 
 
 class _Rollback(Exception):
@@ -52,29 +55,26 @@ class _Rollback(Exception):
 
 
 @contextmanager
-def _rolled_back():
-    """Run a destructive block and undo it.
+def _rolled_back() -> Iterator[None]:
+    """Run a destructive block and undo it, on the SQL leg.
 
     ``write_transaction`` commits on a clean exit and rolls back on any
     exception, so raising at the end of the block is what makes this work. The
-    assertions inside still see the deletion — they are in the same transaction.
+    assertions inside still see the deletion: they are in the same transaction.
+    On the graph leg the store is the test's own candidate, discarded when it
+    ends, and a reset refuses to run inside a transaction block.
     """
+    if graph_mode():
+        yield
+        return
+    from auto_ontology.dal.session import write_transaction
+
     try:
         with write_transaction():
             yield
             raise _Rollback
     except _Rollback:
         pass
-
-
-@pytest.fixture(scope="module", autouse=True)
-def require_schema():
-    if not os.environ.get("MYSQL_USER"):
-        pytest.skip("MYSQL_* not set")
-    try:
-        store().query_read(f"SELECT 1 FROM {s.term.name} LIMIT 1")
-    except Exception as exc:  # noqa: BLE001
-        pytest.skip(f"auto_ontology schema unavailable: {exc}")
 
 
 class _StubVdb:
@@ -112,77 +112,50 @@ def stub_vdbs(monkeypatch):
     return stubs
 
 
-def _add(table, **values) -> str:
-    return insert_returning(table, values, [table.c.id])[0]["id"]
-
-
-def _link(table, **values) -> None:
-    store().query_write(table.insert().values(**values))
-
-
-def _exists(table, row_id: str) -> bool:
-    return bool(store().query_read(select(table.c.id).where(table.c.id == row_id)))
+def _exists(label: str, node_id: str) -> bool:
+    """Whether the *label* node *node_id* is there."""
+    if label in ("Database", "Schema", "Table", "Column"):
+        return fetch_node_properties_by_id(node_id, label) is not None
+    if label == "Term":
+        return bool(fetch_terms_by_ids([node_id]))
+    if label == "ColumnAttribute":
+        return node_id in fetch_attr_column_contexts([node_id], database_name=None)
+    if label == "SqlAttribute":
+        return get_sql_attribute_by_id(node_id) is not None
+    if label == "CustomAnalysis":
+        return get_custom_analysis_by_id(node_id) is not None
+    if label == "PqlAnalysis":
+        return get_pql_analysis_by_id(node_id) is not None
+    raise ValueError(label)
 
 
 class Database:
-    """One database with a table, a column, and its own semantic rows."""
+    """One database with a table, a column, and its own semantic nodes."""
 
-    def __init__(self, prefix: str, label: str) -> None:
-        self.name = f"{prefix}-{label}"
-        self.prefix = prefix
-        self.id = _add(s.catalog_database, name=self.name)
-        self.schema = _add(s.catalog_schema, database_id=self.id, name="public")
-        self.table = _add(s.catalog_table, schema_id=self.schema, name="orders")
-        self.column = _add(
-            s.catalog_column, table_id=self.table, name="id", ordinal_position=1
-        )
+    def __init__(self, ontology: Ontology, label: str) -> None:
+        self.ontology = ontology
+        self.prefix = ontology.prefix
+        self.name = f"{self.prefix}-{label}"
+        self.id = ontology.database(self.name)
+        self.schema = ontology.schema(self.id)
+        self.table = ontology.table(self.schema, "orders", columns=("id",))
+        self.column = ontology.column_of(self.table, "id")
 
     def term(self, label: str) -> str:
-        term_id = _add(s.term, name=f"{self.prefix}-{label}")
-        _link(s.table__term, table_id=self.table, term_id=term_id)
-        return term_id
+        return self.ontology.term(f"{self.prefix}-{label}", represents=[self.table])
 
     def column_attribute(self, label: str) -> str:
-        return _add(
-            s.column_attribute,
-            name=f"{self.prefix}-{label}",
-            source_column="id",
-            term_name=f"{self.prefix}-{label}",
-            table_id=self.table,
+        """An attribute of the table's ``id`` column, of a Term of its own."""
+        return self.ontology.attribute(
+            f"{self.prefix}-{label}",
+            term_id=self.term(f"{label}-term"),
+            column_id=self.column,
         )
-
-    def sql_owner(self, owner_table, link_table, owner_column, label: str) -> tuple:
-        owner = _add(owner_table, name=f"{self.prefix}-{label}")
-        query = _add(s.sql_query, sql_full_query=f"SELECT 1 -- {self.prefix}-{label}")
-        _link(link_table, **{owner_column: owner, "sql_query_id": query})
-        _link(s.sql_query__table, sql_query_id=query, table_id=self.table)
-        return owner, query
 
 
 @pytest.fixture
-def world():
-    prefix = f"r-{uuid.uuid4().hex[:8]}"
-    created: list[Database] = []
-
-    def make(label: str) -> Database:
-        database = Database(prefix, label)
-        created.append(database)
-        return database
-
-    yield prefix, make
-
-    for database in created:
-        store().query_write(
-            s.catalog_database.delete().where(s.catalog_database.c.id == database.id)
-        )
-    for table in (s.term, s.column_attribute, s.sql_attribute, s.custom_analysis):
-        store().query_write(table.delete().where(table.c.name.like(f"{prefix}%")))
-    store().query_write(
-        s.pql_analysis.delete().where(s.pql_analysis.c.name.like(f"{prefix}%"))
-    )
-    store().query_write(
-        s.sql_query.delete().where(s.sql_query.c.sql_full_query.like(f"%{prefix}%"))
-    )
+def world(ontology: Ontology) -> tuple[str, Callable[[str], Database]]:
+    return ontology.prefix, lambda label: Database(ontology, label)
 
 
 # --------------------------------------------------------------------------
@@ -201,87 +174,10 @@ def test_deleting_a_database_takes_its_whole_catalog(world) -> None:
 
     r.delete_data_layer(database.name)
 
-    assert not _exists(s.catalog_database, database.id)
-    assert not _exists(s.catalog_schema, database.schema)
-    assert not _exists(s.catalog_table, database.table)
-    assert not _exists(s.catalog_column, database.column)
-
-
-def _deleted_without_cascades(monkeypatch) -> list[int]:
-    """Batch sizes of every delete, asserting each found its children gone."""
-    sizes: list[int] = []
-    real = r.delete_returning
-
-    def checked(table, where, returning):
-        if "id" in table.c:
-            ids = [
-                row["id"] for row in store().query_read(select(table.c.id).where(where))
-            ]
-            for child, columns in r._cascade_children(table):
-                left = store().query_read(
-                    select(func.count().label("n"))
-                    .select_from(child)
-                    .where(or_(*(column.in_(ids) for column in columns)))
-                )[0]["n"]
-                assert left == 0, f"{child.name} rows would cascade from {table.name}"
-        rows = real(table, where, returning)
-        sizes.append(len(rows))
-        return rows
-
-    monkeypatch.setattr(r, "delete_returning", checked)
-    return sizes
-
-
-def test_a_catalog_larger_than_a_batch_goes_bottom_up(world, monkeypatch) -> None:
-    """RonDB caps the rows one transaction changes, cascades included.
-
-    So every delete must find its rows' children already gone, and no delete
-    may exceed the batch. With a batch of two, three tables of three columns,
-    foreign keys and tags all take several rounds.
-    """
-    prefix, make = world
-    shop, warehouse = make("shop"), make("warehouse")
-    tag = _add(s.tag, name=f"{prefix}-pii")
-    columns = []
-    for t in range(3):
-        table = _add(s.catalog_table, schema_id=shop.schema, name=f"t{t}")
-        _link(s.tag_target, tag_id=tag, table_id=table)
-        for c in range(3):
-            columns.append(_add(s.catalog_column, table_id=table, name=f"c{c}"))
-            _link(s.tag_target, tag_id=tag, column_id=columns[-1])
-    for source, target in zip(columns, columns[1:]):
-        _link(s.column__foreign_key, source_column_id=source, target_column_id=target)
-    monkeypatch.setattr(r, "_BATCH", 2)
-    sizes = _deleted_without_cascades(monkeypatch)
-
-    try:
-        assert r._delete_data_rows(shop.name) == 1
-
-        assert max(sizes) <= 2
-        assert not _exists(s.catalog_database, shop.id)
-        for column in columns:
-            assert not _exists(s.catalog_column, column)
-        assert not store().query_read(
-            select(s.tag_target.c.id).where(s.tag_target.c.tag_id == tag)
-        )
-        assert _exists(s.catalog_column, warehouse.column)
-    finally:
-        store().query_write(s.tag.delete().where(s.tag.c.id == tag))
-
-
-def test_a_scoped_semantic_reset_larger_than_a_batch(world, monkeypatch) -> None:
-    prefix, make = world
-    shop, warehouse = make("shop"), make("warehouse")
-    own = [shop.term(f"own-{n}") for n in range(5)]
-    theirs = warehouse.term("theirs")
-    monkeypatch.setattr(r, "_BATCH", 2)
-    sizes = _deleted_without_cascades(monkeypatch)
-
-    r.delete_semantic_layer(shop.name)
-
-    assert max(sizes) <= 2
-    assert not any(_exists(s.term, term) for term in own)
-    assert _exists(s.term, theirs)
+    assert not _exists("Database", database.id)
+    assert not _exists("Schema", database.schema)
+    assert not _exists("Table", database.table)
+    assert not _exists("Column", database.column)
 
 
 def test_deleting_one_database_leaves_the_other_alone(world) -> None:
@@ -290,9 +186,9 @@ def test_deleting_one_database_leaves_the_other_alone(world) -> None:
 
     r.delete_data_layer(shop.name)
 
-    assert not _exists(s.catalog_database, shop.id)
-    assert _exists(s.catalog_database, warehouse.id)
-    assert _exists(s.catalog_column, warehouse.column)
+    assert not _exists("Database", shop.id)
+    assert _exists("Database", warehouse.id)
+    assert _exists("Column", warehouse.column)
 
 
 # --------------------------------------------------------------------------
@@ -300,7 +196,7 @@ def test_deleting_one_database_leaves_the_other_alone(world) -> None:
 # --------------------------------------------------------------------------
 
 
-def test_a_term_shared_with_another_database_survives(world) -> None:
+def test_a_term_shared_with_another_database_survives(world, ontology) -> None:
     """B1, and the reason it is a *fix* rather than a regression.
 
     `subgraphNodes` walked from the Database to a shared Term and onward into
@@ -310,79 +206,80 @@ def test_a_term_shared_with_another_database_survives(world) -> None:
     """
     prefix, make = world
     shop, warehouse = make("shop"), make("warehouse")
-    shared = shop.term("Product")
-    _link(s.table__term, table_id=warehouse.table, term_id=shared)
+    shared = ontology.term(
+        f"{prefix}-Product", represents=[shop.table, warehouse.table]
+    )
     own = shop.term("Order")
 
     r.delete_semantic_layer(shop.name)
 
-    assert _exists(s.term, shared), "a shared Term must not be deleted"
-    assert not _exists(s.term, own)
-    assert _exists(s.catalog_column, warehouse.column)
+    assert _exists("Term", shared), "a shared Term must not be deleted"
+    assert not _exists("Term", own)
+    assert _exists("Column", warehouse.column)
 
 
-def test_an_analysis_spanning_two_databases_survives(world) -> None:
+def test_an_analysis_spanning_two_databases_survives(world, ontology) -> None:
     """Same rule, reached through SQL rather than REPRESENTS."""
-    _, make = world
+    prefix, make = world
     shop, warehouse = make("shop"), make("warehouse")
-    analysis, query = shop.sql_owner(
-        s.custom_analysis,
-        s.custom_analysis__sql,
-        "analysis_id",
-        "cross-database",
+    analysis = ontology.custom_analysis(
+        f"{prefix}-cross-database", tables=[shop.table, warehouse.table]
     )
-    _link(s.sql_query__table, sql_query_id=query, table_id=warehouse.table)
 
     r.delete_semantic_layer(shop.name)
 
-    assert _exists(s.custom_analysis, analysis)
+    assert _exists("CustomAnalysis", analysis)
 
 
-def test_a_single_database_analysis_does_not_survive(world) -> None:
+def test_a_single_database_analysis_does_not_survive(world, ontology) -> None:
     """The control for the test above: without the second link, it goes.
 
     Without this, "survives" could just mean the delete never matched anything.
     """
-    _, make = world
+    prefix, make = world
     shop = make("shop")
-    analysis, _ = shop.sql_owner(
-        s.custom_analysis, s.custom_analysis__sql, "analysis_id", "local"
-    )
+    analysis = ontology.custom_analysis(f"{prefix}-local", tables=[shop.table])
 
     r.delete_semantic_layer(shop.name)
 
-    assert not _exists(s.custom_analysis, analysis)
+    assert not _exists("CustomAnalysis", analysis)
 
 
-def test_a_sql_attribute_is_scoped_the_same_way(world) -> None:
-    _, make = world
+def test_a_sql_attribute_is_scoped_the_same_way(world, ontology) -> None:
+    prefix, make = world
     shop, warehouse = make("shop"), make("warehouse")
-    local, _ = shop.sql_owner(
-        s.sql_attribute, s.sql_attribute__sql, "attribute_id", "local"
+    local = ontology.sql_attribute(f"{prefix}-local", tables=[shop.table])
+    crossing = ontology.sql_attribute(
+        f"{prefix}-crossing", tables=[shop.table, warehouse.table]
     )
-    crossing, query = shop.sql_owner(
-        s.sql_attribute, s.sql_attribute__sql, "attribute_id", "crossing"
-    )
-    _link(s.sql_query__table, sql_query_id=query, table_id=warehouse.table)
 
     r.delete_semantic_layer(shop.name)
 
-    assert not _exists(s.sql_attribute, local)
-    assert _exists(s.sql_attribute, crossing)
+    assert not _exists("SqlAttribute", local)
+    assert _exists("SqlAttribute", crossing)
 
 
-def test_a_term_family_goes_with_its_database(world) -> None:
-    """Deleting the Terms would only cascade the links, leaving empty families."""
-    _, make = world
+def test_a_term_family_goes_with_its_database(world, ontology) -> None:
+    """Deleting the Terms would only cascade the links, leaving empty families.
+
+    Our family's member is a Term the other database shares, which the reset
+    keeps: the family is read through it, from the other database's table.
+    """
+    prefix, make = world
     shop, warehouse = make("shop"), make("warehouse")
-    ours = _add(s.term_family, schema_id=shop.schema, prefix="OLD")
-    _link(s.term__term_family, term_id=shop.term("Room"), family_id=ours, base_name="R")
-    theirs = _add(s.term_family, schema_id=warehouse.schema, prefix="OLD")
+    shared = ontology.term(f"{prefix}-Room", represents=[shop.table, warehouse.table])
+    replace_term_families(shop.name, [(shop.schema, "OLD", {shared: "R"})])
+    replace_term_families(
+        warehouse.name, [(warehouse.schema, "OLD", {warehouse.term("Stock"): "S"})]
+    )
+    families = {row["family_id"] for row in fetch_table_families(warehouse.name)}
+    assert len(families) == 2
 
     r.delete_semantic_layer(shop.name)
 
-    assert not _exists(s.term_family, ours)
-    assert _exists(s.term_family, theirs)
+    left = {row["family_id"] for row in fetch_table_families(warehouse.name)}
+    assert len(left) == 1, "our family must go and theirs stay"
+    assert left < families
 
 
 def test_a_column_attribute_goes_with_its_table(world) -> None:
@@ -394,8 +291,8 @@ def test_a_column_attribute_goes_with_its_table(world) -> None:
 
     r.delete_semantic_layer(shop.name)
 
-    assert not _exists(s.column_attribute, ours)
-    assert _exists(s.column_attribute, theirs)
+    assert not _exists("ColumnAttribute", ours)
+    assert _exists("ColumnAttribute", theirs)
 
 
 # --------------------------------------------------------------------------
@@ -403,7 +300,7 @@ def test_a_column_attribute_goes_with_its_table(world) -> None:
 # --------------------------------------------------------------------------
 
 
-def test_a_scoped_reset_does_not_touch_pql_analyses(world) -> None:
+def test_a_scoped_reset_does_not_touch_pql_analyses(world, ontology) -> None:
     """B2. Preserved deliberately, and asserted so it cannot change by accident.
 
     A PqlAnalysis is never attached to a database, so no scope selects it. Deleting every predictive analysis in the deployment during a
@@ -411,26 +308,26 @@ def test_a_scoped_reset_does_not_touch_pql_analyses(world) -> None:
     """
     prefix, make = world
     shop = make("shop")
-    analysis = _add(s.pql_analysis, name=f"{prefix}-churn", pql="PREDICT x")
+    analysis = ontology.pql_analysis(f"{prefix}-churn", pql="PREDICT x")
 
     r.delete_semantic_layer(shop.name)
 
-    assert _exists(s.pql_analysis, analysis)
+    assert _exists("PqlAnalysis", analysis)
 
 
-def test_an_unscoped_reset_does_remove_them(world) -> None:
+def test_an_unscoped_reset_does_remove_them(world, ontology) -> None:
     """Matching on label alone reached nodes orphaned from every Database."""
     prefix, make = world
     make("shop")
-    analysis = _add(s.pql_analysis, name=f"{prefix}-churn", pql="PREDICT x")
+    analysis = ontology.pql_analysis(f"{prefix}-churn", pql="PREDICT x")
 
     with _rolled_back():
         r.delete_semantic_layer(None)
-        assert not _exists(s.pql_analysis, analysis)
+        assert not _exists("PqlAnalysis", analysis)
 
-    # And the rollback really did put it back -- otherwise this file would be
-    # quietly wiping the shared fixture again.
-    assert _exists(s.pql_analysis, analysis)
+    # And on the SQL leg the rollback really did put it back: otherwise this
+    # file would be quietly wiping the shared fixture again.
+    assert _exists("PqlAnalysis", analysis) is not graph_mode()
 
 
 # --------------------------------------------------------------------------
@@ -445,9 +342,9 @@ def test_the_semantic_reset_leaves_the_catalog_standing(world) -> None:
 
     r.delete_semantic_layer(shop.name)
 
-    assert _exists(s.catalog_database, shop.id)
-    assert _exists(s.catalog_table, shop.table)
-    assert _exists(s.catalog_column, shop.column)
+    assert _exists("Database", shop.id)
+    assert _exists("Table", shop.table)
+    assert _exists("Column", shop.column)
 
 
 def test_delete_all_data_removes_the_semantic_rows_too(world) -> None:
@@ -464,9 +361,9 @@ def test_delete_all_data_removes_the_semantic_rows_too(world) -> None:
 
     result = r.delete_all_data(shop.name)
 
-    assert not _exists(s.term, term)
-    assert not _exists(s.column_attribute, attribute)
-    assert not _exists(s.catalog_database, shop.id)
+    assert not _exists("Term", term)
+    assert not _exists("ColumnAttribute", attribute)
+    assert not _exists("Database", shop.id)
     assert result.database_name == shop.name
 
 
@@ -512,4 +409,4 @@ def test_resetting_a_database_that_does_not_exist_is_harmless(world) -> None:
 
     r.delete_all_data(f"{shop.prefix}-no-such-database")
 
-    assert _exists(s.catalog_database, shop.id)
+    assert _exists("Database", shop.id)

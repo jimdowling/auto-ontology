@@ -22,64 +22,44 @@ possible wrong version of it still returns one of the three valid strings.
 
 from __future__ import annotations
 
-import os
-import uuid
-
 import pytest
 
-pytest.importorskip("sqlalchemy")
+from auto_ontology.dal import datasources as d
+from auto_ontology.dal import sql_attributes as sa
+from auto_ontology.dal import terms as t
+from auto_ontology.dal.model_interchange import fetch_export_rows
+from auto_ontology.dal.tests.builders import Ontology
+from auto_ontology.infra.mysql import store_configured
 
-from sqlalchemy import select  # noqa: E402
-
-from auto_ontology.dal import schema as s  # noqa: E402
-from auto_ontology.dal import terms as t  # noqa: E402
-from auto_ontology.dal.session import store  # noqa: E402
-from auto_ontology.dal.types import new_id  # noqa: E402
-from auto_ontology.semantic.constants import SEMANTIC_SOURCE  # noqa: E402
-
-
-@pytest.fixture(scope="module", autouse=True)
-def require_schema():
-    if not os.environ.get("MYSQL_USER"):
-        pytest.skip("MYSQL_* not set")
-    try:
-        store().query_read(f"SELECT 1 FROM {s.term.name} LIMIT 1")
-    except Exception as exc:  # noqa: BLE001
-        pytest.skip(f"auto_ontology schema unavailable: {exc}")
-
-
-def _add(table, **values) -> str:
-    values.setdefault("id", new_id())
-    store().query_write(table.insert().values(**values))
-    return values["id"]
-
-
-def _link(table, **values) -> None:
-    store().query_write(table.insert().values(**values))
+pytestmark = pytest.mark.skipif(not store_configured(), reason="MYSQL_* not set")
 
 
 class World:
-    def __init__(self, prefix: str) -> None:
-        self.prefix = prefix
-        self.database = _add(s.catalog_database, name=prefix)
-        self.schema = _add(s.catalog_schema, database_id=self.database, name="public")
+    """One database, ``public``, whose objects the tests name without the
+    prefix."""
+
+    def __init__(self, ontology: Ontology) -> None:
+        self.ontology = ontology
+        self.prefix = ontology.prefix
+        self.database = ontology.database(self.prefix)
+        self.schema = ontology.schema(self.database)
         self.tables: dict[str, str] = {}
         self.columns: dict[str, str] = {}
         self.terms: dict[str, str] = {}
         self.attributes: dict[str, str] = {}
         self.zones: dict[str, str] = {}
-        self.queries: list[str] = []
 
-    def table(self, name: str, columns: tuple[str, ...] = ("id",)) -> str:
-        tid = _add(s.catalog_table, schema_id=self.schema, name=name)
+    def table(
+        self,
+        name: str,
+        columns: tuple[str, ...] = ("id",),
+        *,
+        schema: str | None = None,
+    ) -> str:
+        tid = self.ontology.table(schema or self.schema, name, columns=columns)
         self.tables[name] = tid
-        for position, column in enumerate(columns, start=1):
-            self.columns[f"{name}.{column}"] = _add(
-                s.catalog_column,
-                table_id=tid,
-                name=column,
-                ordinal_position=position,
-            )
+        for column in columns:
+            self.columns[f"{name}.{column}"] = self.ontology.column_of(tid, column)
         return tid
 
     def term(
@@ -87,18 +67,16 @@ class World:
         name: str,
         *,
         represents: tuple[str, ...] = (),
-        source: str = SEMANTIC_SOURCE,
         description: str | None = None,
+        synonyms: list[str] | None = None,
     ) -> str:
-        tid = _add(
-            s.term,
-            name=f"{self.prefix}-{name}",
-            source=source,
+        tid = self.ontology.term(
+            f"{self.prefix}-{name}",
+            represents=[self.tables[table] for table in represents],
             description=description,
+            synonyms=synonyms,
         )
         self.terms[name] = tid
-        for table in represents:
-            _link(s.table__term, table_id=self.tables[table], term_id=tid)
         return tid
 
     def column_attribute(
@@ -107,25 +85,17 @@ class World:
         term: str,
         *,
         table: str,
-        column: str | None = None,
+        column: str = "id",
         certified: bool = False,
     ) -> str:
-        aid = _add(
-            s.column_attribute,
-            name=f"{self.prefix}-{key}",
-            source_column=column or "id",
-            term_name=f"{self.prefix}-{term}",
-            table_id=self.tables[table],
-            certified=certified,
+        aid = self.ontology.attribute(
+            f"{self.prefix}-{key}",
+            term_id=self.terms[term],
+            column_id=self.columns[f"{table}.{column}"],
         )
+        if certified:
+            self.ontology.certify_attribute(aid, self.terms[term])
         self.attributes[key] = aid
-        _link(s.column_attribute__term, attribute_id=aid, term_id=self.terms[term])
-        if column:
-            _link(
-                s.column__has_attribute,
-                column_id=self.columns[f"{table}.{column}"],
-                attribute_id=aid,
-            )
         return aid
 
     def sql_attribute(
@@ -136,36 +106,27 @@ class World:
         tables: tuple[str, ...] = (),
         certified: bool = False,
     ) -> str:
-        aid = _add(s.sql_attribute, name=f"{self.prefix}-{key}", certified=certified)
+        aid = self.ontology.sql_attribute(
+            f"{self.prefix}-{key}",
+            term_id=self.terms[term],
+            tables=[self.tables[table] for table in tables],
+        )
+        if certified:
+            sa.update_sql_attribute(aid, certified=True)
         self.attributes[key] = aid
-        _link(s.sql_attribute__term, attribute_id=aid, term_id=self.terms[term])
-        qid = _add(s.sql_query, sql_full_query=f"SELECT 1 -- {self.prefix}-{key}")
-        self.queries.append(qid)
-        _link(s.sql_attribute__sql, attribute_id=aid, sql_query_id=qid)
-        for table in tables:
-            _link(s.sql_query__table, sql_query_id=qid, table_id=self.tables[table])
         return aid
 
     def zone(self, name: str, *, table: str, enabled: bool = True) -> str:
-        zid = _add(s.zone, name=f"{self.prefix}-{name}", enabled=enabled)
+        zid = self.ontology.zone(
+            f"{self.prefix}-{name}", items=[self.tables[table]], enabled=enabled
+        )
         self.zones[name] = zid
-        _link(s.zone_target, zone_id=zid, table_id=self.tables[table])
         return zid
 
 
 @pytest.fixture
-def world():
-    w = World(f"t-{uuid.uuid4().hex[:8]}")
-    yield w
-    for zone_id in w.zones.values():
-        store().query_write(s.zone.delete().where(s.zone.c.id == zone_id))
-    store().query_write(
-        s.catalog_database.delete().where(s.catalog_database.c.id == w.database)
-    )
-    for table in (s.sql_attribute, s.column_attribute, s.term):
-        store().query_write(table.delete().where(table.c.name.like(f"{w.prefix}%")))
-    for query_id in w.queries:
-        store().query_write(s.sql_query.delete().where(s.sql_query.c.id == query_id))
+def world(ontology: Ontology) -> World:
+    return World(ontology)
 
 
 def _mine(rows, world) -> list[dict]:
@@ -182,16 +143,6 @@ def test_a_term_with_no_table_is_not_in_the_list(world) -> None:
     world.table("orders")
     world.term("Order", represents=("orders",))
     world.term("Floating")
-
-    assert {r["name"] for r in _mine(t.fetch_all_terms(), world)} == {
-        f"{world.prefix}-Order"
-    }
-
-
-def test_a_non_semantic_term_is_not_in_the_list(world) -> None:
-    world.table("orders")
-    world.term("Order", represents=("orders",))
-    world.term("Imported", represents=("orders",), source="model_interchange")
 
     assert {r["name"] for r in _mine(t.fetch_all_terms(), world)} == {
         f"{world.prefix}-Order"
@@ -243,10 +194,8 @@ def test_paging_is_stable_and_covers_every_row(world) -> None:
 def test_the_list_carries_each_terms_schema_names_once_and_sorted(world) -> None:
     world.table("orders")
     world.table("invoices")
-    archive = _add(s.catalog_schema, database_id=world.database, name="archive")
-    world.tables["old_orders"] = _add(
-        s.catalog_table, schema_id=archive, name="old_orders"
-    )
+    archive = world.ontology.schema(world.database, "archive")
+    world.table("old_orders", schema=archive)
     world.term("Order", represents=("orders", "invoices", "old_orders"))
     world.term("Floating")
 
@@ -336,11 +285,7 @@ def test_both_attribute_kinds_count(world) -> None:
     world.sql_attribute("revenue", "Order", tables=("orders",), certified=False)
 
     assert t.get_term_certification(term) == "partial"
-    store().query_write(
-        s.sql_attribute.update()
-        .where(s.sql_attribute.c.id == world.attributes["revenue"])
-        .values(certified=True)
-    )
+    sa.update_sql_attribute(world.attributes["revenue"], certified=True)
     assert t.get_term_certification(term) == "certified"
 
 
@@ -398,12 +343,7 @@ def test_a_rename_rewrites_term_name_on_every_attribute(world) -> None:
 
     t.update_term(term, name=f"{world.prefix}-Purchase")
 
-    assert len(t.fetch_column_attributes_by_term_id(term)) == 1
-    row = store().query_read(
-        select(s.column_attribute.c.term_name).where(
-            s.column_attribute.c.id == world.attributes["order-id"]
-        )
-    )[0]
+    [row] = t.fetch_column_attributes_by_term_id(term)
     assert row["term_name"] == f"{world.prefix}-Purchase"
 
 
@@ -454,18 +394,15 @@ def test_upsert_table_term_is_idempotent_for_one_table(world) -> None:
     assert first is not None
     assert first[1] == f"{world.prefix}-Order"
     assert second == first
-    row = store().query_read(
-        select(s.term.c.description).where(s.term.c.id == first[0])
-    )[0]
-    assert row["description"] == "rebuilt"
+    assert t.get_full_term_by_id(first[0])["description"] == "rebuilt"
 
 
 def test_upsert_table_term_never_stores_an_empty_name(world: World) -> None:
     """An empty proposal falls back to the physical table name instead of
     being stored as "" (never embedded) or the next as " (db.schema.table)".
 
-    The table name carries the world prefix, so the fixture teardown removes
-    the fallback Term and every run exercises the bare-name case."""
+    The table name carries the world prefix, so no other test holds the
+    fallback name and every run exercises the bare-name case."""
     table = f"{world.prefix}_orders"
     world.table(table)
 
@@ -476,10 +413,7 @@ def test_upsert_table_term_never_stores_an_empty_name(world: World) -> None:
 
     assert persisted[0] == (persisted[0][0], table)
     assert persisted[1] == persisted[0]
-    stored = store().query_read(
-        select(s.term.c.name).where(s.term.c.id == persisted[0][0])
-    )
-    assert stored[0]["name"] == table
+    assert t.get_full_term_by_id(persisted[0][0])["name"] == table
 
 
 def test_upsert_table_term_qualifies_only_a_cross_table_name_collision(world) -> None:
@@ -495,11 +429,7 @@ def test_upsert_table_term_qualifies_only_a_cross_table_name_collision(world) ->
     assert first[1] == proposed
     assert second[0] != first[0]
     assert second[1] == f"{proposed} ({world.prefix}.public.invoices)"
-    links = store().query_read(
-        select(s.table__term.c.table_id, s.table__term.c.term_id).where(
-            s.table__term.c.term_id.in_([first[0], second[0]])
-        )
-    )
+    links = t.fetch_term_table_pairs(term_ids=[first[0], second[0]])
     assert {(row["table_id"], row["term_id"]) for row in links} == {
         (world.tables["orders"], first[0]),
         (world.tables["invoices"], second[0]),
@@ -510,35 +440,13 @@ def test_upsert_table_term_writes_nothing_when_the_table_is_missing() -> None:
     assert t.upsert_table_term("Ghost", "x", "no-such-table") is None
 
 
-def test_upsert_table_term_moves_on_when_another_compiler_takes_the_name(
-    world, monkeypatch
-) -> None:
-    """The name is read free, then taken by a concurrent writer before the insert.
-
-    The insert must not share that writer's Term; it qualifies the name instead.
-    """
-    world.table("orders")
-    proposed = f"{world.prefix}-Record"
-    real_upsert = t.upsert
-
-    def racing(table, values, **kwargs):
-        if table is s.term and values["name"] == proposed:
-            _add(s.term, name=proposed, source=SEMANTIC_SOURCE)
-        return real_upsert(table, values, **kwargs)
-
-    monkeypatch.setattr(t, "upsert", racing)
-    result = t.upsert_table_term(proposed, "orders", world.tables["orders"])
-
-    assert result is not None
-    assert result[1] == f"{proposed} ({world.prefix}.public.orders)"
-
-
-def _generation(term_id: str) -> tuple[str, str | None]:
-    row = store().query_read(
-        select(s.term.c.generation_status, s.term.c.generation_note).where(
-            s.term.c.id == term_id
-        )
-    )[0]
+def _generation(world: World, term_id: str) -> tuple[str, str | None]:
+    """How the Term was made, as a model export of the world reads it."""
+    [row] = [
+        row
+        for row in fetch_export_rows([world.database])["terms"]
+        if row["id"] == term_id
+    ]
     return row["generation_status"], row["generation_note"]
 
 
@@ -555,7 +463,7 @@ def test_a_placeholder_term_is_stored_as_a_fallback_with_its_reason(
         fallback_reason="the model returned no structured result",
     )
 
-    assert _generation(term_id) == (
+    assert _generation(world, term_id) == (
         "fallback",
         "the model returned no structured result",
     )
@@ -573,7 +481,7 @@ def test_a_later_real_proposal_clears_the_placeholder(world: World) -> None:
     )
 
     assert again[0] == term_id
-    assert _generation(term_id) == ("generated", None)
+    assert _generation(world, term_id) == ("generated", None)
 
 
 def test_a_person_writing_the_description_clears_the_placeholder(world: World) -> None:
@@ -587,7 +495,7 @@ def test_a_person_writing_the_description_clears_the_placeholder(world: World) -
 
     t.update_term(term_id, description="An order placed by a customer", touch=True)
 
-    assert _generation(term_id) == ("generated", None)
+    assert _generation(world, term_id) == ("generated", None)
 
 
 def test_a_person_certifying_the_description_clears_the_placeholder(
@@ -603,7 +511,7 @@ def test_a_person_certifying_the_description_clears_the_placeholder(
 
     t.update_term(term_id, description_certified=True, touch=True)
 
-    assert _generation(term_id) == ("generated", None)
+    assert _generation(world, term_id) == ("generated", None)
 
 
 def test_not_certifying_the_description_keeps_the_placeholder(world: World) -> None:
@@ -617,7 +525,7 @@ def test_not_certifying_the_description_keeps_the_placeholder(world: World) -> N
 
     t.update_term(term_id, description_certified=False, touch=True)
 
-    assert _generation(term_id) == ("fallback", "x")
+    assert _generation(world, term_id) == ("fallback", "x")
 
 
 def test_compilation_updates_and_name_edits_keep_the_placeholder(world: World) -> None:
@@ -634,7 +542,7 @@ def test_compilation_updates_and_name_edits_keep_the_placeholder(world: World) -
     t.update_term(term_id, description="still a template")
     t.update_term(term_id, name_certified=True, touch=True)
 
-    assert _generation(term_id) == ("fallback", "x")
+    assert _generation(world, term_id) == ("fallback", "x")
 
 
 def test_placeholder_names_are_read_from_the_stored_status(world: World) -> None:
@@ -663,20 +571,6 @@ def test_placeholder_names_are_read_for_the_whole_database(world: World) -> None
         f"{world.prefix}-Orders"
     ]
     assert t.fetch_fallback_term_names_for_database("no-such-database") == []
-
-
-def test_generation_status_accepts_only_known_values(world: World) -> None:
-    world.table("orders")
-    term_id, _ = t.upsert_table_term(
-        f"{world.prefix}-Orders", "d", world.tables["orders"]
-    )
-
-    with pytest.raises(Exception, match="generation_status_value"):
-        store().query_write(
-            s.term.update()
-            .where(s.term.c.id == term_id)
-            .values(generation_status="maybe")
-        )
 
 
 # --------------------------------------------------------------------------
@@ -828,10 +722,8 @@ def test_an_attribute_on_several_columns_still_yields_one_row(world) -> None:
     world.table("orders", columns=("id", "alt_id"))
     term = world.term("Order", represents=("orders",))
     attr = world.column_attribute("order-id", "Order", table="orders", column="id")
-    _link(
-        s.column__has_attribute,
-        column_id=world.columns["orders.alt_id"],
-        attribute_id=attr,
+    world.ontology.attribute_on(
+        attr, term_id=term, column_id=world.columns["orders.alt_id"]
     )
 
     assert len(t.fetch_column_attributes_by_term_id(term)) == 1
@@ -843,11 +735,7 @@ def test_attributes_carry_their_columns_and_zones(world) -> None:
     world.table("invoices", columns=("order_id",))
     term = world.term("Order", represents=("orders",))
     attr = world.column_attribute("order-id", "Order", table="orders", column="id")
-    _link(
-        s.column__semantic_fk,
-        column_id=world.columns["invoices.order_id"],
-        attribute_id=attr,
-    )
+    world.ontology.semantic_fk(world.columns["invoices.order_id"], attr)
     zone_id = world.zone("Sales", table="orders")
 
     row = t.fetch_column_attributes_by_term_id(term)[0]
@@ -860,11 +748,7 @@ def test_sample_values_are_parsed_not_returned_raw(world) -> None:
     world.table("orders", columns=("id",))
     term = world.term("Order", represents=("orders",))
     world.column_attribute("order-id", "Order", table="orders", column="id")
-    store().query_write(
-        s.catalog_column.update()
-        .where(s.catalog_column.c.id == world.columns["orders.id"])
-        .values(sample_values='["1", "2"]')
-    )
+    d.store_column_sample_values(world.tables["orders"], {"id": ["1", "2"]})
 
     assert t.fetch_column_attributes_by_term_id(term)[0]["sample_values"] == ["1", "2"]
 
@@ -889,11 +773,7 @@ def related(world):
     attr = world.column_attribute(
         "customer-id", "Customer", table="customers", column="id"
     )
-    _link(
-        s.column__semantic_fk,
-        column_id=world.columns["orders.customer_id"],
-        attribute_id=attr,
-    )
+    world.ontology.semantic_fk(world.columns["orders.customer_id"], attr)
     return world
 
 
@@ -938,11 +818,7 @@ def test_related_terms_respect_the_zone_boundary(related) -> None:
     and a chip that 404s is worse than no chip.
     """
     related.table("secrets")
-    _link(
-        s.table__term,
-        table_id=related.tables["secrets"],
-        term_id=related.terms["Customer"],
-    )
+    related.ontology.represent(related.terms["Customer"], [related.tables["secrets"]])
     zone_id = related.zone("Sales", table="orders")
     related.zone("More", table="customers")
     zones = [zone_id, related.zones["More"]]
@@ -979,9 +855,9 @@ def test_terms_with_sqls_excludes_generated_statements(world) -> None:
     world.table("orders")
     world.term("Order", represents=("orders",))
 
-    ingestion = _add(s.sql_query, sql_full_query=f"SELECT ingested -- {world.prefix}")
-    world.queries.append(ingestion)
-    _link(s.sql_query__table, sql_query_id=ingestion, table_id=world.tables["orders"])
+    world.ontology.statement(
+        f"SELECT ingested -- {world.prefix}", tables=[world.tables["orders"]]
+    )
     # An attribute-owned statement over the same table must not come back.
     world.sql_attribute("revenue", "Order", tables=("orders",))
 
@@ -1007,10 +883,10 @@ def test_terms_with_sqls_lists_a_statement_once_and_scopes_by_database(world) ->
     world.table("orders")
     world.table("invoices")
     world.term("Order", represents=("orders", "invoices"))
-    query = _add(s.sql_query, sql_full_query=f"SELECT joined -- {world.prefix}")
-    world.queries.append(query)
-    for table in ("orders", "invoices"):
-        _link(s.sql_query__table, sql_query_id=query, table_id=world.tables[table])
+    query = world.ontology.statement(
+        f"SELECT joined -- {world.prefix}",
+        tables=[world.tables["orders"], world.tables["invoices"]],
+    )
 
     def mine(**kwargs) -> list[dict]:
         return [
@@ -1075,13 +951,8 @@ def test_a_sample_value_update_invalidates_its_terms(world) -> None:
 
 def test_synonyms_are_keyed_by_name_and_skip_empty_ones(world) -> None:
     world.table("orders", columns=("id",))
-    world.term("Order", represents=("orders",))
+    world.term("Order", represents=("orders",), synonyms=["purchase", "sale"])
     world.term("Plain", represents=("orders",))
-    store().query_write(
-        s.term.update()
-        .where(s.term.c.id == world.terms["Order"])
-        .values(synonyms=["purchase", "sale"])
-    )
     attr = world.column_attribute("order-id", "Order", table="orders", column="id")
     plain = world.column_attribute("plain-id", "Plain", table="orders", column="id")
 

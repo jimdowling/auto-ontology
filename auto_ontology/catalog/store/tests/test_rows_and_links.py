@@ -16,45 +16,33 @@ Needs a store and skips without one; see :mod:`auto_ontology.conftest`.
 
 from __future__ import annotations
 
-import os
 import uuid
 
 import pytest
 
-pytest.importorskip("sqlalchemy")
-
-from sqlalchemy import select  # noqa: E402
-
-from auto_ontology.catalog.constants import Edges, Labels, Props  # noqa: E402
-from auto_ontology.catalog.model.node import CatalogNode  # noqa: E402
-from auto_ontology.catalog.store import queries as pg_queries  # noqa: E402
-from auto_ontology.catalog.store import registry  # noqa: E402
-from auto_ontology.catalog.store.rows import resolve_id, upsert_row  # noqa: E402
-from auto_ontology.dal import schema as s  # noqa: E402
-from auto_ontology.dal.session import store  # noqa: E402
-
-
-@pytest.fixture(scope="module", autouse=True)
-def require_schema():
-    if not os.environ.get("MYSQL_USER"):
-        pytest.skip("MYSQL_* not set")
-    try:
-        store().query_read(f"SELECT 1 FROM {s.catalog_database.name} LIMIT 1")
-    except Exception as exc:  # noqa: BLE001
-        pytest.skip(f"auto_ontology schema unavailable: {exc}")
+from auto_ontology.catalog.constants import Edges, Labels, Props
+from auto_ontology.catalog.model.node import CatalogNode
+from auto_ontology.catalog.store import queries as pg_queries
+from auto_ontology.catalog.store import registry
+from auto_ontology.catalog.store.rows import resolve_id, upsert_row
+from auto_ontology.catalog.store.schemas import (
+    get_schema_columns,
+    get_schemas_ids_and_names,
+)
+from auto_ontology.dal.datasources import (
+    fetch_columns_for_table,
+    fetch_databases,
+    fetch_table_by_id,
+)
+from auto_ontology.dal.reset import delete_data_layer
+from auto_ontology.dal.tests.builders import Ontology
 
 
-@pytest.fixture(autouse=True)
-def clean():
-    """Databases cascade, so removing them clears everything below."""
-    yield
-    store().query_write(
-        s.catalog_database.delete().where(s.catalog_database.c.name.like("t-%"))
-    )
-
-
-def _db_name() -> str:
-    return f"t-{uuid.uuid4().hex[:10]}"
+def _db_name(ontology: Ontology) -> str:
+    """A database name of this test's, deleted with its ontology."""
+    name = f"t-{uuid.uuid4().hex[:10]}"
+    ontology.adopt_database(name)
+    return name
 
 
 def _node(label, props, match):
@@ -63,24 +51,37 @@ def _node(label, props, match):
     )
 
 
+def _databases_named(name: str) -> list[dict]:
+    """The databases called *name* that hold a schema, the ones
+    ``fetch_databases`` lists."""
+    return [row for row in fetch_databases() if row["name"] == name]
+
+
+def _statement_links(table_id: str) -> int:
+    """How many statement-to-table links reach *table_id*."""
+    frame = pg_queries.load_sqls_to_tables()
+    return sum(list(tables).count(table_id) for tables in frame["tbls"])
+
+
 # --------------------------------------------------------------------------
 # Node upserts
 # --------------------------------------------------------------------------
 
 
-def test_insert_then_match_returns_the_same_row() -> None:
-    name = _db_name()
+def test_insert_then_match_returns_the_same_row(ontology: Ontology) -> None:
+    name = _db_name(ontology)
     first = upsert_row(Labels.DB, {"name": name}, {"name": name})
     second = upsert_row(Labels.DB, {"name": name}, {"name": name})
     assert first == second
 
-    rows = store().query_read(
-        s.catalog_database.select().where(s.catalog_database.c.name == name)
-    )
+    _schema(name, first, "shop")
+    rows = _databases_named(name)
     assert len(rows) == 1, "the natural key did not dedupe"
 
 
-def test_stored_id_survives_a_match_with_a_different_incoming_id() -> None:
+def test_stored_id_survives_a_match_with_a_different_incoming_id(
+    ontology: Ontology,
+) -> None:
     """Deliberately never overwrites a stored id — see rows.upsert_row.
 
     An incoming id must not overwrite the matched
@@ -91,7 +92,7 @@ def test_stored_id_survives_a_match_with_a_different_incoming_id() -> None:
     Nothing is lost: the parser resolves ids out of the store before writing,
     so for Table and Column the incoming id already *is* the stored one.
     """
-    name = _db_name()
+    name = _db_name(ontology)
     original = upsert_row(Labels.DB, {"name": name}, {"name": name})
 
     returned = upsert_row(
@@ -99,16 +100,15 @@ def test_stored_id_survives_a_match_with_a_different_incoming_id() -> None:
     )
 
     assert returned == original
-    rows = store().query_read(
-        s.catalog_database.select().where(s.catalog_database.c.name == name)
-    )
+    _schema(name, original, "shop")
+    rows = _databases_named(name)
     assert len(rows) == 1
     assert rows[0]["id"] == original
 
 
-def test_referencing_rows_survive_a_reingest() -> None:
+def test_referencing_rows_survive_a_reingest(ontology: Ontology) -> None:
     """The reason the id is not overwritten, stated as a test."""
-    name = _db_name()
+    name = _db_name(ontology)
     table_id, _ = _column(name, "customer", "customer_id")
     statement = "SELECT customer_id FROM customer"
 
@@ -122,15 +122,12 @@ def test_referencing_rows_survive_a_reingest() -> None:
     write_sql_edge()
     write_sql_edge()
 
-    rows = store().query_read(
-        s.sql_query__table.select().where(s.sql_query__table.c.table_id == table_id)
-    )
-    assert len(rows) == 1
+    assert _statement_links(table_id) == 1
 
 
-def test_unknown_properties_are_dropped_not_rejected() -> None:
+def test_unknown_properties_are_dropped_not_rejected(ontology: Ontology) -> None:
     """Unknown keys are dropped; refusing them would fail live ingests."""
-    name = _db_name()
+    name = _db_name(ontology)
     node_id = upsert_row(
         Labels.DB,
         {"name": name},
@@ -145,8 +142,8 @@ def test_unknown_label_raises_rather_than_silently_dropping() -> None:
         upsert_row("NotALabel", {"name": "x"}, {"name": "x"})
 
 
-def test_resolve_id_returns_none_for_absent_node() -> None:
-    assert resolve_id(Labels.DB, {"name": _db_name()}) is None
+def test_resolve_id_returns_none_for_absent_node(ontology: Ontology) -> None:
+    assert resolve_id(Labels.DB, {"name": _db_name(ontology)}) is None
 
 
 # --------------------------------------------------------------------------
@@ -172,56 +169,44 @@ def _schema(db_name: str, db_id: str, schema_name: str) -> str:
     )
 
 
-def test_parent_id_lands_in_the_child_column() -> None:
-    name = _db_name()
+def test_parent_id_lands_in_the_child_column(ontology: Ontology) -> None:
+    name = _db_name(ontology)
     db_id = _database(name)
-    _schema(name, db_id, "shop")
+    schema_id = _schema(name, db_id, "shop")
 
-    rows = store().query_read(
-        s.catalog_schema.select().where(s.catalog_schema.c.name == "shop")
-    )
-    assert len(rows) == 1
-    assert rows[0]["database_id"] == db_id
+    rows = get_schemas_ids_and_names(database_id=db_id)
+    assert rows == [{"schema_name": "shop", "schema_id": schema_id}]
 
 
-def test_same_schema_name_in_two_databases_stays_separate() -> None:
+def test_same_schema_name_in_two_databases_stays_separate(ontology: Ontology) -> None:
     """``Schema`` is unique *within* a database, not globally.
 
     A natural key that forgot the parent would collapse ``public`` from every
     connected database into a single row.
     """
-    for _ in range(2):
-        name = _db_name()
+    names = [_db_name(ontology) for _ in range(2)]
+    for name in names:
         _schema(name, _database(name), "public")
 
     # Scoped to this test's own databases: a real ingest into the same database
     # also creates a `public` schema, and a global count would pick it up.
-    rows = store().query_read(
-        select(s.catalog_schema.c.id)
-        .select_from(
-            s.catalog_schema.join(
-                s.catalog_database,
-                s.catalog_schema.c.database_id == s.catalog_database.c.id,
-            )
-        )
-        .where(
-            s.catalog_schema.c.name == "public",
-            s.catalog_database.c.name.like("t-%"),
-        )
-    )
+    rows = {
+        row["schema_id"]
+        for name in names
+        for row in get_schemas_ids_and_names(database_name=name)
+        if row["schema_name"] == "public"
+    }
     assert len(rows) == 2, "schemas from different databases were merged"
 
 
-def test_parent_link_is_idempotent() -> None:
-    name = _db_name()
+def test_parent_link_is_idempotent(ontology: Ontology) -> None:
+    name = _db_name(ontology)
     db_id = _database(name)
     first = _schema(name, db_id, "shop")
     second = _schema(name, db_id, "shop")
 
     assert first == second
-    rows = store().query_read(
-        s.catalog_schema.select().where(s.catalog_schema.c.name == "shop")
-    )
+    rows = get_schemas_ids_and_names(database_id=db_id)
     assert len(rows) == 1
 
 
@@ -245,20 +230,12 @@ def _column(db_name: str, table_name: str, column_name: str) -> tuple[str, str]:
     return table_id, column_id
 
 
-def test_full_hierarchy_hangs_together() -> None:
-    name = _db_name()
+def test_full_hierarchy_hangs_together(ontology: Ontology) -> None:
+    name = _db_name(ontology)
     _table_id, column_id = _column(name, "customer", "customer_id")
 
-    rows = store().query_read(
-        select(s.catalog_column.c.id)
-        .select_from(
-            s.catalog_column.join(s.catalog_table)
-            .join(s.catalog_schema)
-            .join(s.catalog_database)
-        )
-        .where(s.catalog_database.c.name == name)
-    )
-    assert [r["id"] for r in rows] == [column_id]
+    rows = get_schema_columns(name, "shop")
+    assert list(rows["id"]) == [column_id]
 
 
 # --------------------------------------------------------------------------
@@ -266,9 +243,9 @@ def test_full_hierarchy_hangs_together() -> None:
 # --------------------------------------------------------------------------
 
 
-def test_sql_edge_becomes_a_row() -> None:
+def test_sql_edge_becomes_a_row(ontology: Ontology) -> None:
     """``Sql`` → ``Table``: the shape ``sql_parse`` hands to ``add_query``."""
-    name = _db_name()
+    name = _db_name(ontology)
     table_id, _ = _column(name, "customer", "customer_id")
 
     statement = "SELECT customer_id FROM customer"
@@ -279,14 +256,11 @@ def test_sql_edge_becomes_a_row() -> None:
 
     pg_queries.add_query([(sql_node, table, {Props.SQL_ID: "sql-1"})])
 
-    rows = store().query_read(
-        s.sql_query__table.select().where(s.sql_query__table.c.table_id == table_id)
-    )
-    assert len(rows) == 1
+    assert _statement_links(table_id) == 1
 
 
-def test_repeated_sql_link_does_not_duplicate() -> None:
-    name = _db_name()
+def test_repeated_sql_link_does_not_duplicate(ontology: Ontology) -> None:
+    name = _db_name(ontology)
     table_id, _ = _column(name, "customer", "customer_id")
     statement = "SELECT customer_id FROM customer"
     sql_node = _node(
@@ -297,10 +271,7 @@ def test_repeated_sql_link_does_not_duplicate() -> None:
 
     pg_queries.add_query([link, link])
 
-    rows = store().query_read(
-        s.sql_query__table.select().where(s.sql_query__table.c.table_id == table_id)
-    )
-    assert len(rows) == 1
+    assert _statement_links(table_id) == 1
 
 
 def test_unknown_link_shape_raises() -> None:
@@ -313,25 +284,13 @@ def test_unknown_link_shape_raises() -> None:
 # --------------------------------------------------------------------------
 
 
-def test_delete_cascades_to_children() -> None:
-    """No DETACH step: the schema's cascades do that work."""
-    name = _db_name()
-    table_id, column_id = _column(name, "customer", "customer_id")
-    db_id = resolve_id(Labels.DB, {"name": name})
+def test_delete_cascades_to_children(ontology: Ontology) -> None:
+    """Deleting a database takes its tables and their columns with it."""
+    name = _db_name(ontology)
+    table_id, _column_id = _column(name, "customer", "customer_id")
 
-    store().query_write(
-        s.catalog_database.delete().where(s.catalog_database.c.id == db_id)
-    )
+    delete_data_layer(name)
 
-    assert (
-        store().query_read(
-            s.catalog_table.select().where(s.catalog_table.c.id == table_id)
-        )
-        == []
-    )
-    assert (
-        store().query_read(
-            s.catalog_column.select().where(s.catalog_column.c.id == column_id)
-        )
-        == []
-    )
+    assert resolve_id(Labels.DB, {"name": name}) is None
+    assert fetch_table_by_id(table_id) is None
+    assert fetch_columns_for_table(table_id) is None

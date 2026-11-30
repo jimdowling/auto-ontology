@@ -25,7 +25,7 @@ from auto_ontology.catalog.model.node import CatalogNode
 from auto_ontology.dal import datasources as ds
 from auto_ontology.catalog import write
 from auto_ontology.catalog.store import queries
-from auto_ontology.dal_graph.tests import support
+from auto_ontology.dal.tests import support
 from auto_ontology.store import cypher, graph_schema, provenance
 from auto_ontology.store.context import graph
 from auto_ontology.store.writer import Writer

@@ -82,13 +82,8 @@ CUSTOMERS = (
 @pytest.fixture
 def world() -> Iterator[dict[str, Any]]:
     from auto_ontology.dal import entity_columns as ec
-    from auto_ontology.dal import schema as s
-    from auto_ontology.dal.session import store
     from auto_ontology.entities.tests import catalog as seeded
 
-    # The job resolves every certified link in the store, and other modules'
-    # tests (the graph's) leave theirs behind.
-    store().query_write(s.column__names.delete())
     catalog = seeded.seed()
     customer = catalog.terms["Customer"]
     ec.certify(catalog.columns["accounts.name"], customer, by="ada")

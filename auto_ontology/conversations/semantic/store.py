@@ -2,7 +2,13 @@
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Reads and writes over ``conversation_node`` and ``conversation_edge``."""
+"""Reads and writes over ``conversation_node`` and ``conversation_edge``.
+
+A memory is scoped by its catalog database's name, which joined
+``catalog_database`` in RonDB; the catalog moved to the graph store and this
+tier did not, so every read and write by name refuses in this fork
+(:func:`auto_ontology.conversations.refuse`).
+"""
 
 from __future__ import annotations
 
@@ -13,6 +19,7 @@ from typing import Any
 
 from sqlalchemy import and_, delete, func, insert, or_, select
 
+from auto_ontology import conversations
 from auto_ontology.dal import schema as s
 from auto_ontology.dal.session import store, write_transaction
 from auto_ontology.dal.types import new_id
@@ -45,12 +52,9 @@ _COLUMNS = (
 
 
 def _database_id(database_name: str) -> str | None:
-    rows = store().query_read(
-        select(s.catalog_database.c.id).where(
-            s.catalog_database.c.name == database_name
-        )
-    )
-    return str(rows[0]["id"]) if rows else None
+    """The id of the catalog database named *database_name*, which the graph
+    store holds. Refuses."""
+    conversations.refuse()
 
 
 def fetch_nodes(
@@ -71,15 +75,8 @@ def fetch_nodes(
     ``event``, not a similarity search. ``kinds`` is a JSON list on this store
     and has no index over its members, so this reads the memory's nodes.
     """
-    query = (
-        select(*_COLUMNS)
-        .select_from(
-            s.conversation_node.join(
-                s.catalog_database,
-                s.catalog_database.c.id == s.conversation_node.c.database_id,
-            )
-        )
-        .where(s.catalog_database.c.name == database_name)
+    query = select(*_COLUMNS).where(
+        s.conversation_node.c.database_id == _database_id(database_name)
     )
     if conversation_id is not None:
         query = query.where(s.conversation_node.c.conversation_id == conversation_id)
@@ -111,19 +108,13 @@ def session_index_by_turn(database_name: str) -> dict[tuple[str, int], int]:
     The whole memory in one query, because the caller renders a subgraph that
     may span transcripts and the table is small: one row per turn.
     """
+    database_id = _database_id(database_name)
     rows = store().query_read(
         select(
             s.conversation.c.conversation_id,
             s.conversation.c.turn_index,
             s.conversation.c.session_index,
-        )
-        .select_from(
-            s.conversation.join(
-                s.catalog_database,
-                s.catalog_database.c.id == s.conversation.c.database_id,
-            )
-        )
-        .where(s.catalog_database.c.name == database_name)
+        ).where(s.conversation.c.database_id == database_id)
     )
     return {
         (str(row["conversation_id"]), int(row["turn_index"])): int(row["session_index"])
@@ -380,8 +371,10 @@ def replace_graph(
     it twice. The whole transcript's graph is one unit.
 
     One transaction, so a failed re-extraction leaves the previous run intact
-    rather than a transcript with nodes and no edges.
+    rather than a transcript with nodes and no edges. Refuses in this fork
+    (:func:`_database_id`).
     """
+    conversations.refuse()
     with write_transaction():
         handle = store()
         database_id = _database_id(database_name)

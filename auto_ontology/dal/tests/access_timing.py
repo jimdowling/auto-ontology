@@ -2,35 +2,35 @@
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Every read of the access group at the reference size, on relate and on RonDB.
+"""Every read of the access group at the reference size, against a threshold.
 
 Not collected with the suite. Run it by naming the file, with the suite's
 environment:
 
-    uv run pytest auto_ontology/dal_graph/tests/access_timing.py -s -p no:cacheprovider
+    uv run pytest auto_ontology/dal/tests/access_timing.py -s -p no:cacheprovider
 
 The catalog is the catalog group's reference one without its keys, joins and
 tags (:mod:`.catalog_timing`): 3 databases of 5 schemas of 100 tables of 23
 columns, and a term for every fifth table. On it hang 68 zones, one per
 database, one per schema and 50 of a single table, named so that each name is
 held by about seven zones, and 20 groups of 25 members among 200 accounts.
-Each read runs 20 times on each store, after one run that is not counted; the
-table prints the median and the worst in milliseconds.
+Each read runs 20 times, after one run that is not counted; the table prints
+the median and the worst in milliseconds, and the test fails when a median is
+over its threshold in :data:`THRESHOLDS_MS` (:mod:`.catalog_timing`).
 """
 
 from __future__ import annotations
 
-import importlib
 import random
 import time
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from auto_ontology.dal_graph.tests import catalog_timing, support
+from auto_ontology.dal.tests import catalog_timing, support
 from auto_ontology.store import cypher, graph_schema
 
 Catalog = dict[str, list[dict[str, Any]]]
@@ -129,70 +129,10 @@ def _load_relate(catalog: Catalog, access: Catalog) -> None:
     )
 
 
-def _rondb_rows(catalog: Catalog, access: Catalog) -> list[tuple[Any, list]]:
-    from auto_ontology.dal import schema as s
+def _reads(catalog: Catalog, access: Catalog) -> list[tuple[str, Callable[[], Any]]]:
+    """``(name, call)`` for every read of the group."""
+    from auto_ontology.dal import groups, owners, users, zones
 
-    return [
-        (s.catalog_database, catalog["databases"]),
-        (s.catalog_schema, catalog["schemas"]),
-        (s.catalog_table, catalog["tables"]),
-        (s.catalog_column, catalog["columns"]),
-        (s.term, catalog["terms"]),
-        (s.zone, access["zones"]),
-        (
-            s.zone_target,
-            [
-                {
-                    "id": str(uuid.uuid4()),
-                    "zone_id": target["zone_id"],
-                    **{
-                        f"{kind}_id": target.get(f"{kind}_id")
-                        for kind in ("database", "schema", "table")
-                    },
-                }
-                for target in access["targets"]
-            ],
-        ),
-        (s.user_group, access["groups"]),
-        (s.user_group__member, access["members"]),
-    ]
-
-
-def _load_rondb(catalog: Catalog, access: Catalog) -> None:
-    from auto_ontology.dal.session import store
-
-    for table, rows in _rondb_rows(catalog, access):
-        for batch in cypher.batches(rows, 1000):
-            store().query_write(table.insert(), batch)
-
-
-def _unload_rondb(catalog: Catalog, access: Catalog) -> None:
-    """Children first, a batch per transaction, as the catalog timing does."""
-    from auto_ontology.dal import schema as s
-    from auto_ontology.dal.session import store
-
-    for table, rows, size in (
-        (s.user_group, access["groups"], 50),
-        (s.zone, access["zones"], 50),
-        (s.term, catalog["terms"], 500),
-        (s.catalog_column, catalog["columns"], 500),
-        (s.catalog_table, catalog["tables"], 500),
-        (s.catalog_schema, catalog["schemas"], 500),
-        (s.catalog_database, catalog["databases"], 500),
-    ):
-        for batch in cypher.batches([row["id"] for row in rows], size):
-            store().query_write(table.delete().where(table.c.id.in_(batch)))
-
-
-def _reads(
-    catalog: Catalog, access: Catalog, prefix: str
-) -> list[tuple[str, Callable[[], Any]]]:
-    """``(name, call)`` for every read of the group, on the modules under
-    *prefix*: ``auto_ontology.dal`` or ``auto_ontology.dal_graph``."""
-    zones = importlib.import_module(f"{prefix}.zones")
-    users = importlib.import_module(f"{prefix}.users")
-    groups = importlib.import_module(f"{prefix}.groups")
-    owners = importlib.import_module(f"{prefix}.owners")
     database_zone = access["zones"][0]["id"]
     schema_zone = access["zones"][3]["id"]
     table_zones = [zone["id"] for zone in access["zones"][18:28]]
@@ -256,39 +196,31 @@ def _reads(
 
 
 @pytest.fixture
-def data() -> Iterator[tuple[Catalog, Catalog]]:
+def data() -> tuple[Catalog, Catalog]:
     from auto_ontology.infra.mysql import store_configured
 
     if not store_configured():
         pytest.skip("MYSQL_* not set")
     catalog = catalog_timing._catalog()
-    access = _access(catalog)
-    _unload_rondb(catalog, access)
-    yield catalog, access
-    _unload_rondb(catalog, access)
+    return catalog, _access(catalog)
 
 
-def test_print_access_read_timings(
+#: Milliseconds each read's median may take.
+THRESHOLDS_MS: dict[str, float] = {}
+
+
+def test_access_reads_within_their_thresholds(
     data: tuple[Catalog, Catalog], tmp_path: Path
 ) -> None:
     catalog, access = data
-    started = time.perf_counter()
-    _load_rondb(catalog, access)
-    rondb_load = time.perf_counter() - started
-    rondb = catalog_timing._time(_reads(catalog, access, "auto_ontology.dal"))
-
     with support.graph_job(tmp_path):
         started = time.perf_counter()
         _load_relate(catalog, access)
-        relate_load = time.perf_counter() - started
+        loaded = time.perf_counter() - started
         counts = support.graph_counts()
-        graph = catalog_timing._time(_reads(catalog, access, "auto_ontology.dal_graph"))
+        timings = catalog_timing._time(_reads(catalog, access))
 
     print(f"\nrelate store: {counts[0]} nodes, {counts[1]} relationships")
-    print(f"loaded in {relate_load:.1f} s on relate, {rondb_load:.1f} s on RonDB")
-    print(f"{'read':48} {'relate med':>10} {'worst':>8} {'RonDB med':>10} {'worst':>8}")
-    for name, (median, worst) in graph.items():
-        sql_median, sql_worst = rondb[name]
-        print(
-            f"{name:48} {median:10.2f} {worst:8.2f} {sql_median:10.2f} {sql_worst:8.2f}"
-        )
+    print(f"loaded in {loaded:.1f} s")
+    over = support.over_thresholds("access reads", timings, THRESHOLDS_MS)
+    assert not over, over

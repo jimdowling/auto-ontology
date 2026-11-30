@@ -10,8 +10,8 @@ from __future__ import annotations
 
 from typing import Any
 
-from auto_ontology.dal_graph.tests.governance_seed import RelateGovernanceOverlay
-from auto_ontology.dal_graph.tests.support import Row
+from auto_ontology.dal.tests.governance_seed import RelateGovernanceOverlay
+from auto_ontology.dal.tests.support import Row
 
 MISSING = "00000000-0000-4000-8000-00000000dead"
 #: ``database -> schema -> table -> (table type, description, columns)``;

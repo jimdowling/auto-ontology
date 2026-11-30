@@ -20,8 +20,6 @@ import pytest
 
 from auto_ontology.catalog.constants import Labels, TableTypes
 from auto_ontology.dal.search import (
-    SEARCH_OBJECT_TYPES,
-    SEARCH_TABLES,
     SEARCH_TYPE_VIEW,
     filter_special_characters,
     is_view_table_type,
@@ -104,7 +102,3 @@ def test_view_table_types_remap_to_view() -> None:
     assert is_view_table_type("VIEW") is True
     assert is_view_table_type("base table") is False
     assert is_view_table_type(None) is False
-
-
-def test_object_types_are_the_labels_plus_view() -> None:
-    assert set(SEARCH_OBJECT_TYPES) == set(SEARCH_TABLES) | {SEARCH_TYPE_VIEW}

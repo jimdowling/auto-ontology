@@ -25,7 +25,7 @@ import pytest
 from auto_ontology.catalog.model import CatalogNode
 from auto_ontology.dal import custom_analyses, pql_analyses, reset
 from auto_ontology.catalog.store import queries
-from auto_ontology.dal_graph.tests import support
+from auto_ontology.dal.tests import support
 from auto_ontology.store import cypher, graph_schema
 from auto_ontology.store.context import graph, graph_transaction
 from auto_ontology.store.writer import Writer

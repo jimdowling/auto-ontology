@@ -1,6 +1,6 @@
 {
   "rule.create.missing_tag": {
-    "pinned_by": "auto_ontology/dal_graph/tests/test_governance_named_cases.py::test_a_rule_applying_a_tag_twice_or_a_missing_one_is_refused_whole",
+    "pinned_by": "auto_ontology/dal/tests/test_governance_named_cases.py::test_a_rule_applying_a_tag_twice_or_a_missing_one_is_refused_whole",
     "why": "A rule naming a tag that does not exist is refused whole on both stores. RonDB refused it at the foreign key of rule__tag, with its driver's IntegrityError; the graph port looks the tag up first and raises the store helpers' MissingNodeError, a LookupError.",
     "record": {
       "outcome": {
@@ -9,8 +9,8 @@
     }
   },
   "transaction.caught_failure_then_commit": {
-    "pinned_by": "auto_ontology/dal_graph/tests/test_catalog_named_cases.py::test_a_failed_statement_leaves_its_transaction_good_only_for_rollback",
-    "why": "After a statement fails inside a transaction block, relate lets the transaction do nothing but roll back, so catching the error and going on cannot commit: the next write raises and the block writes nothing. RonDB aborted the transaction at the duplicate key, losing the write before it, and committed the write after it. The acronym AFTER is therefore missing from the graph leg's state from this step on.",
+    "pinned_by": "auto_ontology/dal/tests/test_catalog_named_cases.py::test_a_failed_statement_leaves_its_transaction_good_only_for_rollback",
+    "why": "After a statement fails inside a transaction block, relate lets the transaction do nothing but roll back, so catching the error and going on cannot commit: the next write raises and the block writes nothing. RonDB aborted the transaction at the duplicate key, losing the write before it, and committed the write after it. The acronym AFTER is therefore missing from the graph's state from this step on.",
     "record": {
       "outcome": {
         "raised": {"message": "semantic error: transaction failed; rollback required", "type": "OperationalError"}

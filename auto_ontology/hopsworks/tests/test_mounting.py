@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import os
 import uuid
-from collections.abc import Iterator
 from types import SimpleNamespace
 
 import pytest
@@ -163,7 +162,7 @@ def test_a_feature_group_that_refuses_a_new_column_still_gets_the_pii_keyword(
     [orders] = store.groups
 
     def refuse(features: list) -> None:
-        # As jim-ontology's backend refused a decimal column, error 270242.
+        # As a development cluster's backend refused a decimal column, error 270242.
         raise RuntimeError("Vector database does not support data type")
 
     monkeypatch.setattr(orders, "append_features", refuse)
@@ -184,46 +183,35 @@ def test_a_data_source_that_does_not_exist_is_refused() -> None:
 
 
 @pytest.fixture
-def catalog() -> Iterator[str]:
+def catalog() -> str:
+    """A source's catalog on the test's graph, built through the public
+    surface: ``orders`` with a key and a personal column, ``items``, and a
+    table with no columns."""
     if not os.environ.get("MYSQL_USER"):
         pytest.skip("MYSQL_* not set")
-    from auto_ontology.dal import schema as s
-    from auto_ontology.dal.ops import insert_returning
-    from auto_ontology.dal.session import store
     from auto_ontology.dal.tags import (
         PII_TAG_NAME,
         TARGET_COLUMN,
         attach_tag,
         get_or_create_tag,
     )
+    from auto_ontology.dal.tests.builders import Ontology
 
-    def add(table: object, **values: object) -> str:
-        return insert_returning(table, values, [table.c.id])[0]["id"]
-
+    ontology = Ontology()
     name = f"mount-{uuid.uuid4().hex[:8]}"
-    database = add(s.catalog_database, name=name)
-    schema = add(s.catalog_schema, database_id=database, name="sales")
-    orders = add(s.catalog_table, schema_id=schema, name="orders", pk=["order_id"])
-    items = add(s.catalog_table, schema_id=schema, name="items", pk=["item_id"])
-    add(s.catalog_table, schema_id=schema, name="no_columns")
-    add(
-        s.catalog_column,
-        table_id=orders,
-        name="order_id",
-        description="The order.",
-        ordinal_position=1,
-    )
-    email = add(s.catalog_column, table_id=orders, name="email", ordinal_position=2)
-    add(s.catalog_column, table_id=items, name="item_id", ordinal_position=1)
+    schema = ontology.schema(ontology.database(name), "sales")
+    orders = ontology.table(schema, "orders", pk=["order_id"])
+    items = ontology.table(schema, "items", pk=["item_id"])
+    ontology.table(schema, "no_columns")
+    ontology.column(orders, "order_id", description="The order.", ordinal_position=1)
+    email = ontology.column(orders, "email", ordinal_position=2)
+    ontology.column(items, "item_id", ordinal_position=1)
     attach_tag(
         tag_id=get_or_create_tag(name=PII_TAG_NAME)["id"],
         kind=TARGET_COLUMN,
         item_id=email,
     )
-    yield name
-    store().query_write(
-        s.catalog_database.delete().where(s.catalog_database.c.id == database)
-    )
+    return name
 
 
 def test_the_catalog_gives_each_table_with_its_columns_key_and_personal_data(

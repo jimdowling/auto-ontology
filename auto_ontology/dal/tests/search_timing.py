@@ -2,39 +2,44 @@
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""The search group's reads and the rule replay at the reference size, on
-relate and on RonDB.
+"""The search group's reads and the rule replay at the reference size,
+against thresholds, with the replay's transaction sizes against the WAL cap.
 
 Not collected with the suite: run it by naming the file, with the suite's
 environment:
 
-    uv run pytest auto_ontology/dal_graph/tests/search_timing.py -s -p no:cacheprovider
+    uv run pytest auto_ontology/dal/tests/search_timing.py -s -p no:cacheprovider
 
 The catalog is :mod:`.catalog_timing`'s: 3 databases of 500 tables of 23
 columns, 200 tags on 5,000 tables and columns, and a Term on every fifth table
 with an attribute. On it this adds a fourth database of 500 tables of 34
 columns named ``col_x<n>``, so that ``col_`` names 50,000 columns, and one
-rule applying one tag. Each read runs 20 times on each store after one run
-that is not counted; the table prints the median and the worst in
-milliseconds. The replay's three passes (the first, labelling 50,000 columns;
-a settled one, writing nothing; one taking every label back) run once each.
+rule applying one tag. Each read runs 20 times after one run that is not
+counted; the table prints the median and the worst in milliseconds, and the
+test fails when a median is over its threshold in :data:`THRESHOLDS_MS`
+(:mod:`.catalog_timing`). The replay's three passes (the first, labelling
+50,000 columns; a settled one, writing nothing; one taking every label back)
+run once each, each phase in a transaction of its own as the jobs replay a
+rule (``server.rules.service``), against :data:`REPLAY_THRESHOLDS_MS`; the
+bytes each phase's commit added to the write-ahead log are held against
+relate's 256 MiB cap on one record.
 """
 
 from __future__ import annotations
 
-import importlib
 import json
 import random
 import time
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from auto_ontology.dal_graph.tests import catalog_timing, support
+from auto_ontology.dal.tests import catalog_timing, support
 from auto_ontology.store import cypher
+from auto_ontology.store.writer import Writer
 
 Catalog = dict[str, list[dict[str, Any]]]
 
@@ -116,44 +121,9 @@ def _load_rule_relate(extra: Catalog, tag_id: str) -> None:
     )
 
 
-def _load_rule_rondb(extra: Catalog, tag_id: str) -> None:
-    from auto_ontology.dal import schema as s
-    from auto_ontology.dal.session import store
+def _reads(catalog: Catalog) -> list[tuple[str, Callable[[], Any]]]:
+    from auto_ontology.dal import search
 
-    store().query_write(s.rule.insert(), extra["rules"])
-    store().query_write(
-        s.rule__tag.insert(),
-        [
-            {"rule_id": rule["id"], "tag_id": tag_id, "position": 0}
-            for rule in extra["rules"]
-        ],
-    )
-
-
-def _unload_rondb(catalog: Catalog, extra: Catalog) -> None:
-    """The rule's labels a batch per transaction first: deleting the rule or
-    its tag would cascade to more rows than NDB changes in one."""
-    from sqlalchemy import select
-
-    from auto_ontology.dal import schema as s
-    from auto_ontology.dal.session import store
-
-    rules = [rule["id"] for rule in extra["rules"]]
-    labels = [
-        row["id"]
-        for row in store().query_read(
-            select(s.tag_target.c.id).where(s.tag_target.c.rule_id.in_(rules))
-        )
-    ]
-    for batch in cypher.batches(labels, 1000):
-        store().query_write(s.tag_target.delete().where(s.tag_target.c.id.in_(batch)))
-    store().query_write(s.rule.delete().where(s.rule.c.id.in_(rules)))
-    catalog_timing._unload_rondb(extra)
-    catalog_timing._unload_rondb(catalog)
-
-
-def _reads(catalog: Catalog, prefix: str) -> list[tuple[str, Callable[[], Any]]]:
-    search = importlib.import_module(f"{prefix}.search")
     every = set(search.SEARCH_OBJECT_TYPES)
     busiest = catalog["tagged_columns"][0]["tag"]
     database = catalog["databases"][1]["id"]
@@ -199,100 +169,113 @@ def _reads(catalog: Catalog, prefix: str) -> list[tuple[str, Callable[[], Any]]]
     ]
 
 
-def _replay(prefix: str, rule_id: str, tag_id: str) -> dict[str, tuple[float, int]]:
-    """The rule's three passes, each timed once: ``{pass: (ms, count)}``."""
-    search = importlib.import_module(f"{prefix}.search")
-    tags = importlib.import_module(f"{prefix}.tags")
+def _replay(
+    job: Writer, rule_id: str, tag_id: str
+) -> dict[str, tuple[float, Any, int]]:
+    """The rule's three passes, each timed once: ``{pass: (ms, count, WAL
+    bytes of its transaction)}``. The match reads, outside a transaction."""
+    from auto_ontology.dal import search, tags
+    from auto_ontology.store.context import graph_transaction
 
     def match() -> dict[str, set[str]]:
         found = search.matching_ids(["col_"], {"Column"}, include_description=False)
         return {"column": found.get("Column", set())}
 
-    found: dict[str, tuple[float, int]] = {}
+    found: dict[str, tuple[float, Any, int]] = {}
 
-    def timed(name: str, call: Callable[[], int]) -> None:
+    def timed(name: str, call: Callable[[], int], *, transaction: bool) -> None:
+        before = support.wal_bytes(job)
         started = time.perf_counter()
         try:
-            count: Any = call()
+            if transaction:
+                with graph_transaction():
+                    count: Any = call()
+            else:
+                count = call()
         except Exception as exc:  # noqa: BLE001 - reported in the table
             count = f"{type(exc).__name__}: {str(exc)[:160]}"
-        found[name] = ((time.perf_counter() - started) * 1000, count)
+        elapsed = (time.perf_counter() - started) * 1000
+        found[name] = (elapsed, count, support.wal_bytes(job) - before)
 
-    timed("match (50,000 ids)", lambda: len(match()["column"]))
+    timed("match (50,000 ids)", lambda: len(match()["column"]), transaction=False)
     targets = match()
     timed(
         "remove, first pass",
         lambda: tags.remove_labels_no_longer_matched(rule_id=rule_id, targets=targets),
+        transaction=True,
     )
     timed(
         "apply, first pass",
         lambda: tags.apply_labels_now_matched(
             rule_id=rule_id, tag_ids=[tag_id], targets=targets
         ),
+        transaction=True,
     )
     timed(
         "remove, settled",
         lambda: tags.remove_labels_no_longer_matched(rule_id=rule_id, targets=targets),
+        transaction=True,
     )
     timed(
         "apply, settled",
         lambda: tags.apply_labels_now_matched(
             rule_id=rule_id, tag_ids=[tag_id], targets=targets
         ),
+        transaction=True,
     )
     timed(
         "remove, matching nothing",
         lambda: tags.remove_labels_no_longer_matched(rule_id=rule_id, targets={}),
+        transaction=True,
     )
     return found
 
 
 @pytest.fixture
-def loaded() -> Iterator[tuple[Catalog, Catalog]]:
+def loaded() -> tuple[Catalog, Catalog]:
     from auto_ontology.infra.mysql import store_configured
 
     if not store_configured():
         pytest.skip("MYSQL_* not set")
-    catalog = catalog_timing._catalog()
-    extra = _extra()
-    _unload_rondb(catalog, extra)
-    yield catalog, extra
-    _unload_rondb(catalog, extra)
+    return catalog_timing._catalog(), _extra()
 
 
-def _print(title: str, graph: dict[str, Any], rondb: dict[str, Any]) -> None:
-    print(f"\n{title}")
-    print(f"{'read':48} {'relate med':>10} {'worst':>8} {'RonDB med':>10} {'worst':>8}")
-    for name, (median, worst) in graph.items():
-        sql_median, sql_worst = rondb[name]
-        print(
-            f"{name:48} {median:10.2f} {worst:8.2f} {sql_median:10.2f} {sql_worst:8.2f}"
-        )
+#: Milliseconds each read's median may take.
+THRESHOLDS_MS: dict[str, float] = {}
+#: Milliseconds each pass of the replay may take, run once.
+REPLAY_THRESHOLDS_MS: dict[str, float] = {}
 
 
-def test_print_search_timings(loaded: tuple[Catalog, Catalog], tmp_path: Path) -> None:
+def test_search_within_its_thresholds(
+    loaded: tuple[Catalog, Catalog], tmp_path: Path
+) -> None:
     catalog, extra = loaded
     tag_id = catalog["tags"][0]["id"]
     rule_id = extra["rules"][0]["id"]
 
-    catalog_timing._load_rondb(catalog)
-    catalog_timing._load_rondb(extra)
-    _load_rule_rondb(extra, tag_id)
-    rondb = catalog_timing._time(_reads(catalog, "auto_ontology.dal"))
-    rondb_replay = _replay("auto_ontology.dal", rule_id, tag_id)
-
-    with support.graph_job(tmp_path):
+    with support.graph_job(tmp_path) as job:
         catalog_timing._load_relate(catalog)
         catalog_timing._load_relate(extra)
         _load_rule_relate(extra, tag_id)
         counts = support.graph_counts()
-        graph = catalog_timing._time(_reads(catalog, "auto_ontology.dal_graph"))
-        graph_replay = _replay("auto_ontology.dal_graph", rule_id, tag_id)
+        timings = catalog_timing._time(_reads(catalog))
+        replay = _replay(job, rule_id, tag_id)
 
     print(f"\nrelate store: {counts[0]} nodes, {counts[1]} relationships")
-    _print("reads", graph, rondb)
+    over = support.over_thresholds("search reads", timings, THRESHOLDS_MS)
     print("\nreplay, once each")
-    print(f"{'pass':48} {'relate ms':>10} {'count':>8} {'RonDB ms':>10} {'count':>8}")
-    for name, (ms, count) in graph_replay.items():
-        sql_ms, sql_count = rondb_replay[name]
-        print(f"{name:48} {ms:10.0f} {count!s:>8} {sql_ms:10.0f} {sql_count!s:>8}")
+    print(f"{'pass':40} {'ms':>9} {'count':>8} {'WAL MiB':>8} {'limit':>9}")
+    for name, (ms, count, wal) in replay.items():
+        limit = REPLAY_THRESHOLDS_MS.get(name)
+        shown = "-" if limit is None else f"{limit:.0f}"
+        print(f"{name:40} {ms:9.0f} {count!s:>8} {wal / 2**20:8.1f} {shown:>9}")
+        if limit is None or ms > limit:
+            over.append(f"replay {name}: {ms:.0f} ms against {shown}")
+    largest = max(wal for _, _, wal in replay.values())
+    print(
+        f"largest replay transaction: {largest / 2**20:.1f} MiB, "
+        f"{100 * largest / support.WAL_CAP:.1f}% of the 256 MiB cap"
+    )
+    assert replay["apply, first pass"][1] == 50_000
+    assert largest < support.WAL_CAP
+    assert not over, over

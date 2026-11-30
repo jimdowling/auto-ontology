@@ -386,8 +386,8 @@ def test_a_table_of_another_schema_is_not_taken_for_the_same(
 
 
 def test_a_mysql_table_is_found_under_its_database(store: FakeStore) -> None:
-    # As the client answers for a MySQL data source on jim-ontology: its
-    # tables have an empty group, and the catalog's schema is the database.
+    # As the client answers for a MySQL data source on a development cluster:
+    # its tables have an empty group, and the catalog's schema is the database.
     mysql = FakeSource(store)
     mysql.add("", "sales_orders", database="shop", order_id="int")
     table = Table("shop", "sales_orders", (Column("order_id"),), ("order_id",))

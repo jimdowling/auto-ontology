@@ -2,32 +2,32 @@
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""The terms group's reads at the reference size, on relate and on RonDB.
+"""The terms group's reads at the reference size, against a threshold.
 
 Not collected with the suite: run it by naming the file, with the suite's
 environment:
 
-    uv run pytest auto_ontology/dal_graph/tests/terms_timing.py -s -p no:cacheprovider
+    uv run pytest auto_ontology/dal/tests/terms_timing.py -s -p no:cacheprovider
 
 The catalog is :mod:`.catalog_timing`'s: 3 databases of 500 tables of 23
 columns, 17,250 foreign keys, 15,000 column joins, and a Term with an
 attribute on every fifth table, which a column of the next table references.
 On it this adds a family per schema holding every Term of that schema. Each
-read runs 20 times on each store after one run that is not counted; the table
-prints the median and the worst in milliseconds.
+read runs 20 times after one run that is not counted; the table prints the
+median and the worst in milliseconds, and the test fails when a median is
+over its threshold in :data:`THRESHOLDS_MS` (:mod:`.catalog_timing`).
 """
 
 from __future__ import annotations
 
-import importlib
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from auto_ontology.dal_graph.tests import catalog_timing, support
-from auto_ontology.dal_graph.tests.catalog_timing import COLUMNS
+from auto_ontology.dal.tests import catalog_timing, support
+from auto_ontology.dal.tests.catalog_timing import COLUMNS
 
 
 def _families(catalog: dict[str, list[dict[str, Any]]]) -> list[dict[str, Any]]:
@@ -44,13 +44,11 @@ def _families(catalog: dict[str, list[dict[str, Any]]]) -> list[dict[str, Any]]:
 
 
 def _reads(
-    catalog: dict[str, list[dict[str, Any]]], prefix: str
+    catalog: dict[str, list[dict[str, Any]]],
 ) -> list[tuple[str, Callable[[], Any]]]:
-    """``(name, call)`` for the group's reads on the modules under *prefix*."""
-    terms = importlib.import_module(f"{prefix}.terms")
-    attributes = importlib.import_module(f"{prefix}.attributes")
-    families = importlib.import_module(f"{prefix}.term_families")
-    candidates = importlib.import_module(f"{prefix}.candidates")
+    """``(name, call)`` for the group's reads."""
+    from auto_ontology.dal import attributes, candidates, terms
+    from auto_ontology.dal import term_families as families
 
     database = catalog["databases"][1]["name"]
     term = catalog["terms"][100]["id"]
@@ -172,12 +170,6 @@ def _reads(
     ]
 
 
-def _families_rondb(rows: list[dict[str, Any]]) -> None:
-    from auto_ontology.dal import term_families
-
-    _families_by_database(rows, term_families.replace_term_families)
-
-
 def _families_relate(rows: list[dict[str, Any]]) -> None:
     from auto_ontology.dal import term_families
 
@@ -200,7 +192,7 @@ def _families_by_database(
 
 
 @pytest.fixture
-def catalog() -> Iterator[dict[str, list[dict[str, Any]]]]:
+def catalog() -> dict[str, list[dict[str, Any]]]:
     from auto_ontology.infra.mysql import store_configured
 
     if not store_configured():
@@ -210,29 +202,22 @@ def catalog() -> Iterator[dict[str, list[dict[str, Any]]]]:
     _SCHEMA_DATABASE.update(
         {schema["id"]: names[schema["database_id"]] for schema in built["schemas"]}
     )
-    catalog_timing._unload_rondb(built)
-    yield built
-    catalog_timing._unload_rondb(built)
+    return built
 
 
-def test_print_terms_read_timings(
+#: Milliseconds each read's median may take.
+THRESHOLDS_MS: dict[str, float] = {}
+
+
+def test_terms_reads_within_their_thresholds(
     catalog: dict[str, list[dict[str, Any]]], tmp_path: Path
 ) -> None:
-    families = _families(catalog)
-    catalog_timing._load_rondb(catalog)
-    _families_rondb(families)
-    rondb = catalog_timing._time(_reads(catalog, "auto_ontology.dal"))
-
     with support.graph_job(tmp_path):
         catalog_timing._load_relate(catalog)
-        _families_relate(families)
+        _families_relate(_families(catalog))
         counts = support.graph_counts()
-        graph = catalog_timing._time(_reads(catalog, "auto_ontology.dal_graph"))
+        timings = catalog_timing._time(_reads(catalog))
 
     print(f"\nrelate store: {counts[0]} nodes, {counts[1]} relationships")
-    print(f"{'read':52} {'relate med':>10} {'worst':>8} {'RonDB med':>10} {'worst':>8}")
-    for name, (median, worst) in graph.items():
-        sql_median, sql_worst = rondb[name]
-        print(
-            f"{name:52} {median:10.2f} {worst:8.2f} {sql_median:10.2f} {sql_worst:8.2f}"
-        )
+    over = support.over_thresholds("terms reads", timings, THRESHOLDS_MS)
+    assert not over, over

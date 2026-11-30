@@ -404,3 +404,44 @@ def reid(document: Any, seed: str, database: str) -> Any:
         analysis.name = renamed(analysis.name)
         analysis.sql_column_is = [new(c) for c in analysis.sql_column_is]
     return document
+
+
+#: relate's cap on one write-ahead log record, which bounds one transaction.
+WAL_CAP = 256 * 1024 * 1024
+
+
+def wal_bytes(job: Writer) -> int:
+    """The bytes in *job*'s candidate's write-ahead log now. A checkpoint
+    between commits truncates it, so only the growth across one transaction
+    is a transaction's size."""
+    return sum(
+        path.stat().st_size
+        for path in (job._candidate / "wal").rglob("*")
+        if path.is_file()
+    )
+
+
+def over_thresholds(
+    title: str,
+    timings: dict[str, tuple[float, float]],
+    thresholds: dict[str, float],
+) -> list[str]:
+    """Print each read's median and worst in milliseconds beside its
+    threshold, and return the reads whose median is over it or which have
+    none. The thresholds are about twice the medians measured when the
+    ontology moved to the relate store (plan D18, part 6)."""
+    print(f"\n{title}")
+    print(f"{'read':56} {'median':>9} {'worst':>9} {'limit':>9}")
+    over: list[str] = []
+    for name, (median, worst) in timings.items():
+        limit = thresholds.get(name)
+        shown = "-" if limit is None else f"{limit:.1f}"
+        flag = "" if limit is not None and median <= limit else "  over"
+        print(f"{name:56} {median:9.2f} {worst:9.2f} {shown:>9}{flag}")
+        if flag:
+            over.append(f"{name}: {median:.2f} ms against {shown}")
+    over.extend(
+        f"{name}: has a threshold and was not timed"
+        for name in sorted(set(thresholds) - set(timings))
+    )
+    return over

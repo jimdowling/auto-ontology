@@ -22,7 +22,7 @@ import pytest
 import relate
 
 from auto_ontology.dal import model_interchange as mi
-from auto_ontology.dal_graph.tests import support
+from auto_ontology.dal.tests import support
 from auto_ontology.server.model_interchange import schemas as m
 from auto_ontology.server.model_interchange.embed import ImportEmbedBuffer
 from auto_ontology.store import cypher, graph_schema, provenance

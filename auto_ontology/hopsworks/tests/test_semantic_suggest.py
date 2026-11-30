@@ -446,49 +446,31 @@ def test_a_table_profile_withholds_the_values_of_personal_columns(
     import json
 
     from auto_ontology.dal import pii
-    from auto_ontology.dal.ops import insert_returning
+    from auto_ontology.dal.tests.builders import Ontology
 
-    def add(table: Any, **values: Any) -> str:
-        return insert_returning(table, values, [table.c.id])[0]["id"]
-
+    ontology = Ontology()
     name = f"profiled_{uuid.uuid4().hex[:8]}"
-    database = add(s.catalog_database, name=name)
-    try:
-        schema = add(s.catalog_schema, database_id=database, name="sales")
-        table = add(
-            s.catalog_table,
-            schema_id=schema,
-            name="customer",
-            description="People who buy.",
-            pk=["customer_id"],
-        )
-        add(
-            s.catalog_column,
-            table_id=table,
-            name="country",
-            data_type="text",
-            ordinal_position=1,
-            sample_values=json.dumps(["SE", "DE", "FR", "NO"]),
-        )
-        email = add(
-            s.catalog_column,
-            table_id=table,
-            name="email",
-            data_type="text",
-            ordinal_position=2,
-            sample_values=json.dumps(["a@b.se"]),
-        )
-        monkeypatch.setattr(pii, "pii_tagged_column_ids", lambda ids: {email})
+    schema = ontology.schema(ontology.database(name), "sales")
+    table = ontology.table(
+        schema, "customer", description="People who buy.", pk=["customer_id"]
+    )
+    ontology.column(
+        table,
+        "country",
+        data_type="text",
+        ordinal_position=1,
+        sample_values=json.dumps(["SE", "DE", "FR", "NO"]),
+    )
+    email = ontology.column(
+        table,
+        "email",
+        data_type="text",
+        ordinal_position=2,
+        sample_values=json.dumps(["a@b.se"]),
+    )
+    monkeypatch.setattr(pii, "pii_tagged_column_ids", lambda ids: {email})
 
-        [profile] = semantic_suggest.table_profiles(name)
-    finally:
-        from sqlalchemy import delete
-
-        from auto_ontology.dal.session import store
-
-        store().query_write(
-            delete(s.catalog_database).where(s.catalog_database.c.id == database)
-        )
+    [profile] = semantic_suggest.table_profiles(name)
 
     assert profile == (
         "sales.customer: People who buy. Key: customer_id.\n"

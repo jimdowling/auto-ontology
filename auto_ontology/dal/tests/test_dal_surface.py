@@ -18,8 +18,10 @@ Regenerate after an *intentional* signature change::
 
     uv run python -m auto_ontology.dal.tests.test_dal_surface
 
-The snapshot is still RonDB's surface, compared with the changes listed in
-:data:`EXPECTED_CHANGES` applied (plan D18, part 1). Nothing else may differ.
+The snapshot was RonDB's surface until the ontology moved to the relate
+store; the move kept it, apart from the functions whose arguments or results
+were SQL and the reset's graph and vector halves (plan D18, part 1), and
+regenerated it then.
 """
 
 from __future__ import annotations
@@ -80,31 +82,6 @@ def _stable(signature: str) -> str:
     return _ADDRESS.sub("", signature)
 
 
-#: How the surface departs from the snapshot, by module and function: the
-#: signature it has now, or ``None`` for a function it no longer has.
-EXPECTED_CHANGES: dict[str, dict[str, str | None]] = {
-    # Functions whose arguments or results are SQL, deleted at the switch
-    # (plan D18). matching_id_selects is replaced for its callers by
-    # matching_ids, which both stores have; current_owner and assign_owner
-    # have no caller.
-    "owners": {"assign_owner": None, "current_owner": None},
-    "search": {"matching_id_selects": None},
-    "term_families": {"attribute_family_prefix": None},
-    "users": {"resolve_table_filter": None},
-    "zones": {"zone_covers_table": None},
-    # The reset's graph and vector halves, apart so that a job can publish
-    # between them (switch design, section 3.6).
-    "reset": {
-        "delete_all_graph": "(database_name: 'str | None' = None) -> 'None'",
-        "delete_all_vectors": "(database_name: 'str | None' = None) -> 'ResetResult'",
-        "delete_data_graph": "(database_name: 'str | None' = None) -> 'int'",
-        "delete_data_vectors": "(database_name: 'str | None' = None) -> 'int'",
-        "delete_semantic_graph": "(database_name: 'str | None' = None) -> 'int'",
-        "delete_semantic_vectors": "(database_name: 'str | None' = None) -> 'int'",
-    },
-}
-
-
 def _public_surface(module: Any) -> dict[str, str]:
     """Public callables *defined in* ``module``, mapped to their shape.
 
@@ -137,15 +114,7 @@ def capture() -> dict[str, dict[str, str]]:
 
 
 def _load_snapshot() -> dict[str, dict[str, str]]:
-    """The snapshot, with :data:`EXPECTED_CHANGES` applied."""
-    snapshot = json.loads(SNAPSHOT.read_text())
-    for module_name, changes in EXPECTED_CHANGES.items():
-        for name, signature in changes.items():
-            if signature is None:
-                snapshot[module_name].pop(name, None)
-            else:
-                snapshot[module_name][name] = signature
-    return snapshot
+    return json.loads(SNAPSHOT.read_text())
 
 
 @pytest.mark.parametrize("module_name", _dal_modules())
@@ -185,15 +154,6 @@ def test_module_surface_is_unchanged(module_name: str) -> None:
 def test_no_module_disappeared() -> None:
     """A whole domain going missing should fail loudly, not vacuously pass."""
     assert set(_load_snapshot()) == set(_dal_modules())
-
-
-@pytest.mark.parametrize("module_name", sorted(EXPECTED_CHANGES))
-def test_an_expected_change_changes_the_snapshot(module_name: str) -> None:
-    """A removal names a function the snapshot has, an addition one it lacks:
-    an entry that changes nothing is stale."""
-    frozen = json.loads(SNAPSHOT.read_text())[module_name]
-    for name, signature in EXPECTED_CHANGES[module_name].items():
-        assert (name in frozen) == (signature is None), f"{module_name}.{name}"
 
 
 def test_snapshot_is_not_empty() -> None:

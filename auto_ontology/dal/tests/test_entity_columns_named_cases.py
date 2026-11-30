@@ -25,7 +25,7 @@ import relate
 
 from auto_ontology.dal import entity_columns as ec
 from auto_ontology.catalog.store import db as catalog_db
-from auto_ontology.dal_graph.tests import support
+from auto_ontology.dal.tests import support
 from auto_ontology.entities.errors import CertifiedForAnotherTerm
 from auto_ontology.store import cypher, graph_schema, provenance
 from auto_ontology.store.context import graph

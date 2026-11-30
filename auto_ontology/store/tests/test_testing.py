@@ -2,7 +2,7 @@
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""The graph the suite binds in graph mode: a candidate per test that starts
+"""The graph the suite binds: a candidate per test that starts
 empty and is never published, a graph service for the app's routes, and the
 guard against a refusal nobody saw."""
 

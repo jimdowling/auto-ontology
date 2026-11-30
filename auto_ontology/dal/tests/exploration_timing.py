@@ -3,12 +3,12 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """The reads of exploration, connections and entity_columns at the reference
-size, on relate and on RonDB.
+size, against a threshold.
 
 Not collected with the suite: run it by naming the file, with the suite's
 environment:
 
-    uv run pytest auto_ontology/dal_graph/tests/exploration_timing.py -s -p no:cacheprovider
+    uv run pytest auto_ontology/dal/tests/exploration_timing.py -s -p no:cacheprovider
 
 The catalog is :mod:`.catalog_timing`'s: 3 databases of 500 tables of 23
 columns, 17,250 foreign keys, a Term on every fifth table with an attribute
@@ -18,52 +18,27 @@ statement reading two tables, 100 suggestions, and a zone over the second
 database. This adds
 what Exploration and the entity columns read besides: each statement reads
 ``col_1`` of both its tables, each database is a source, and each Term has two
-``NAMES`` links, one certified and one proposed. Each read runs 20 times on
-each store after one run that is not counted, or as often as fits in
-:data:`BUDGET_SECONDS` and at least once; the table prints RonDB's runs, the
-median and the worst in milliseconds.
+``NAMES`` links, one certified and one proposed. Each read runs 20 times
+after one run that is not counted; the table prints the median and the worst
+in milliseconds, and the test fails when a median is over its threshold in
+:data:`THRESHOLDS_MS` (:mod:`.catalog_timing`).
 """
 
 from __future__ import annotations
 
-import importlib
-import statistics
-import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from auto_ontology.dal_graph.tests import analyses_timing, catalog_timing, support
-from auto_ontology.dal_graph.tests.catalog_timing import COLUMNS
+from auto_ontology.dal.tests import analyses_timing, catalog_timing, support
+from auto_ontology.dal.tests.catalog_timing import COLUMNS
 from auto_ontology.store import cypher
 
 Catalog = dict[str, list[dict[str, Any]]]
 _AT = datetime(2026, 11, 30, tzinfo=UTC)
-
-#: What one read may take on one store: RonDB's data graph counts each
-#: table's Terms in a correlated subquery that takes seconds a table.
-BUDGET_SECONDS = 60.0
-
-
-def _time(
-    reads: list[tuple[str, Callable[[], Any]]],
-) -> dict[str, tuple[int, float, float]]:
-    """``{name: (runs, median ms, worst ms)}``."""
-    found: dict[str, tuple[int, float, float]] = {}
-    for name, read in reads:
-        read()
-        times: list[float] = []
-        while not times or (
-            len(times) < catalog_timing.RUNS and sum(times) < BUDGET_SECONDS * 1000
-        ):
-            started = time.perf_counter()
-            read()
-            times.append((time.perf_counter() - started) * 1000)
-        found[name] = (len(times), statistics.median(times), max(times))
-    return found
 
 
 def _exploration(catalog: Catalog, extra: Catalog) -> Catalog:
@@ -126,49 +101,11 @@ def _sources(catalog: Catalog) -> list[dict[str, Any]]:
     ]
 
 
-def _load_rondb(catalog: Catalog, more: Catalog) -> None:
-    import json
-
-    from auto_ontology.dal import schema as s
-    from auto_ontology.dal.session import store
-
-    for table, rows in (
-        (
-            s.sql_query__column,
-            [
-                {"sql_query_id": r["sql"], "column_id": r["column"]}
-                for r in more["sql_columns"]
-            ],
-        ),
-        (
-            s.column__names,
-            [
-                {
-                    "column_id": r["column"],
-                    "term_id": r["term"],
-                    **{k: v for k, v in r.items() if k not in {"column", "term"}},
-                }
-                for r in more["names"]
-            ],
-        ),
-    ):
-        for batch in cypher.batches(rows, 1000):
-            store().query_write(table.insert(), batch)
-    for source in _sources(catalog):
-        store().query_write(
-            s.catalog_database.update()
-            .where(s.catalog_database.c.id == source["id"])
-            .values(connection=json.loads(source["connection"]))
-        )
-
-
-def _reads(
-    catalog: Catalog, extra: Catalog, prefix: str
-) -> list[tuple[str, Callable[[], Any]]]:
-    """``(name, call)`` for the reads of the three modules under *prefix*."""
-    e = importlib.import_module(f"{prefix}.exploration")
-    c = importlib.import_module(f"{prefix}.connections")
-    ec = importlib.import_module(f"{prefix}.entity_columns")
+def _reads(catalog: Catalog, extra: Catalog) -> list[tuple[str, Callable[[], Any]]]:
+    """``(name, call)`` for the reads of the three modules."""
+    from auto_ontology.dal import connections as c
+    from auto_ontology.dal import entity_columns as ec
+    from auto_ontology.dal import exploration as e
 
     zone = [extra["zone"][0]["id"]]
     database = catalog["databases"][1]
@@ -277,45 +214,31 @@ def _reads(
 
 
 @pytest.fixture
-def catalog() -> Iterator[tuple[Catalog, Catalog, Catalog]]:
+def catalog() -> tuple[Catalog, Catalog, Catalog]:
     from auto_ontology.infra.mysql import store_configured
 
     if not store_configured():
         pytest.skip("MYSQL_* not set")
     built = catalog_timing._catalog()
     extra = analyses_timing._analyses(built)
-    more = _exploration(built, extra)
-    analyses_timing._unload_rondb(extra)
-    catalog_timing._unload_rondb(built)
-    yield built, extra, more
-    analyses_timing._unload_rondb(extra)
-    catalog_timing._unload_rondb(built)
+    return built, extra, _exploration(built, extra)
 
 
-def test_print_exploration_read_timings(
+#: Milliseconds each read's median may take.
+THRESHOLDS_MS: dict[str, float] = {}
+
+
+def test_exploration_reads_within_their_thresholds(
     catalog: tuple[Catalog, Catalog, Catalog], tmp_path: Path
 ) -> None:
     built, extra, more = catalog
-    catalog_timing._load_rondb(built)
-    analyses_timing._load_rondb(built, extra)
-    _load_rondb(built, more)
-    rondb = _time(_reads(built, extra, "auto_ontology.dal"))
-
     with support.graph_job(tmp_path):
         catalog_timing._load_relate(built)
         analyses_timing._load_relate(built, extra)
         _load_relate(built, more)
         counts = support.graph_counts()
-        graph = _time(_reads(built, extra, "auto_ontology.dal_graph"))
+        timings = catalog_timing._time(_reads(built, extra))
 
     print(f"\nrelate store: {counts[0]} nodes, {counts[1]} relationships")
-    print(
-        f"{'read':50} {'relate med':>10} {'worst':>8} "
-        f"{'RonDB med':>10} {'worst':>9} {'runs':>5}"
-    )
-    for name, (_, median, worst) in graph.items():
-        runs, sql_median, sql_worst = rondb[name]
-        print(
-            f"{name:50} {median:10.2f} {worst:8.2f} "
-            f"{sql_median:10.2f} {sql_worst:9.2f} {runs:5d}"
-        )
+    over = support.over_thresholds("exploration reads", timings, THRESHOLDS_MS)
+    assert not over, over

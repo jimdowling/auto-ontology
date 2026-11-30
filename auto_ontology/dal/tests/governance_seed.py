@@ -11,7 +11,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Any
 
-from auto_ontology.dal_graph.tests.support import RelateOverlay, Row
+from auto_ontology.dal.tests.support import RelateOverlay, Row
 
 DATABASE = "gov_shop"
 DEAD = "00000000-0000-4000-8000-00000000dead"

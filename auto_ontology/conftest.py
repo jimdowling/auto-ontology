@@ -73,13 +73,9 @@ def _binds_itself(item: pytest.Item) -> bool:
     """The store's tests and the named cases of the data-access layer, which
     bind graphs of their own and meet refusals on purpose."""
     path = item.path
-    return (
-        (_HERE / "store") in path.parents
-        or (_HERE / "dal_graph") in path.parents
-        or (
-            path.parent == _DAL_TESTS
-            and path.name.endswith(("_named_cases.py", "_provenance.py"))
-        )
+    return (_HERE / "store") in path.parents or (
+        path.parent == _DAL_TESTS
+        and path.name.endswith(("_named_cases.py", "_provenance.py", "_timing.py"))
     )
 
 

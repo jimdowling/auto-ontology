@@ -16,8 +16,8 @@ from auto_ontology.dal.tests.builders import Ontology, built
 
 @pytest.fixture
 def ontology() -> Iterator[Ontology]:
-    """An empty :class:`~auto_ontology.dal.tests.builders.Ontology`, deleted
-    again on the SQL leg when the test ends. Skips without the store."""
+    """An empty :class:`~auto_ontology.dal.tests.builders.Ontology` on the
+    test's graph. Skips without the store, which holds the graph's history."""
     from auto_ontology.infra.mysql import store_configured
 
     if not store_configured():

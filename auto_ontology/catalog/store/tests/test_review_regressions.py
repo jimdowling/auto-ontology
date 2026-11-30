@@ -65,11 +65,8 @@ def test_a_conflicting_upsert_does_not_rewrite_the_primary_key(db_name) -> None:
 
 
 def test_a_statement_is_matched_by_its_hash(db_name) -> None:
-    """``sql_query`` is unique on ``sql_hash``; a repeat must find the first row.
-
-    The statement reads no table, so on the SQL leg it outlives the test: only
-    a whole-store reset sweeps it, and its text is the test's own.
-    """
+    """A ``Sql`` node is unique on its text's hash, as ``sql_query`` was on
+    ``sql_hash``; a repeat must find the first node."""
     statement = f"SELECT 3 -- {db_name}"
     first = upsert_row(
         "Sql", {"sql_full_query": statement}, {"sql_full_query": statement}

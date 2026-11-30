@@ -20,8 +20,8 @@ from typing import Any
 import pytest
 
 from auto_ontology.dal import search, tags
-from auto_ontology.dal_graph.tests import search_seed as scenario
-from auto_ontology.dal_graph.tests import support
+from auto_ontology.dal.tests import search_seed as scenario
+from auto_ontology.dal.tests import support
 from auto_ontology.store import cypher, graph_schema, provenance
 from auto_ontology.store.context import graph
 from auto_ontology.store.writer import Writer

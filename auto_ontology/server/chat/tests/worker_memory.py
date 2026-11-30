@@ -6,7 +6,7 @@
 what four chats cost.
 
 Not collected with the suite: it builds the catalog's reference store (about
-36,800 nodes and 87,900 relationships, ``dal_graph/tests/catalog_timing.py``)
+36,800 nodes and 87,900 relationships, ``dal/tests/catalog_timing.py``)
 and spawns workers, a minute or two in all, and asserts no threshold. Run it
 by naming the file, with the suite's environment:
 
@@ -87,7 +87,7 @@ def test_print_the_memory_of_a_workers_graph_at_the_reference_size(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from auto_ontology.dal_graph.tests import catalog_timing
+    from auto_ontology.dal.tests import catalog_timing
 
     with (
         writer(

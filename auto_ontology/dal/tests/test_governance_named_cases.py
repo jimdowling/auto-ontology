@@ -20,8 +20,8 @@ import pytest
 import relate
 
 from auto_ontology.dal import pii, rules, tags
-from auto_ontology.dal_graph.tests import governance_seed as scenario
-from auto_ontology.dal_graph.tests import support
+from auto_ontology.dal.tests import governance_seed as scenario
+from auto_ontology.dal.tests import support
 from auto_ontology.store import cypher, graph_schema, provenance
 from auto_ontology.store.context import graph, graph_transaction
 from auto_ontology.store.writer import Writer

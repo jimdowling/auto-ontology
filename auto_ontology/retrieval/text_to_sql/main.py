@@ -8,6 +8,7 @@ from typing import Generator
 
 from langchain_core.messages import HumanMessage
 
+from auto_ontology.conversations import NOT_OFFERED
 from auto_ontology.retrieval.text_to_sql.chat_sql import recording_runs
 from auto_ontology.retrieval.text_to_sql.pipeline import create_steps, run_steps
 from auto_ontology.retrieval.text_to_sql.connector_routing import (
@@ -66,12 +67,11 @@ steps = create_steps()
 def _build_state(payload: AgentRequest) -> AgentState:
     sources = resolve_sources(payload)
     # The transcripts stayed in RonDB tables that join a catalog which moved to
-    # the graph store: searched there they would find nothing (plan D30).
+    # the graph store (plan D30).
     if sources["conversation"]:
         raise ValueError(
-            "AgentRequest asks for conversation search, which this deployment "
-            "does not offer: the conversation transcripts were not moved to "
-            "the ontology's graph store. Leave conversation unset or False."
+            f"AgentRequest asks for conversation search. {NOT_OFFERED} Leave "
+            "conversation unset or False."
         )
     if not any(sources.values()):
         raise ValueError(

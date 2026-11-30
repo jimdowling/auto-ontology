@@ -18,7 +18,7 @@ from pathlib import Path
 import pytest
 
 from auto_ontology.dal import connections
-from auto_ontology.dal_graph.tests import support
+from auto_ontology.dal.tests import support
 from auto_ontology.store import cypher, graph_schema, provenance
 from auto_ontology.store.context import GraphNotBoundError, graph
 from auto_ontology.store.provenance import Source

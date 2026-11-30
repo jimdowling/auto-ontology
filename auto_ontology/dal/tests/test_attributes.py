@@ -28,10 +28,8 @@ class World:
     """Named catalog and semantic objects of one test, built through
     :class:`~auto_ontology.dal.tests.builders.Ontology`.
 
-    Every Term represents ``glossary``, a table with no columns, so that the
-    SQL leg's clean-up of the database takes the Terms and their attributes
-    with it. An attribute without an owner sits on a column of it that is
-    then dropped.
+    Every Term represents ``glossary``, a table with no columns. An attribute
+    without an owner sits on a column of it that is then dropped.
     """
 
     def __init__(self, ontology: Ontology, database: str = "shopdb") -> None:

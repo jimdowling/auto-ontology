@@ -10,6 +10,11 @@ are the transcript as it was said, and that is what should reach a model.
 Reading them back also means retrieval can return a turn nobody searched for:
 a neighbour pulled in to give a hit its context has no vector of its own to
 come from.
+
+A memory is scoped by its catalog database's name, which joined
+``catalog_database`` in RonDB; the catalog moved to the graph store and this
+tier did not, so every read refuses in this fork
+(:func:`auto_ontology.conversations.refuse`).
 """
 
 from __future__ import annotations
@@ -17,7 +22,9 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Any
 
-from sqlalchemy import Select, and_, func, or_, select
+from sqlalchemy import Select, and_, or_
+
+from auto_ontology import conversations
 
 from auto_ontology.dal import schema as s
 from auto_ontology.dal.session import store
@@ -38,17 +45,9 @@ _COLUMNS = (
 
 
 def _scoped(database_name: str) -> Select[Any]:
-    """The join that scopes a read to one memory."""
-    return (
-        select(*_COLUMNS)
-        .select_from(
-            s.conversation.join(
-                s.catalog_database,
-                s.catalog_database.c.id == s.conversation.c.database_id,
-            )
-        )
-        .where(s.catalog_database.c.name == database_name)
-    )
+    """The join that scopes a read to one memory: by the catalog database's
+    name, which the graph store holds. Refuses."""
+    conversations.refuse()
 
 
 def fetch_turns(
@@ -95,15 +94,6 @@ def fetch_turns(
 
 
 def turn_count(database_name: str) -> int:
-    """How many turns this memory holds."""
-    rows = store().query_read(
-        select(func.count().label("turns"))
-        .select_from(
-            s.conversation.join(
-                s.catalog_database,
-                s.catalog_database.c.id == s.conversation.c.database_id,
-            )
-        )
-        .where(s.catalog_database.c.name == database_name)
-    )
-    return int(rows[0]["turns"]) if rows else 0
+    """How many turns this memory holds. Refuses (:func:`_scoped`)."""
+    query = _scoped(database_name)
+    return len(store().query_read(query))

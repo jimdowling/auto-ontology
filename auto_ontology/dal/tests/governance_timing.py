@@ -2,8 +2,8 @@
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Every read of the governance group at the reference size, on relate and on
-RonDB.
+"""Every read of the governance group at the reference size, against a
+threshold.
 
 Not collected with the suite, like :mod:`.catalog_timing`, whose catalog it
 loads: 3 databases of 34,500 columns with 200 tags on 5,000 tables and
@@ -12,26 +12,26 @@ every column that has an attribute), and 50 rules applying 2 tags each with
 1,000 labels between them. Run it by naming the file, with the suite's
 environment:
 
-    uv run pytest auto_ontology/dal_graph/tests/governance_timing.py -s -p no:cacheprovider
+    uv run pytest auto_ontology/dal/tests/governance_timing.py -s -p no:cacheprovider
 
-Each read runs 20 times on each store after one run that is not counted; the
-table prints the median and the worst in milliseconds.
+Each read runs 20 times after one run that is not counted; the table prints
+the median and the worst in milliseconds, and the test fails when a median is
+over its threshold in :data:`THRESHOLDS_MS` (:mod:`.catalog_timing`).
 """
 
 from __future__ import annotations
 
-import importlib
 import json
 import random
 import uuid
 from collections import Counter
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from auto_ontology.dal_graph.tests import catalog_timing, support
+from auto_ontology.dal.tests import catalog_timing, support
 from auto_ontology.store import cypher
 
 PII_COLUMNS, RULES, RULE_LABELS = 2_000, 50, 1_000
@@ -108,56 +108,10 @@ def _load_relate(governance: Catalog) -> None:
         )
 
 
-def _load_rondb(governance: Catalog) -> None:
-    from auto_ontology.dal import schema as s
-    from auto_ontology.dal.session import store
-
-    store().query_write(s.tag.insert(), governance["pii"])
-    store().query_write(
-        s.rule.insert(),
-        [
-            {k: v for k, v in rule.items() if k != "tags"}
-            for rule in governance["rules"]
-        ],
-    )
-    store().query_write(
-        s.rule__tag.insert(),
-        [
-            {"rule_id": rule["id"], "tag_id": tag_id, "position": position}
-            for rule in governance["rules"]
-            for position, tag_id in enumerate(rule["tags"])
-        ],
-    )
-    labels = [
-        {
-            "id": str(uuid.uuid4()),
-            "tag_id": row["tag"],
-            "column_id": row["item"],
-            "rule_id": row.get("rule"),
-        }
-        for key in ("pii_columns", "rule_labels")
-        for row in governance[key]
-    ]
-    for batch in cypher.batches(labels, 1000):
-        store().query_write(s.tag_target.insert(), batch)
-
-
-def _unload_rondb(governance: Catalog) -> None:
-    from auto_ontology.dal import schema as s
-    from auto_ontology.dal.session import store
-
-    store().query_write(
-        s.rule.delete().where(s.rule.c.id.in_([r["id"] for r in governance["rules"]]))
-    )
-    store().query_write(s.tag.delete().where(s.tag.c.name_key == "pii"))
-
-
 def _reads(
-    catalog: Catalog, governance: Catalog, prefix: str
+    catalog: Catalog, governance: Catalog
 ) -> list[tuple[str, Callable[[], Any]]]:
-    tags = importlib.import_module(f"{prefix}.tags")
-    pii = importlib.import_module(f"{prefix}.pii")
-    rules = importlib.import_module(f"{prefix}.rules")
+    from auto_ontology.dal import pii, rules, tags
 
     labels = Counter(
         row["tag"]
@@ -216,40 +170,29 @@ def _reads(
 
 
 @pytest.fixture
-def loaded() -> Iterator[tuple[Catalog, Catalog]]:
+def loaded() -> tuple[Catalog, Catalog]:
     from auto_ontology.infra.mysql import store_configured
 
     if not store_configured():
         pytest.skip("MYSQL_* not set")
     catalog = catalog_timing._catalog()
-    governance = _governance(catalog)
-    _unload_rondb(governance)
-    catalog_timing._unload_rondb(catalog)
-    yield catalog, governance
-    _unload_rondb(governance)
-    catalog_timing._unload_rondb(catalog)
+    return catalog, _governance(catalog)
 
 
-def test_print_governance_read_timings(
+#: Milliseconds each read's median may take.
+THRESHOLDS_MS: dict[str, float] = {}
+
+
+def test_governance_reads_within_their_thresholds(
     loaded: tuple[Catalog, Catalog], tmp_path: Path
 ) -> None:
     catalog, governance = loaded
-    catalog_timing._load_rondb(catalog)
-    _load_rondb(governance)
-    rondb = catalog_timing._time(_reads(catalog, governance, "auto_ontology.dal"))
-
     with support.graph_job(tmp_path):
         catalog_timing._load_relate(catalog)
         _load_relate(governance)
         counts = support.graph_counts()
-        graph = catalog_timing._time(
-            _reads(catalog, governance, "auto_ontology.dal_graph")
-        )
+        timings = catalog_timing._time(_reads(catalog, governance))
 
     print(f"\nrelate store: {counts[0]} nodes, {counts[1]} relationships")
-    print(f"{'read':45} {'relate med':>10} {'worst':>8} {'RonDB med':>10} {'worst':>8}")
-    for name, (median, worst) in graph.items():
-        sql_median, sql_worst = rondb[name]
-        print(
-            f"{name:45} {median:10.2f} {worst:8.2f} {sql_median:10.2f} {sql_worst:8.2f}"
-        )
+    over = support.over_thresholds("governance reads", timings, THRESHOLDS_MS)
+    assert not over, over

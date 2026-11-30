@@ -2,7 +2,7 @@
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""A local lineage for the jobs as writers, in either leg."""
+"""A local lineage for the jobs as writers."""
 
 from __future__ import annotations
 

@@ -33,6 +33,7 @@ import time
 
 import pandas as pd
 
+from auto_ontology import conversations
 from auto_ontology.catalog.constants import Labels
 from auto_ontology.catalog.store.rows import upsert_row
 from auto_ontology.conversations.embedding_rows import ConversationEmbeddingRowsOp
@@ -80,7 +81,11 @@ def ingest_conversation(
     The whole transcript is written in one transaction. A half-written
     conversation is worse than none: the gap is invisible to retrieval, which
     returns the turns that made it and nothing to say others are missing.
+
+    Raises :class:`~auto_ontology.conversations.ConversationsNotOffered` in
+    this fork, before anything is written.
     """
+    conversations.refuse()
     if not conversation.turns:
         return pd.DataFrame(columns=TURN_COLUMNS)
 
@@ -182,7 +187,11 @@ def run_conversation_ingest(
     rather than adding a copy. *reset* also clears this conversation's other
     vectors before the first write; the other conversations sharing the
     ``database_name`` keep theirs either way.
+
+    Raises :class:`~auto_ontology.conversations.ConversationsNotOffered` in
+    this fork, before anything is written.
     """
+    conversations.refuse()
     database_name = database_name.strip()
     if not database_name:
         raise ValueError("database_name is required: it is what scopes the memory")

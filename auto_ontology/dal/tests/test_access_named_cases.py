@@ -24,7 +24,7 @@ from fastapi import HTTPException, Request
 from auto_ontology.dal import groups, owners, users, zones
 from auto_ontology.dal import datasources as ds
 from auto_ontology.catalog.store import db as catalog_db
-from auto_ontology.dal_graph.tests import support
+from auto_ontology.dal.tests import support
 from auto_ontology.hopsworks.identity import Caller
 from auto_ontology.server import owners as server_owners
 from auto_ontology.store import cypher, graph_schema, provenance

@@ -2,34 +2,34 @@
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""The analyses group's reads at the reference size, on relate and on RonDB.
+"""The analyses group's reads at the reference size, against a threshold.
 
 Not collected with the suite: run it by naming the file, with the suite's
 environment:
 
-    uv run pytest auto_ontology/dal_graph/tests/analyses_timing.py -s -p no:cacheprovider
+    uv run pytest auto_ontology/dal/tests/analyses_timing.py -s -p no:cacheprovider
 
 The catalog is :mod:`.catalog_timing`'s: 3 databases of 500 tables of 23
 columns with a Term on every fifth table. On it this adds two SQL attributes
 per Term, each with a statement of its own that reads the Term's table and the
 next one; 200 custom analyses reading two tables each and 100 suggestions;
 200 PQL analyses, 100 acronyms, and a zone over the second database. Each
-read runs 20 times on each store after one run that is not counted; the table
-prints the median and the worst in milliseconds.
+read runs 20 times after one run that is not counted; the table prints the
+median and the worst in milliseconds, and the test fails when a median is
+over its threshold in :data:`THRESHOLDS_MS` (:mod:`.catalog_timing`).
 """
 
 from __future__ import annotations
 
-import importlib
 import random
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from auto_ontology.dal_graph.tests import catalog_timing, support
+from auto_ontology.dal.tests import catalog_timing, support
 from auto_ontology.store import cypher, graph_schema
 
 Catalog = dict[str, list[dict[str, Any]]]
@@ -158,103 +158,13 @@ def _load_relate(catalog: Catalog, extra: Catalog) -> None:
     )
 
 
-def _rondb_rows(catalog: Catalog, extra: Catalog) -> list[tuple[Any, list]]:
-    from auto_ontology.dal import schema as s
-
-    return [
-        (s.sql_query, extra["sqls"]),
-        (
-            s.sql_query__table,
-            [
-                {"sql_query_id": r["sql"], "table_id": r["table"]}
-                for r in extra["sql_tables"]
-            ],
-        ),
-        (s.sql_attribute, extra["attributes"]),
-        (
-            s.sql_attribute__term,
-            [
-                {"attribute_id": r["attribute"], "term_id": r["term"]}
-                for r in extra["attribute_terms"]
-            ],
-        ),
-        (
-            s.sql_attribute__sql,
-            [
-                {"attribute_id": r["attribute"], "sql_query_id": r["sql"]}
-                for r in extra["attribute_sqls"]
-            ],
-        ),
-        (
-            s.custom_analysis,
-            [
-                {
-                    "origin": "person",
-                    "state": "certified",
-                    "structured_query": None,
-                    **r,
-                }
-                for r in extra["analyses"]
-            ],
-        ),
-        (
-            s.custom_analysis__sql,
-            [
-                {"analysis_id": r["analysis"], "sql_query_id": r["sql"]}
-                for r in extra["analysis_sqls"]
-            ],
-        ),
-        (s.pql_analysis, extra["pqls"]),
-        (s.acronyms, extra["acronyms"]),
-        (s.zone, extra["zone"]),
-        (
-            s.zone_target,
-            [
-                {
-                    "id": str(uuid.uuid4()),
-                    "zone_id": extra["zone"][0]["id"],
-                    "database_id": catalog["databases"][1]["id"],
-                }
-            ],
-        ),
-    ]
-
-
-def _load_rondb(catalog: Catalog, extra: Catalog) -> None:
-    from auto_ontology.dal.session import store
-
-    for table, rows in _rondb_rows(catalog, extra):
-        for batch in cypher.batches(rows, 1000):
-            store().query_write(table.insert(), batch)
-
-
-def _unload_rondb(extra: Catalog) -> None:
-    from auto_ontology.dal import schema as s
-    from auto_ontology.dal.session import store
-
-    for table, key in (
-        (s.sql_attribute, "attributes"),
-        (s.custom_analysis, "analyses"),
-        (s.sql_query, "sqls"),
-        (s.pql_analysis, "pqls"),
-        (s.acronyms, "acronyms"),
-        (s.zone, "zone"),
-    ):
-        for batch in cypher.batches([row["id"] for row in extra[key]], 500):
-            store().query_write(table.delete().where(table.c.id.in_(batch)))
-
-
-def _reads(
-    catalog: Catalog, extra: Catalog, prefix: str
-) -> list[tuple[str, Callable[[], Any]]]:
-    """``(name, call)`` for the group's reads on the modules under *prefix*."""
-    sa = importlib.import_module(f"{prefix}.sql_attributes")
-    ca = importlib.import_module(f"{prefix}.custom_analyses")
-    pa = importlib.import_module(f"{prefix}.pql_analyses")
-    ac = importlib.import_module(
-        f"{prefix}.{'settings' if prefix == 'auto_ontology.dal' else 'acronyms'}"
-    )
-    candidates = importlib.import_module(f"{prefix}.candidates")
+def _reads(catalog: Catalog, extra: Catalog) -> list[tuple[str, Callable[[], Any]]]:
+    """``(name, call)`` for the group's reads."""
+    from auto_ontology.dal import candidates
+    from auto_ontology.dal import custom_analyses as ca
+    from auto_ontology.dal import pql_analyses as pa
+    from auto_ontology.dal import settings as ac
+    from auto_ontology.dal import sql_attributes as sa
 
     zone = [extra["zone"][0]["id"]]
     database = catalog["databases"][1]["name"]
@@ -392,38 +302,29 @@ def _reads(
 
 
 @pytest.fixture
-def catalog() -> Iterator[tuple[Catalog, Catalog]]:
+def catalog() -> tuple[Catalog, Catalog]:
     from auto_ontology.infra.mysql import store_configured
 
     if not store_configured():
         pytest.skip("MYSQL_* not set")
     built = catalog_timing._catalog()
-    extra = _analyses(built)
-    _unload_rondb(extra)
-    catalog_timing._unload_rondb(built)
-    yield built, extra
-    _unload_rondb(extra)
-    catalog_timing._unload_rondb(built)
+    return built, _analyses(built)
 
 
-def test_print_analyses_read_timings(
+#: Milliseconds each read's median may take.
+THRESHOLDS_MS: dict[str, float] = {}
+
+
+def test_analyses_reads_within_their_thresholds(
     catalog: tuple[Catalog, Catalog], tmp_path: Path
 ) -> None:
     built, extra = catalog
-    catalog_timing._load_rondb(built)
-    _load_rondb(built, extra)
-    rondb = catalog_timing._time(_reads(built, extra, "auto_ontology.dal"))
-
     with support.graph_job(tmp_path):
         catalog_timing._load_relate(built)
         _load_relate(built, extra)
         counts = support.graph_counts()
-        graph = catalog_timing._time(_reads(built, extra, "auto_ontology.dal_graph"))
+        timings = catalog_timing._time(_reads(built, extra))
 
     print(f"\nrelate store: {counts[0]} nodes, {counts[1]} relationships")
-    print(f"{'read':50} {'relate med':>10} {'worst':>8} {'RonDB med':>10} {'worst':>8}")
-    for name, (median, worst) in graph.items():
-        sql_median, sql_worst = rondb[name]
-        print(
-            f"{name:50} {median:10.2f} {worst:8.2f} {sql_median:10.2f} {sql_worst:8.2f}"
-        )
+    over = support.over_thresholds("analyses reads", timings, THRESHOLDS_MS)
+    assert not over, over

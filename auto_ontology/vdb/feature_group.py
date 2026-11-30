@@ -76,7 +76,7 @@ def _insert_lock(key: tuple[str | None, str, int]) -> threading.Lock:
 
     Compile describes tables on several threads, and the offline table
     refuses the second of two concurrent commits ("a concurrent transaction
-    added new data"), which lost a table's vectors on jim-ontology.
+    added new data"), which lost a table's vectors on a development cluster.
     """
     with _insert_locks_guard:
         return _insert_locks.setdefault(key, threading.Lock())

@@ -7,7 +7,9 @@
 The store and the embed endpoint are both stubbed: what is under test is the
 contract between the steps -- that every turn is upserted under the database,
 that the ids come back on the frame the embed step reads, and that the
-pgvector reset cannot fire before there is something to write.
+pgvector reset cannot fire before there is something to write. The fork's
+refusal of the tier (:func:`auto_ontology.conversations.refuse`) is lifted
+here, so the steps stay as upstream has them.
 """
 
 from __future__ import annotations
@@ -25,6 +27,13 @@ from auto_ontology.conversations.ingest import (
     run_conversation_ingest,
 )
 from auto_ontology.conversations.model import Conversation, Turn
+
+
+@pytest.fixture(autouse=True)
+def _offered(monkeypatch: pytest.MonkeyPatch) -> None:
+    from auto_ontology import conversations
+
+    monkeypatch.setattr(conversations, "refuse", lambda: None)
 
 
 @contextlib.contextmanager

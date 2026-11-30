@@ -2,22 +2,24 @@
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Every read of the catalog group at the reference size, on relate and on RonDB.
+"""Every read of the catalog group at the reference size, against a
+threshold.
 
 Not collected with the suite: it builds some 36,800 nodes and 87,900
-relationships twice and asserts no threshold. Run it by naming the file, with
-the suite's environment:
+relationships. Run it by naming the file, with the suite's environment:
 
-    uv run pytest auto_ontology/dal_graph/tests/catalog_timing.py -s -p no:cacheprovider
+    uv run pytest auto_ontology/dal/tests/catalog_timing.py -s -p no:cacheprovider
 
 The catalog is 3 databases of 5 schemas of 100 tables of 23 columns, and
 between them 17,250 foreign keys and about 9,250 table joins, 15,000 column
 joins and 5,000 unions. On it hang what the group's reads reach in other
 groups: 200 tags with 5,000 labels, and for every fifth table a term it
 represents and an attribute one of its columns has and a column of the next
-table references. Each read runs 20 times on each store,
-after one run that is not counted; the table prints the median and the worst
-in milliseconds.
+table references. Each read runs 20 times, after one run that is not counted;
+the table prints the median and the worst in milliseconds, and the test fails
+when a median is over its threshold in :data:`THRESHOLDS_MS`, about twice the
+median measured when the ontology moved to the relate store (plan D18,
+part 6).
 """
 
 from __future__ import annotations
@@ -26,14 +28,14 @@ import random
 import statistics
 import time
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import pandas as pd
 import pytest
 
-from auto_ontology.dal_graph.tests import support
+from auto_ontology.dal.tests import support
 from auto_ontology.store import cypher
 
 RUNS = 20
@@ -225,142 +227,17 @@ def _load_relate(catalog: dict[str, list[dict[str, Any]]]) -> None:
         )
 
 
-def _rondb_rows(catalog: dict[str, list[dict[str, Any]]]) -> list[tuple[Any, list]]:
-    from auto_ontology.dal import schema as s
-
-    return [
-        (s.catalog_database, catalog["databases"]),
-        (s.catalog_schema, catalog["schemas"]),
-        (s.catalog_table, catalog["tables"]),
-        (s.catalog_column, catalog["columns"]),
-        (s.tag, catalog["tags"]),
-        (s.term, catalog["terms"]),
-        (
-            s.column_attribute,
-            [
-                {k: v for k, v in a.items() if k != "term_id"}
-                for a in catalog["attributes"]
-            ],
-        ),
-        (
-            s.column_attribute__term,
-            [
-                {"attribute_id": a["id"], "term_id": a["term_id"]}
-                for a in catalog["attributes"]
-            ],
-        ),
-        (
-            s.table__term,
-            [
-                {"table_id": r["source"], "term_id": r["target"]}
-                for r in catalog["represents"]
-            ],
-        ),
-        *(
-            (
-                table,
-                [
-                    {"column_id": r["source"], "attribute_id": r["target"]}
-                    for r in catalog[key]
-                ],
-            )
-            for table, key in (
-                (s.column__has_attribute, "has_attribute"),
-                (s.column__semantic_fk, "semantic_fk"),
-            )
-        ),
-        (
-            s.column__foreign_key,
-            [
-                {"source_column_id": r["source"], "target_column_id": r["target"]}
-                for r in catalog["fks"]
-            ],
-        ),
-        (
-            s.table__join,
-            [
-                {"source_table_id": r["source"], "target_table_id": r["target"]}
-                for r in catalog["table_joins"]
-            ],
-        ),
-        *(
-            (
-                table,
-                [
-                    {"source_column_id": r["source"], "target_column_id": r["target"]}
-                    for r in catalog[key]
-                ],
-            )
-            for table, key in ((s.column__join, "joins"), (s.column__union, "unions"))
-        ),
-        (
-            s.tag_target,
-            [
-                {
-                    "id": str(uuid.uuid4()),
-                    "tag_id": r["tag"],
-                    "table_id": r["item"] if key == "tagged_tables" else None,
-                    "column_id": r["item"] if key == "tagged_columns" else None,
-                }
-                for key in ("tagged_tables", "tagged_columns")
-                for r in catalog[key]
-            ],
-        ),
-    ]
-
-
-def _load_rondb(catalog: dict[str, list[dict[str, Any]]]) -> None:
-    from auto_ontology.dal.session import store
-
-    for table, rows in _rondb_rows(catalog):
-        for batch in cypher.batches(rows, 1000):
-            store().query_write(table.insert(), batch)
-
-
-def _unload_rondb(catalog: dict[str, list[dict[str, Any]]]) -> None:
-    """Children first, a batch per transaction: one cascade from the
-    databases would change more rows than NDB allows in one."""
-    from auto_ontology.dal import schema as s
-    from auto_ontology.dal.session import store
-
-    for table, key, size in (
-        (s.tag, "tags", 50),
-        (s.column_attribute, "attributes", 500),
-        (s.term, "terms", 500),
-    ):
-        for batch in cypher.batches([row["id"] for row in catalog[key]], size):
-            store().query_write(table.delete().where(table.c.id.in_(batch)))
-    for table, key in (
-        (s.catalog_column, "columns"),
-        (s.catalog_table, "tables"),
-        (s.catalog_schema, "schemas"),
-        (s.catalog_database, "databases"),
-    ):
-        for batch in cypher.batches([row["id"] for row in catalog[key]], 500):
-            store().query_write(table.delete().where(table.c.id.in_(batch)))
-
-
 # ---------------------------------------------------------------------------
 # The reads
 # ---------------------------------------------------------------------------
 
 
 def _reads(
-    catalog: dict[str, list[dict[str, Any]]], prefix: str
+    catalog: dict[str, list[dict[str, Any]]],
 ) -> list[tuple[str, Callable[[], Any]]]:
-    """``(name, call)`` for every read of the group, on the modules under
-    *prefix*: ``auto_ontology`` or ``auto_ontology.dal_graph``."""
-    import importlib
-
-    ds = importlib.import_module(
-        "auto_ontology.dal.datasources"
-        if prefix == "auto_ontology"
-        else f"{prefix}.datasources"
-    )
-    schemas = importlib.import_module(f"{prefix}.catalog.store.schemas")
-    db = importlib.import_module(f"{prefix}.catalog.store.db")
-    rows = importlib.import_module(f"{prefix}.catalog.store.rows")
-    queries = importlib.import_module(f"{prefix}.catalog.store.queries")
+    """``(name, call)`` for every read of the group."""
+    from auto_ontology.catalog.store import db, queries, rows, schemas
+    from auto_ontology.dal import datasources as ds
 
     database = catalog["databases"][1]
     schema = catalog["schemas"][7]
@@ -522,37 +399,29 @@ def _time(reads: list[tuple[str, Callable[[], Any]]]) -> dict[str, tuple[float, 
 
 
 @pytest.fixture
-def catalog() -> Iterator[dict[str, list[dict[str, Any]]]]:
+def catalog() -> dict[str, list[dict[str, Any]]]:
     from auto_ontology.infra.mysql import store_configured
 
     if not store_configured():
         pytest.skip("MYSQL_* not set")
-    built = _catalog()
-    _unload_rondb(built)
-    yield built
-    _unload_rondb(built)
+    return _catalog()
 
 
-def test_print_catalog_read_timings(
+#: Milliseconds each read's median may take.
+THRESHOLDS_MS: dict[str, float] = {}
+
+
+def test_catalog_reads_within_their_thresholds(
     catalog: dict[str, list[dict[str, Any]]], tmp_path: Path
 ) -> None:
-    started = time.perf_counter()
-    _load_rondb(catalog)
-    rondb_load = time.perf_counter() - started
-    rondb = _time(_reads(catalog, "auto_ontology"))
-
     with support.graph_job(tmp_path):
         started = time.perf_counter()
         _load_relate(catalog)
-        relate_load = time.perf_counter() - started
+        loaded = time.perf_counter() - started
         counts = support.graph_counts()
-        graph = _time(_reads(catalog, "auto_ontology.dal_graph"))
+        timings = _time(_reads(catalog))
 
     print(f"\nrelate store: {counts[0]} nodes, {counts[1]} relationships")
-    print(f"loaded in {relate_load:.1f} s on relate, {rondb_load:.1f} s on RonDB")
-    print(f"{'read':45} {'relate med':>10} {'worst':>8} {'RonDB med':>10} {'worst':>8}")
-    for name, (median, worst) in graph.items():
-        sql_median, sql_worst = rondb[name]
-        print(
-            f"{name:45} {median:10.2f} {worst:8.2f} {sql_median:10.2f} {sql_worst:8.2f}"
-        )
+    print(f"loaded in {loaded:.1f} s")
+    over = support.over_thresholds("catalog reads", timings, THRESHOLDS_MS)
+    assert not over, over

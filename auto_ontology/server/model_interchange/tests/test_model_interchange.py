@@ -238,36 +238,51 @@ def test_assemble_export_document_keeps_sample_value_types() -> None:
         ([], None),
     ],
 )
-@patch("auto_ontology.dal.model_interchange._resolve_entities_batch")
 def test_import_catalog_encodes_supplied_sample_values(
-    mock_resolve: MagicMock,
     supplied: list,
     expected: str | None,
 ) -> None:
-    """Types survive the round trip, so a re-import restores what was exported."""
-    from collections import defaultdict
+    """Types survive the round trip, so a re-import restores what was exported.
 
-    from auto_ontology.dal import schema as s
-    from auto_ontology.dal.model_interchange import _import_catalog
+    Imported into the test's graph, and read back through the catalog's own
+    read of the column."""
+    import uuid
 
-    mock_resolve.side_effect = lambda _table, items, **_kw: {
-        imported_id: (f"live-{imported_id}", True) for imported_id, _ in items
+    from auto_ontology.dal.datasources import (
+        fetch_node_properties_by_id,
+        find_column_id_by_table_and_name,
+    )
+    from auto_ontology.dal.model_interchange import apply_import_model
+    from auto_ontology.infra.mysql import store_configured
+
+    if not store_configured():
+        pytest.skip("MYSQL_* not set: the test's graph has its history in RonDB")
+    name = f"retail-{uuid.uuid4().hex[:8]}"
+    rows = {
+        key: []
+        for key in (
+            "foreign_keys",
+            "joins",
+            "terms",
+            "semantic_fks",
+            "sql_attributes",
+            "custom_analyses",
+        )
     }
-    rows = _export_rows()
-    rows["catalog"] = [{**_catalog_rows()[0], "sample_values": supplied}]
+    rows["catalog"] = [{**_catalog_rows(db_name=name)[0], "sample_values": supplied}]
     document = assemble_export_document(
         rows,
-        dialect_by_db_name={"retail": "sqlite"},
+        dialect_by_db_name={name: "sqlite"},
         sql_column_resolver=lambda _sql, _db: [],
     )
 
-    _import_catalog(document, {}, defaultdict(int), defaultdict(int), None, {})
+    apply_import_model(document, replace=False)
 
-    column_calls = [
-        call for call in mock_resolve.call_args_list if call[0][0] is s.catalog_column
-    ]
-    props = column_calls[0][0][1][0][1]
-    assert props["sample_values"] == expected
+    column_id = find_column_id_by_table_and_name("orders", "id", name)
+    assert column_id is not None
+    stored = fetch_node_properties_by_id(column_id, "Column")
+    assert stored is not None
+    assert stored.get("sample_values") == expected
 
 
 def _in_scope_export_rows() -> dict:

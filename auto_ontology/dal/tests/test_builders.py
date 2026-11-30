@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """The builders the data-access tests stand on make what the public reads
-find, on both legs (:mod:`auto_ontology.dal.tests.builders`)."""
+find (:mod:`auto_ontology.dal.tests.builders`)."""
 
 from __future__ import annotations
 

@@ -132,16 +132,23 @@ def store_root() -> Path:
     return system_directory() / "relate" / "graph"
 
 
+def _mode(block: dict[str, Any], key: str) -> str:
+    mode = block["mode"]
+    if mode not in ("gateway", "external", "local"):
+        raise ConfigError(
+            f"{key}.mode must be gateway, external or local, not {mode!r}"
+        )
+    if mode == "gateway" and not block.get("model"):
+        raise ConfigError(f"{key}.model must name the model in gateway mode")
+    return mode
+
+
 def _model(document: dict[str, Any], key: str) -> ModelConfig:
     block = document[key]
     if not isinstance(block, dict):
         raise ConfigError(f"{key} must be a mapping")
-    if block["mode"] not in ("local", "external"):
-        raise ConfigError(
-            f"{key}.mode must be local or external, not {block['mode']!r}"
-        )
     return ModelConfig(
-        mode=block["mode"],
+        mode=_mode(block, key),
         deployment=block.get("deployment"),
         model=block.get("model"),
     )
@@ -159,10 +166,7 @@ def parse(document: dict[str, Any]) -> OntologyConfig:
         # after.
         groups = document.get("feature_groups") or {}
         embedding = document["embedding"]
-        if embedding["mode"] not in ("local", "external"):
-            raise ConfigError(
-                f"embedding.mode must be local or external, not {embedding['mode']!r}"
-            )
+        embedding_mode = _mode(embedding, "embedding")
         llm = _model(document, "llm")
         llm_fast = (
             _model(document, "llm_fast")
@@ -182,7 +186,7 @@ def parse(document: dict[str, Any]) -> OntologyConfig:
             app=document["app"],
             feature_store=document.get("feature_store"),
             embedding=EmbeddingConfig(
-                mode=embedding["mode"],
+                mode=embedding_mode,
                 deployment=embedding.get("deployment"),
                 model=embedding.get("model"),
                 dimension=int(embedding.get("dimension", 2048)),

@@ -6,12 +6,26 @@
 
 from __future__ import annotations
 
+import json
+from typing import Any
+
 import pytest
 
+from auto_ontology.hopsworks import client as hopsworks_client
 from auto_ontology.hopsworks import models
 from auto_ontology.hopsworks.config import EmbeddingConfig, ModelConfig, OntologyConfig
 
 OPENAI = "https://api.openai.example/v1"
+GATEWAY = "http://istio.example:80/v1/sales/v1/"
+GRANTED = {
+    "enabled": True,
+    "available": True,
+    "externalModels": [
+        {"name": "openai/gpt-5.4", "provider": "openai", "chat": True},
+        {"name": "openai/gpt-5.4-mini", "provider": "openai", "chat": True},
+        {"name": "openai/text-embedding-3-small", "provider": "openai"},
+    ],
+}
 
 
 def _config(
@@ -19,17 +33,69 @@ def _config(
     dimension: int,
     llm_mode: str = "external",
     llm_fast: ModelConfig | None = None,
+    llm_model: str | None = None,
+    embedding_model: str | None = None,
 ) -> OntologyConfig:
     return OntologyConfig(
         name="sales-ontology",
         app="sales-ontology",
         feature_store=None,
         embedding=EmbeddingConfig(
-            mode=mode, deployment="nemotronembed", dimension=dimension
+            mode=mode,
+            deployment="nemotronembed",
+            model=embedding_model,
+            dimension=dimension,
         ),
-        llm=ModelConfig(mode=llm_mode, deployment="nemotronllm"),
+        llm=ModelConfig(mode=llm_mode, deployment="nemotronllm", model=llm_model),
         llm_fast=llm_fast,
     )
+
+
+class _ServingApi:
+    def __init__(self, state: dict[str, Any]) -> None:
+        self.state = state
+
+    def _get_llm_gateway(self) -> dict[str, Any]:
+        return self.state
+
+
+class _OpenAIClient:
+    base_url = GATEWAY
+    api_key = "serving-key"
+
+
+class _ModelServing:
+    """``hsml.model_serving.ModelServing`` as the gateway mode calls it."""
+
+    def __init__(self, state: dict[str, Any], deployments: tuple[str, ...]) -> None:
+        self._serving_api = _ServingApi(state)
+        self.deployments = deployments
+        self.looked_up: list[str] = []
+
+    def get_deployment(self, name: str) -> object | None:
+        self.looked_up.append(name)
+        return object() if name in self.deployments else None
+
+    def get_openai_client(self) -> _OpenAIClient:
+        return _OpenAIClient()
+
+
+class _Project:
+    def __init__(self, serving: _ModelServing) -> None:
+        self.serving = serving
+
+    def get_model_serving(self) -> _ModelServing:
+        return self.serving
+
+
+def _serve(
+    monkeypatch: pytest.MonkeyPatch,
+    state: dict[str, Any] = GRANTED,
+    deployments: tuple[str, ...] = (),
+) -> _ModelServing:
+    serving = _ModelServing(state, deployments)
+    monkeypatch.setattr(hopsworks_client, "login", lambda: _Project(serving))
+    return serving
 
 
 def _role(role: str) -> tuple[str, str, str, str]:
@@ -228,3 +294,154 @@ def test_the_summary_carries_no_key() -> None:
     )
 
     assert "strong-key" not in repr(chosen) and "fast-key" not in repr(chosen)
+
+
+def _on_gateway(model: str) -> tuple[str, str, str, str]:
+    return (
+        GATEWAY,
+        "serving-key",
+        model,
+        json.dumps({"Authorization": "ApiKey serving-key"}),
+    )
+
+
+def test_both_llm_roles_on_the_gateway_read_no_account_variable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _serve(monkeypatch)
+    monkeypatch.setattr(models, "_ca_bundle", lambda: "/tmp/ontology-ca-bundle.pem")
+    models.os.environ.update(LLM_FAST_URL=OPENAI, LLM_FAST_MODEL="gpt-5.4-nano")
+
+    chosen = models.configure(
+        _config(
+            "external",
+            1024,
+            llm_mode="gateway",
+            llm_model="openai/gpt-5.4",
+            llm_fast=ModelConfig(mode="gateway", model="openai/gpt-5.4-mini"),
+        )
+    )
+
+    assert _role("REASONING") == _on_gateway("openai/gpt-5.4")
+    assert _role("NON_REASONING") == _on_gateway("openai/gpt-5.4-mini")
+    assert "NON_REASONING_THINKING" not in models.os.environ
+    assert models.os.environ["SSL_CERT_FILE"] == "/tmp/ontology-ca-bundle.pem"
+    assert chosen["llm"] == {
+        "mode": "gateway",
+        "endpoint": GATEWAY,
+        "model": "openai/gpt-5.4",
+    }
+    assert chosen["llm_fast"]["model"] == "openai/gpt-5.4-mini"
+    assert "serving-key" not in repr(chosen)
+
+
+def test_without_llm_fast_the_cheap_role_takes_the_gateway_model_of_llm(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _serve(monkeypatch)
+
+    models.configure(_config("external", 1024, "gateway", llm_model="openai/gpt-5.4"))
+
+    assert _role("NON_REASONING") == _role("REASONING")
+
+
+def test_an_external_cheap_role_beside_a_gateway_llm_reads_only_its_own_variables(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _serve(monkeypatch)
+    models.os.environ.update(
+        LLM_FAST_URL="https://fast.example/v1",
+        LLM_FAST_MODEL="small",
+        LLM_FAST_API_KEY="fast-key",
+    )
+    config = _config(
+        "external",
+        1024,
+        llm_mode="gateway",
+        llm_model="openai/gpt-5.4",
+        llm_fast=ModelConfig(mode="external"),
+    )
+
+    models.configure(config)
+
+    assert _role("REASONING") == _on_gateway("openai/gpt-5.4")
+    assert _role("NON_REASONING") == (
+        "https://fast.example/v1",
+        "fast-key",
+        "small",
+        "{}",
+    )
+
+    # Neither LLM_URL nor the gateway's model name stands in for the cheap role's.
+    del models.os.environ["LLM_FAST_URL"]
+    with pytest.raises(models.ModelConfigError, match="LLM_FAST_URL or LLM_FAST_MODEL"):
+        models.configure(config)
+
+
+def test_embeddings_on_the_gateway(monkeypatch: pytest.MonkeyPatch) -> None:
+    _serve(monkeypatch)
+
+    chosen = models.configure(
+        _config("gateway", 1024, embedding_model="openai/text-embedding-3-small")
+    )
+
+    assert _role("EMBED") == _on_gateway("openai/text-embedding-3-small")
+    assert models.os.environ["EMBED_DIMENSIONS"] == "1024"
+    assert _role("REASONING")[:3] == (OPENAI, "strong-key", "gpt-5.4")
+    assert chosen["embedding"]["mode"] == "gateway"
+
+
+@pytest.mark.parametrize(
+    ("state", "message"),
+    [
+        ({**GRANTED, "available": False}, "not available on this cluster"),
+        ({**GRANTED, "enabled": False}, "switched off for this project"),
+        ({**GRANTED, "reservedDeployment": "v1"}, "'v1' has the LLM gateway's name"),
+    ],
+)
+def test_a_gateway_that_does_not_serve_the_project_is_refused(
+    monkeypatch: pytest.MonkeyPatch, state: dict[str, Any], message: str
+) -> None:
+    _serve(monkeypatch, state)
+
+    with pytest.raises(models.ModelConfigError, match=message):
+        models.configure(
+            _config("external", 1024, "gateway", llm_model="openai/gpt-5.4")
+        )
+
+    assert "REASONING_ENDPOINT" not in models.os.environ
+
+
+def test_a_model_the_project_is_not_granted_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    serving = _serve(monkeypatch)
+
+    with pytest.raises(models.ModelConfigError) as refused:
+        models.configure(
+            _config(
+                "gateway",
+                1024,
+                llm_mode="gateway",
+                llm_model="openai/gpt-5.5",
+                embedding_model="nemotronembed",
+            )
+        )
+
+    message = str(refused.value)
+    assert "llm model 'openai/gpt-5.5'" in message
+    assert "llm_fast model 'openai/gpt-5.5'" in message
+    assert "embedding model 'nemotronembed'" in message
+    assert "Cluster settings, LLM Providers" in message
+    assert "granted now: openai/gpt-5.4, openai/gpt-5.4-mini" in message
+    assert serving.looked_up == ["nemotronembed"]
+
+
+def test_a_deployment_of_the_project_is_served_by_the_gateway(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _serve(monkeypatch, {**GRANTED, "externalModels": []}, ("nemotronllm",))
+
+    models.configure(_config("external", 1024, "gateway", llm_model="nemotronllm"))
+
+    assert _role("REASONING") == _on_gateway("nemotronllm")

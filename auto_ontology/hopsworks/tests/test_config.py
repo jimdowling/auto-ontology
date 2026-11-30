@@ -65,6 +65,25 @@ def test_the_cheap_llm_role_is_optional() -> None:
     )
 
 
+def test_every_model_can_be_on_the_llm_gateway() -> None:
+    config = parse(
+        {
+            **copy.deepcopy(DOCUMENT),
+            "embedding": {
+                "mode": "gateway",
+                "model": "openai/text-embedding-3-small",
+                "dimension": 1024,
+            },
+            "llm": {"mode": "gateway", "model": "openai/gpt-5.4"},
+            "llm_fast": {"mode": "gateway", "model": "openai/gpt-5.4-mini"},
+        }
+    )
+
+    assert (config.llm.mode, config.llm.model) == ("gateway", "openai/gpt-5.4")
+    assert config.llm_fast.model == "openai/gpt-5.4-mini"
+    assert (config.embedding.mode, config.embedding.dimension) == ("gateway", 1024)
+
+
 def test_without_feature_groups_the_stem_is_the_slug() -> None:
     document = copy.deepcopy(DOCUMENT)
     del document["feature_groups"]
@@ -93,6 +112,11 @@ def test_tables_are_mounted_and_described_only_when_the_build_said_so() -> None:
         (lambda d: d["llm"].update(mode="platform"), "llm.mode"),
         (lambda d: d.update(llm_fast={"mode": "platform"}), "llm_fast.mode"),
         (lambda d: d.update(llm_fast="gpt-5.4-mini"), "llm_fast must be a mapping"),
+        (lambda d: d["llm"].update(mode="gateway"), "llm.model must name the model"),
+        (
+            lambda d: d["embedding"].update(mode="gateway", model=None),
+            "embedding.model must name the model",
+        ),
         (lambda d: d["embedding"].update(request="v3"), "embedding.request"),
         (lambda d: d.pop("embedding"), "embedding"),
         (lambda d: d.update(describe_tables=True), "describe_tables needs"),

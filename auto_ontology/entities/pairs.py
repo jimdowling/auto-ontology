@@ -15,8 +15,11 @@ names run together: at or above :attr:`Thresholds.same` same, below
 (``Apple`` and ``Apple Hospitality``) is at least unsure, never different.
 
 The embedding cosine decides within the band: at or above
-:attr:`Thresholds.embedding_same` the pair is the same. What is still unsure
-goes to the model, and stays apart without one.
+:attr:`Thresholds.embedding_same` the pair is the same. A cosine means
+something only for the embedding model it was measured on, so
+:func:`thresholds_for` gives the configured model's thresholds: for a model
+with no measured one, no pair is the same on its embedding alone. What is
+still unsure goes to the model, and stays apart without one.
 """
 
 from __future__ import annotations
@@ -54,7 +57,22 @@ ACRONYM_SCORE = 0.95
 class Thresholds:
     same: float = 0.92
     different: float = 0.80
-    embedding_same: float = 0.95
+    #: ``None``: no pair is the same on its embedding alone.
+    embedding_same: float | None = 0.95
+
+
+# Embedding models whose cosines ``Thresholds.embedding_same`` was set on, as
+# a part of the model's name. Others are not comparable: multilingual-e5-base
+# scores two different customers of one chain 0.97 (HWORKS-3940).
+_MEASURED_EMBEDDING_MODELS = ("text-embedding-3",)
+
+
+def thresholds_for(embedding_model: str | None) -> Thresholds:
+    """The thresholds for names embedded by ``embedding_model``."""
+    measured = embedding_model is not None and any(
+        name in embedding_model for name in _MEASURED_EMBEDDING_MODELS
+    )
+    return Thresholds() if measured else Thresholds(embedding_same=None)
 
 
 @dataclass(frozen=True)
@@ -109,7 +127,11 @@ def score(
     if string >= thresholds.same:
         return Score(SAME, string, METHOD_RULE)
     best = max(string, cosine or 0.0)
-    if cosine is not None and cosine >= thresholds.embedding_same:
+    if (
+        cosine is not None
+        and thresholds.embedding_same is not None
+        and cosine >= thresholds.embedding_same
+    ):
         return Score(SAME, cosine, METHOD_EMBEDDING)
     if best >= thresholds.different or _contained(left, right):
         return Score(UNSURE, best)

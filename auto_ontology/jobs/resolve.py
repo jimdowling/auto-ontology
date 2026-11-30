@@ -65,7 +65,7 @@ from auto_ontology.entities.engine import (
     Report,
     resolve_type,
 )
-from auto_ontology.entities.pairs import METHOD_PERSON
+from auto_ontology.entities.pairs import METHOD_PERSON, Thresholds, thresholds_for
 from auto_ontology.entities.personal import PersonalColumns, personal_columns
 from auto_ontology.jobs.runtime import JOB_LEASE_WAIT_SECONDS, pipeline
 
@@ -256,7 +256,8 @@ class Resolver:
 
     ``connector_for`` finds a catalog database's connector, ``mounted`` a
     table's feature group. ``embed`` and ``adjudicate`` may be ``None``:
-    uncertain pairs then stay apart. ``fence`` runs right before each write
+    uncertain pairs then stay apart. ``thresholds`` are those of the model
+    ``embed`` uses. ``fence`` runs right before each write
     of ``store`` and raises to stop the type's resolution
     (:func:`~auto_ontology.store.context.confirm_writer` in a job).
     """
@@ -266,6 +267,7 @@ class Resolver:
     mounted: MountFinder
     embed: Embed | None = None
     adjudicate: Adjudicate | None = None
+    thresholds: Thresholds = Thresholds()
     allow_pii: bool = False
     max_values: int = MAX_VALUES
     decided_by: str = "entity_resolution"
@@ -438,6 +440,7 @@ class Resolver:
             embed=self.embed,
             adjudicate=self.adjudicate,
             context=SourceRows(reads),
+            thresholds=self.thresholds,
             decided_at=self.now(),
             decided_by=self.decided_by,
         )
@@ -584,8 +587,16 @@ def configured_resolver() -> Resolver:
     from auto_ontology.infra.feature_flags import is_entity_resolution_pii_enabled
     from auto_ontology.store.context import confirm_writer
     from auto_ontology.store.lease import default_holder
+    from auto_ontology.utils.embedding import get_embed_params
 
     config = load()
+    thresholds = thresholds_for(get_embed_params().model_name)
+    if thresholds.embedding_same is None:
+        logger.info(
+            "No pair is merged on its embedding alone: no threshold was "
+            "measured for the embedding model %s",
+            get_embed_params().model_name,
+        )
     return Resolver(
         store=HopsworksAliasStore(
             feature_store(config.feature_store),
@@ -597,6 +608,7 @@ def configured_resolver() -> Resolver:
         mounted=mount_finder(),
         embed=embed_names,
         adjudicate=ModelAdjudicator(_ask),
+        thresholds=thresholds,
         allow_pii=is_entity_resolution_pii_enabled(),
         decided_by=default_holder(),
         fence=confirm_writer,

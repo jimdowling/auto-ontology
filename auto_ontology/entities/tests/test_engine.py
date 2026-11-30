@@ -39,6 +39,7 @@ from auto_ontology.entities.aliases import (
     MemoryAliasStore,
 )
 from auto_ontology.entities.engine import Alias, Resolution, resolve_type
+from auto_ontology.entities.pairs import thresholds_for
 from auto_ontology.entities.tests.fakes import RecordingEmbedder, RecordingModel
 
 COMPANIES = [
@@ -242,6 +243,41 @@ def test_the_embedding_decides_within_the_band_before_the_model() -> None:
     )
     assert by_raw["Fabrikam Inc"].score == pytest.approx(1.0)
     assert all(row.embedding == tuple(vector) for row in result.rows)
+
+
+def test_an_embedding_model_without_a_measured_threshold_leaves_the_pair_to_the_model() -> (
+    None
+):
+    model = RecordingModel(answer="different")
+    vector = [1.0, 0.0, 0.0]
+    embedder = RecordingEmbedder({"fabrikam": vector, "fabricam": vector})
+
+    result = _resolve(
+        _aliases([["Fabrikam Inc", "Fabricam Inc"]]),
+        embed=embedder,
+        adjudicate=model,
+        thresholds=thresholds_for("intfloat/multilingual-e5-base"),
+    )
+
+    (candidate,) = model.candidates
+    assert {candidate.left, candidate.right} == {"Fabrikam Inc", "Fabricam Inc"}
+    assert len(_entities(result.rows)) == 2
+
+
+@pytest.mark.parametrize(
+    ("embedding_model", "embedding_same"),
+    [
+        ("text-embedding-3-small", 0.95),
+        ("openai/text-embedding-3-small", 0.95),
+        ("intfloat/multilingual-e5-base", None),
+        ("nvidia/Nemotron-3.5-Embed-1B-BF16", None),
+        (None, None),
+    ],
+)
+def test_only_a_measured_embedding_model_merges_on_its_cosine(
+    embedding_model: str | None, embedding_same: float | None
+) -> None:
+    assert thresholds_for(embedding_model).embedding_same == embedding_same
 
 
 def test_two_sources_resolve_into_the_same_entities() -> None:

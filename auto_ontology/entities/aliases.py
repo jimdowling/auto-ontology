@@ -38,6 +38,7 @@ AliasKey = tuple[str, int, str, str]
 #: The alias feature group's version.
 VERSION = 1
 _SUFFIX = "_entity_alias"
+_VECTORS_SUFFIX = "_entity_vectors"
 #: Longest ``source`` and ``raw_value``: they are the online table's key.
 SOURCE_LIMIT = 255
 RAW_VALUE_LIMIT = 255
@@ -60,15 +61,26 @@ def _cut(text: str, limit: int, qualified: str) -> str:
     return f"{text[: limit - 9].rstrip('_')}_{digest}"
 
 
+def _group_name(term_name: str, prefix: str, suffix: str) -> str:
+    head = f"{prefix}_" if prefix else ""
+    stem = _cut(valid_name(term_name), NAME_LIMIT - len(suffix) - len(head), term_name)
+    return f"{head}{stem}{suffix}"
+
+
 def alias_feature_group(term_name: str, prefix: str = "") -> str:
     """The alias feature group of entity type ``term_name``:
     ``<prefix>_<term slug>_entity_alias``, the slug cut with a hash of the
     name when the whole would pass Hopsworks' name limit. ``prefix`` is the
     system's feature-group stem, so two systems in one project resolving the
     same Term keep apart."""
-    head = f"{prefix}_" if prefix else ""
-    stem = _cut(valid_name(term_name), NAME_LIMIT - len(_SUFFIX) - len(head), term_name)
-    return f"{head}{stem}{_SUFFIX}"
+    return _group_name(term_name, prefix, _SUFFIX)
+
+
+def vector_feature_group(term_name: str, prefix: str = "") -> str:
+    """The feature group of the embeddings of entity type ``term_name``'s
+    normalised spellings, ``<prefix>_<term slug>_entity_vectors``, cut as
+    :func:`alias_feature_group` is."""
+    return _group_name(term_name, prefix, _VECTORS_SUFFIX)
 
 
 def source_name(database: str, schema: str | None, table: str) -> str:

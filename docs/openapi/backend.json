@@ -7383,6 +7383,76 @@
         ]
       }
     },
+    "/api/configurations/entity-resolution-pii": {
+      "get": {
+        "description": "Whether entity resolution resolves the columns tagged PII; off unless\nswitched on. ``ontology.yaml``'s ``entity_resolution_pii`` sets it once,\nwhen the app first starts.",
+        "operationId": "get_entity_resolution_pii_api_configurations_entity_resolution_pii_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": {
+                    "type": "boolean"
+                  },
+                  "title": "Response Get Entity Resolution Pii Api Configurations Entity Resolution Pii Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Entity Resolution Pii",
+        "tags": [
+          "settings"
+        ]
+      },
+      "put": {
+        "description": "Switch entity resolution of the columns tagged PII on or off; the next\nresolution run, and compilation's next proposal of entity columns, follow\nit.",
+        "operationId": "put_entity_resolution_pii_api_configurations_entity_resolution_pii_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Toggle"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": {
+                    "type": "boolean"
+                  },
+                  "title": "Response Put Entity Resolution Pii Api Configurations Entity Resolution Pii Put",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Put Entity Resolution Pii",
+        "tags": [
+          "settings"
+        ]
+      }
+    },
     "/api/configurations/pii-detection": {
       "get": {
         "description": "Whether ingest classifies columns as PII; off unless switched on.",

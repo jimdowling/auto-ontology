@@ -22,12 +22,14 @@ from auto_ontology.dal.types import utcnow
 from auto_ontology.ingestion_service.config import SEMANTIC_COMPILATION_ENABLED_KEY
 from auto_ontology.infra.feature_flags import (
     DISTINCT_VALUE_PROBING_ENABLED_KEY,
+    ENTITY_RESOLUTION_PII_KEY,
     MAX_SQL_QUERY_TIMEOUT_SECONDS,
     MIN_SQL_QUERY_TIMEOUT_SECONDS,
     PII_DETECTION_ENABLED_KEY,
     SQL_QUERY_TIMEOUT_SECONDS_KEY,
     get_sql_query_timeout_seconds,
     is_distinct_value_probing_enabled,
+    is_entity_resolution_pii_enabled,
     is_pii_detection_enabled,
     read_configuration_flag,
 )
@@ -87,6 +89,22 @@ def get_pii_detection() -> dict[str, bool]:
 @router.put("/configurations/pii-detection")
 def put_pii_detection(body: Toggle) -> dict[str, bool]:
     return _flag(PII_DETECTION_ENABLED_KEY, body.enabled)
+
+
+@router.get("/configurations/entity-resolution-pii")
+def get_entity_resolution_pii() -> dict[str, bool]:
+    """Whether entity resolution resolves the columns tagged PII; off unless
+    switched on. ``ontology.yaml``'s ``entity_resolution_pii`` sets it once,
+    when the app first starts."""
+    return {"enabled": is_entity_resolution_pii_enabled()}
+
+
+@router.put("/configurations/entity-resolution-pii")
+def put_entity_resolution_pii(body: Toggle) -> dict[str, bool]:
+    """Switch entity resolution of the columns tagged PII on or off; the next
+    resolution run, and compilation's next proposal of entity columns, follow
+    it."""
+    return _flag(ENTITY_RESOLUTION_PII_KEY, body.enabled)
 
 
 @router.get("/configurations/distinct-value-probing")

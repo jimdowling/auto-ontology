@@ -44,6 +44,9 @@
   "GET /api/configurations/distinct-value-probing": [
     "semanticCompilation:read"
   ],
+  "GET /api/configurations/entity-resolution-pii": [
+    "pii:read"
+  ],
   "GET /api/configurations/pii-detection": [
     "pii:read"
   ],
@@ -297,6 +300,9 @@
   ],
   "PUT /api/configurations/distinct-value-probing": [
     "semanticCompilation:manage"
+  ],
+  "PUT /api/configurations/entity-resolution-pii": [
+    "pii:manage"
   ],
   "PUT /api/configurations/pii-detection": [
     "pii:manage"

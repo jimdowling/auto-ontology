@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import re
 import sqlite3
 from datetime import UTC, datetime
 from typing import Any
@@ -55,22 +56,6 @@ class Feature:
         self.name, self.type, self.online_type = name, type, online_type
 
 
-class Condition:
-    def __init__(self, name: str, op: str, value: Any) -> None:
-        self.name, self.op, self.value = name, op, value
-
-
-class Column:
-    def __init__(self, name: str) -> None:
-        self.name = name
-
-    def __eq__(self, value: object) -> Condition:  # type: ignore[override]
-        return Condition(self.name, "==", value)
-
-    def isin(self, values: list[Any]) -> Condition:
-        return Condition(self.name, "in", values)
-
-
 class Ingestion:
     def __init__(self, statuses: list[str]) -> None:
         self.id = 7
@@ -78,16 +63,20 @@ class Ingestion:
 
 
 class FeatureGroup:
-    def __init__(self, name: str, version: int, features: list[Feature]) -> None:
+    def __init__(
+        self,
+        name: str,
+        version: int,
+        features: list[Feature],
+        primary_key: list[str] = list(KEY),
+    ) -> None:
         self.name, self.version, self.features = name, version, features
+        self.primary_key = primary_key
         self.frame = pd.DataFrame(columns=[f.name for f in features])
         self.keywords: list[str] = ["sales"]
         self.removed: list[pd.DataFrame] = []
         self.statuses = ["UPSERTED"]
         self.write_options: dict[str, Any] = {}
-
-    def __getitem__(self, name: str) -> Column:
-        return Column(name)
 
     def _check_types(self, frame: pd.DataFrame) -> None:
         # hsfs refuses a frame whose int64 column feeds an ``int`` feature.
@@ -99,7 +88,7 @@ class FeatureGroup:
         self._check_types(frame)
         self.write_options = write_options
         both = [self.frame, frame] if len(self.frame) else [frame]
-        keyed = pd.concat(both).drop_duplicates(list(KEY), keep="last")
+        keyed = pd.concat(both).drop_duplicates(self.primary_key, keep="last")
         self.frame = keyed.reset_index(drop=True)
 
     def get_latest_online_ingestion(self) -> Ingestion:
@@ -112,27 +101,13 @@ class FeatureGroup:
         self._check_types(frame)
         self.removed.append(frame)
         gone = set(frame.itertuples(index=False, name=None))
+        key = list(frame.columns)
         self.frame = self.frame[
             [
                 tuple(row) not in gone
-                for row in self.frame[list(KEY)].itertuples(index=False, name=None)
+                for row in self.frame[key].itertuples(index=False, name=None)
             ]
         ].reset_index(drop=True)
-
-    def filter(self, condition: Condition) -> FeatureGroup:
-        selected = FeatureGroup(self.name, self.version, self.features)
-        column = self.frame[condition.name]
-        mask = (
-            column.isin(condition.value)
-            if condition.op == "in"
-            else column == condition.value
-        )
-        selected.frame = self.frame[mask]
-        return selected
-
-    def read(self, online: bool, dataframe_type: str) -> pd.DataFrame:
-        assert online and dataframe_type == "pandas"
-        return self.frame
 
     def find_neighbors(
         self, vector: list[float], k: int
@@ -162,7 +137,10 @@ class FeatureStore:
         if key not in self.groups:
             self.created.append(kwargs)
             self.groups[key] = FeatureGroup(
-                kwargs["name"], kwargs["version"], kwargs["features"]
+                kwargs["name"],
+                kwargs["version"],
+                kwargs["features"],
+                kwargs["primary_key"],
             )
         return self.groups[key]
 
@@ -172,15 +150,18 @@ class FeatureStore:
     def sql(self, query: str, dataframe_type: str, online: bool) -> pd.DataFrame:
         assert online and dataframe_type == "pandas"
         self.queries.append(query)
-        (group,) = self.groups.values()
-        if query.startswith(f"SELECT `{COLUMNS[0]}`"):
-            return group.frame[list(COLUMNS)]
-        # Any other query runs for real, on SQLite, which reads MySQL's quoting.
+        (table,) = re.findall(r"FROM `(\w+)_1`", query)
+        group = self.groups[(table, 1)]
+        # It runs for real on SQLite, which reads MySQL's quoting but not the
+        # escapes of text() and MySQL.
+        statement = query.replace("\\:", ":").replace("\\\\", "\\")
         with sqlite3.connect(":memory:") as connection:
-            group.frame[["canonical_id", "canonical_name"]].to_sql(
-                f"{group.name}_{group.version}", connection, index=False
+            group.frame.to_sql(f"{group.name}_{group.version}", connection, index=False)
+            return pd.read_sql_query(
+                statement,
+                connection,
+                parse_dates=["decided_at"] if "`decided_at`" in query else None,
             )
-            return pd.read_sql_query(query, connection)
 
 
 class Marks:
@@ -219,39 +200,92 @@ def test_nothing_is_created_until_a_row_is_written(fs, store) -> None:
     assert fs.created == []
 
 
-def test_the_feature_group_of_a_type(fs, store) -> None:
+def test_the_feature_groups_of_a_type(fs, store) -> None:
     store.write(CUSTOMER, [_row("IBM")])
 
-    (created,) = fs.created
-    assert (created["name"], created["version"]) == ("sales_customer_entity_alias", 1)
-    assert created["primary_key"] == [
+    aliases, vectors = fs.created
+    assert (aliases["name"], aliases["version"]) == ("sales_customer_entity_alias", 1)
+    assert aliases["primary_key"] == [
         "source",
         "source_version",
         "column_name",
         "raw_value",
     ]
-    assert created["online_enabled"] is True
-    assert created["embedding_index"] == ("index", "sales_customer_entity_alias_1", 2)
-    types = {f.name: (f.type, f.online_type) for f in created["features"]}
+    assert aliases["online_enabled"] is True
+    assert "embedding_index" not in aliases, "its rows stay in the online table"
+    types = {f.name: (f.type, f.online_type) for f in aliases["features"]}
     assert types["raw_value"] == ("string", "varchar(255)")
     assert types["source_version"] == ("int", None)
-    assert types["embedding"] == ("array<float>", None)
     assert types["decided_at"] == ("timestamp", None)
-    assert list(types) == [*COLUMNS, "embedding"]
+    assert list(types) == list(COLUMNS)
+    assert (vectors["name"], vectors["primary_key"]) == (
+        "sales_customer_entity_vectors",
+        ["normalized_value"],
+    )
+    assert vectors["embedding_index"] == ("index", "sales_customer_entity_vectors_1", 2)
+    types = {f.name: (f.type, f.online_type) for f in vectors["features"]}
+    assert types == {
+        "normalized_value": ("string", "varchar(255)"),
+        "embedding": ("array<float>", None),
+    }
+
+
+def test_a_spelling_of_several_words_and_an_id_are_found(fs, store) -> None:
+    store.write(
+        CUSTOMER,
+        [
+            _row(
+                "Fabrikam Retail (Fresno 20)",
+                canonical_id="0b5e2a1c-9f1d-4a43-8c1e-2f6f6c1d7a10",
+                normalized_value="fabrikam retail fresno 20",
+            ),
+            _row("O'Brien: Ltd \\ Co", normalized_value="obrien ltd co"),
+        ],
+    )
+
+    found = store.by_normalised(CUSTOMER, "fabrikam retail fresno 20")
+    assert [row.raw_value for row in found] == ["Fabrikam Retail (Fresno 20)"]
+    by_id = store.by_canonical(CUSTOMER, ["0b5e2a1c-9f1d-4a43-8c1e-2f6f6c1d7a10"])
+    assert [row.raw_value for row in by_id] == ["Fabrikam Retail (Fresno 20)"]
+    assert (
+        "WHERE `canonical_id` IN ('0b5e2a1c-9f1d-4a43-8c1e-2f6f6c1d7a10')"
+        in (fs.queries[-1])
+    )
+    (quoted,) = store.by_normalised(CUSTOMER, "obrien ltd co")
+    assert quoted.raw_value == "O'Brien: Ltd \\ Co"
+
+
+def test_a_form_with_personal_data_loses_its_vector(fs, store) -> None:
+    store.write(CUSTOMER, [_row("IBM")])
+    vectors = fs.groups[("sales_customer_entity_vectors", 1)]
+    assert vectors.frame["normalized_value"].tolist() == ["ibm"]
+
+    store.write(CUSTOMER, [_row("Ibm", pii=True, embedding=None)])
+
+    assert vectors.frame["normalized_value"].tolist() == []
+    assert store.nearest(CUSTOMER, [1.0, 0.0], k=5) == []
 
 
 def test_rows_round_trip(fs, store) -> None:
     rows = [
         _row("IBM"),
         _row("I.B.M.", method="person", src="person", decided_by="ada"),
-        _row("Jo Smith", schema_name=None, pii=True, embedding=None),
+        _row(
+            "Jo Smith",
+            schema_name=None,
+            pii=True,
+            embedding=None,
+            normalized_value="jo smith",
+        ),
     ]
 
     assert store.write(CUSTOMER, rows) == 3
 
     group = fs.groups[("sales_customer_entity_alias", 1)]
     assert group.write_options["wait_for_online_ingestion"] is True
-    assert str(group.frame["embedding"][0].dtype) == "float32"
+    vectors = fs.groups[("sales_customer_entity_vectors", 1)]
+    assert vectors.frame["normalized_value"].tolist() == ["ibm"]
+    assert str(vectors.frame["embedding"][0].dtype) == "float32"
     read = {row.raw_value: row for row in store.read(CUSTOMER)}
     assert fs.queries == [
         f"SELECT {', '.join(f'`{c}`' for c in COLUMNS)} FROM `sales_customer_entity_alias_1`"
@@ -260,12 +294,10 @@ def test_rows_round_trip(fs, store) -> None:
     assert read["Jo Smith"].schema_name is None and read["Jo Smith"].pii
     assert read["IBM"].embedding is None, "the SQL read leaves the vectors out"
     found = {row.raw_value: row for row in store.by_canonical(CUSTOMER, ["e-1"])}
-    assert found["IBM"].embedding == (1.0, 0.0)
     assert found["IBM"].decided_at == NOW
     assert {row.raw_value for row in store.by_normalised(CUSTOMER, "ibm")} == {
         "IBM",
         "I.B.M.",
-        "Jo Smith",
     }
 
 
@@ -290,13 +322,20 @@ def test_a_failed_ingestion_raises(fs, store) -> None:
 def test_nearest_by_cosine(store) -> None:
     store.write(
         CUSTOMER,
-        [_row("IBM"), _row("Apple", embedding=(0.0, 1.0)), _row("Jo", embedding=None)],
+        [
+            _row("IBM"),
+            _row("I.B.M."),
+            _row("Apple", embedding=(0.0, 1.0), normalized_value="apple"),
+            _row("Jo", embedding=None, normalized_value="jo"),
+        ],
     )
 
     hits = store.nearest(CUSTOMER, [1.0, 0.1], k=5)
 
-    assert [row.raw_value for row, _ in hits] == ["IBM", "Apple"]
+    assert sorted(row.raw_value for row, _ in hits[:2]) == ["I.B.M.", "IBM"]
+    assert hits[2][0].raw_value == "Apple"
     assert hits[0][1] == pytest.approx(0.995, abs=0.001)
+    assert hits[0][0].embedding == (1.0, 0.0)
 
 
 def test_the_pii_keyword_is_kept_in_step_and_only_ours_removed(fs, store) -> None:

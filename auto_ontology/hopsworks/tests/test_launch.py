@@ -50,6 +50,7 @@ def test_the_systems_own_tables_are_its_app_tables_and_vector_tables() -> None:
         "sales_ontology_one_hop_paths_1",
         "app_sales_ontology__term",
         "customer_entity_alias_1",
+        "customer_entity_vectors_1",
     ):
         assert own.search(table), table
     for table in (

@@ -91,10 +91,11 @@ def test_the_app_and_a_job_find_the_same_graph(tmp_path, monkeypatch) -> None:
 
     monkeypatch.chdir(system)
     monkeypatch.delenv("ONTOLOGY_CONFIG", raising=False)
-    from_app = config.graph_path()
+    from_app = config.graph_path(), config.store_root()
 
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("ONTOLOGY_CONFIG", "Resources/sales-ontology/ontology.yaml")
-    from_job = config.graph_path()
+    from_job = config.graph_path(), config.store_root()
 
-    assert from_app == from_job == (system / "relate.db").resolve()
+    system = system.resolve()
+    assert from_app == from_job == (system / "relate.db", system / "relate" / "graph")

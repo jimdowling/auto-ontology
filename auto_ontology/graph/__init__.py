@@ -2,10 +2,11 @@
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""The ontology as a relate graph, rebuilt from the store and published as one
-read-only checkpoint in ``relate.db`` beside ``ontology.yaml``.
+"""Reading the ontology graph from outside the app.
 
-:mod:`auto_ontology.graph.model` maps tables to labels and relationship types,
-:mod:`auto_ontology.graph.publish` is the single writer the graph job runs, and
-:mod:`auto_ontology.graph.reader` opens what it published.
+:mod:`auto_ontology.graph.reader` opens the checkpoint the history accepted,
+or the project's copy of it. While the ontology is in RonDB, the graph job
+rebuilds a projection of it, ``relate.db`` beside ``ontology.yaml``:
+:mod:`auto_ontology.graph.model` maps tables to labels and relationship types
+and :mod:`auto_ontology.graph.publish` writes it. Both go at the switch (S9).
 """

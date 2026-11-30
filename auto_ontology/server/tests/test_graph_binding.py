@@ -33,7 +33,6 @@ from auto_ontology.store.testing import AppGraph
 _RONDB = "reads or writes RonDB only"
 _NO_STORE = "touches no store: identity, project members, or a job start"
 _POST_READS = "a POST that only reads the graph"
-_PROJECTION = "reads or starts the projection, which S10 removes"
 EXCEPTIONS: dict[str, str] = {
     "GET /api/analytics": _RONDB,
     "GET /api/chat/watch": "the chat runs this process holds",
@@ -97,8 +96,9 @@ EXCEPTIONS: dict[str, str] = {
     "GET /api/health/live": _NO_STORE,
     "GET /api/me": _NO_STORE,
     "GET /api/owners": _NO_STORE,
-    "GET /api/graph": _PROJECTION,
-    "POST /api/graph/publish": _PROJECTION,
+    "GET /api/graph": (
+        "reads the generation the graph service serves, and the history's head"
+    ),
 }
 
 

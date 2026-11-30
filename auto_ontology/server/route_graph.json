@@ -81,7 +81,6 @@
   "POST /api/custom-analyses/{}/reject": "manual",
   "POST /api/custom-analyses/{}/run": "read",
   "POST /api/custom-prompts": "none",
-  "POST /api/graph/publish": "none",
   "POST /api/model/export": "read",
   "POST /api/model/import": "manual",
   "POST /api/pql-analyses": "write",

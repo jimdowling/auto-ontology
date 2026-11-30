@@ -9345,7 +9345,7 @@
     },
     "/api/graph": {
       "get": {
-        "description": "Where the graph is published and what it holds: the checkpoint, the\npublish time, the graph model version, and the count of each label and\nrelationship type.\n\n``published`` is false, with no counts, before the graph job first ran.",
+        "description": "Which generation of the ontology graph the app serves, and where to\nread it with Cypher.\n\n``generation`` is the generation the app reads and ``head_generation``\nthe newest the history accepted; they differ for the seconds the app\ntakes to install what a job published. ``path`` is the graph store's\nroot in the owner's home, and ``checkpoint`` the directory there that\nholds the served generation, which only the owner can read.\n``project_copy`` is where every member reads the project's copy of the\ngraph, which leaves out what an Observer may not see: the newest\n``checkpoint-<generation>-<id>`` directory there, built when a job ends.\n``checkpoint_id``, ``published_at``, ``graph_model`` and the counts per\nlabel and relationship type come from the served checkpoint's\npublication manifest; the counts cover the labels and types of the\nproject's copy.\n\nWhile the ontology is in RonDB the response describes the graph job's\nprojection instead: its ``path``, and ``published`` false before the job\nfirst ran. 503 when the app serves no graph.",
         "operationId": "get_graph_api_graph_get",
         "responses": {
           "200": {
@@ -9362,28 +9362,6 @@
           }
         },
         "summary": "Get Graph",
-        "tags": [
-          "graph"
-        ]
-      }
-    },
-    "/api/graph/publish": {
-      "post": {
-        "description": "Start the graph job, unless a run is already queued or running.\n\n404 when the system has no graph job, which a system built before the\ngraph job existed does not.",
-        "operationId": "publish_graph_api_graph_publish_post",
-        "responses": {
-          "202": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/StatusResponse"
-                }
-              }
-            },
-            "description": "Successful Response"
-          }
-        },
-        "summary": "Publish Graph",
         "tags": [
           "graph"
         ]

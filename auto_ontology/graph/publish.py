@@ -9,7 +9,8 @@ container's own disk, so the write-ahead log never touches HopsFS; clones it
 with ``relate clone``, which leaves a store whose log is empty; and adds that
 clone to the published directory as a new ``checkpoint-<UTC time>-<id>``
 directory, removing the one before. Readers open the newest checkpoint
-read-only (:mod:`auto_ontology.graph.reader`).
+read-only (:func:`auto_ontology.graph.reader.open_projection`). Only while the
+ontology is in RonDB: on relate the jobs publish the graph store themselves.
 """
 
 from __future__ import annotations

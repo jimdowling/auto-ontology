@@ -119,16 +119,30 @@ def config_path() -> str:
     return os.environ.get("ONTOLOGY_CONFIG", "ontology.yaml")
 
 
-def graph_path() -> Path:
-    """Where the ontology graph is published: ``relate.db`` beside ``ontology.yaml``.
-
-    Absolute. The app reads ``./ontology.yaml`` in the system directory and a job
-    names it by its project-relative path, so both resolve to the same directory
-    under ``/hopsfs``.
-    """
+def _system_directory() -> Path:
+    """The absolute directory of ``ontology.yaml``. The app reads
+    ``./ontology.yaml`` in the system directory and a job names it by its
+    project-relative path, so both resolve to the same directory under
+    ``/hopsfs``."""
     path = config_path()
     located = _resolve(path) or Path(path)
-    return located.resolve().parent / "relate.db"
+    return located.resolve().parent
+
+
+def graph_path() -> Path:
+    """Where the graph job publishes the projection of the ontology in RonDB:
+    ``relate.db`` beside ``ontology.yaml``, absolute.
+
+    With the ontology on relate nothing writes it, and a system directory
+    that holds one was built with the earlier layout.
+    """
+    return _system_directory() / "relate.db"
+
+
+def store_root() -> Path:
+    """The root of the system's graph store, which holds its checkpoints:
+    ``relate/graph`` beside ``ontology.yaml``, absolute (plan D11)."""
+    return _system_directory() / "relate" / "graph"
 
 
 def parse(document: dict[str, Any]) -> OntologyConfig:

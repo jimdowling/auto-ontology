@@ -238,9 +238,6 @@
   "POST /api/custom-prompts": [
     "prompt:create"
   ],
-  "POST /api/graph/publish": [
-    "catalog:edit"
-  ],
   "POST /api/model/export": [
     "modelInterchange:export"
   ],

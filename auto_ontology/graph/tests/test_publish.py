@@ -110,7 +110,7 @@ def catalog() -> None:
 
 def test_the_published_graph_holds_the_ontology(catalog: None, tmp_path: Path) -> None:
     from auto_ontology.graph.publish import publish
-    from auto_ontology.graph.reader import describe, open_graph
+    from auto_ontology.graph.reader import describe, open_projection
 
     target = tmp_path / "relate.db"
     counts = publish("sales-ontology", target)
@@ -121,7 +121,7 @@ def test_the_published_graph_holds_the_ontology(catalog: None, tmp_path: Path) -
     [checkpoint] = list(target.iterdir())
     assert checkpoint.name.startswith("checkpoint-")
 
-    db = open_graph(target)
+    db = open_projection(target)
     try:
         facts = describe(db)
         assert facts["name"] == "sales-ontology"
@@ -190,18 +190,18 @@ def test_a_new_publish_replaces_the_graph_and_open_readers_keep_theirs(
     from auto_ontology.dal import schema as s
     from auto_ontology.dal.session import store
     from auto_ontology.graph.publish import publish
-    from auto_ontology.graph.reader import open_graph
+    from auto_ontology.graph.reader import open_projection
 
     target = tmp_path / "relate.db"
     publish("sales-ontology", target)
     [first] = list(target.iterdir())
-    before = open_graph(target)
+    before = open_projection(target)
     try:
         store().query_write(
             s.term.update().where(s.term.c.id == "customer").values(name="Client")
         )
         publish("sales-ontology", target)
-        after = open_graph(target)
+        after = open_projection(target)
         try:
             query = "MATCH (t:Term) RETURN t.name AS name"
             assert _rows(before, query) == [{"name": "Customer"}]

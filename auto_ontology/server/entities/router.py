@@ -23,6 +23,7 @@ from auto_ontology.dal import entity_columns as links
 from auto_ontology.dal import schema as s
 from auto_ontology.dal.datasources import fetch_parent_table_id_for_column
 from auto_ontology.entities.aliases import AliasStore, EntityType
+from auto_ontology.entities.errors import CertifiedForAnotherTerm
 from auto_ontology.server.authz import current_caller
 from auto_ontology.server.entities import service
 from auto_ontology.server.owners import enforce_edit_of
@@ -181,11 +182,15 @@ def certify_entity_column(request: Request, term_id: str, column_id: str) -> dic
     """Certify, as the caller, that a column names entities of a Term.
 
     The next entity resolution run resolves its values; a link nobody
-    proposed is created certified. 404 when no Term or column has the id.
+    proposed is created certified. 404 when no Term or column has the id;
+    409 when the column is certified for another Term.
     """
     _editable(request, term_id)
     _column(column_id)
-    links.certify(column_id, term_id, by=current_caller(request).username)
+    try:
+        links.certify(column_id, term_id, by=current_caller(request).username)
+    except CertifiedForAnotherTerm as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
     return {"data": _link(column_id, term_id)}
 
 

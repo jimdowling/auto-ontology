@@ -51,7 +51,7 @@ from auto_ontology.semantic.constants import (
     SEMANTIC_SOURCE,
 )
 from auto_ontology.store import cypher, graph_schema
-from auto_ontology.store.context import graph_transaction
+from auto_ontology.store.context import GraphContextError, graph_transaction
 from auto_ontology.utils.sample_values import stringify_sample_values
 
 logger = logging.getLogger(__name__)
@@ -1668,13 +1668,16 @@ def find_term_link_path(term_a_id: str, term_b_id: str) -> list[dict[str, Any]]:
     and PROPERTY_OF (column attribute to Term), each either way. Of several
     shortest paths, the one :func:`_expand`'s order reaches first. ``[]``
     when the ids are equal, a Term is missing, nothing connects them, or the
-    read fails.
+    read fails; a missing binding raises
+    :class:`~auto_ontology.store.context.GraphContextError`.
     """
     if not term_a_id or not term_b_id or term_a_id == term_b_id:
         return []
 
     try:
         path = _link_path_bfs(term_a_id, term_b_id)
+    except GraphContextError:
+        raise
     except Exception:
         logger.warning(
             "find_term_link_path: query failed for %s -> %s",

@@ -156,6 +156,24 @@ def test_certify_and_reject_are_a_persons_decisions(
     }
 
 
+def test_a_column_certified_for_one_term_is_refused_for_another(
+    client: TestClient, catalog: seeded.Catalog
+) -> None:
+    customer, client_term = catalog.terms["Customer"], catalog.terms["Client"]
+    name = catalog.columns["accounts.name"]
+    _post(client, f"/api/terms/{customer}/entity-columns/{name}/certify", SCIENTIST)
+
+    refused = _post(
+        client, f"/api/terms/{client_term}/entity-columns/{name}/certify", SCIENTIST
+    )
+
+    assert refused.status_code == 409, refused.text
+    listed = client.get(
+        f"/api/terms/{client_term}/entity-columns", headers=_signed(OBSERVER)
+    )
+    assert listed.json()["data"] == []
+
+
 def test_a_person_may_propose_a_column_once(
     client: TestClient, catalog: seeded.Catalog
 ) -> None:

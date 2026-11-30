@@ -11836,7 +11836,7 @@
     },
     "/api/terms/{term_id}/entity-columns/{column_id}/certify": {
       "post": {
-        "description": "Certify, as the caller, that a column names entities of a Term.\n\nThe next entity resolution run resolves its values; a link nobody\nproposed is created certified. 404 when no Term or column has the id.",
+        "description": "Certify, as the caller, that a column names entities of a Term.\n\nThe next entity resolution run resolves its values; a link nobody\nproposed is created certified. 404 when no Term or column has the id;\n409 when the column is certified for another Term.",
         "operationId": "certify_entity_column_api_terms__term_id__entity_columns__column_id__certify_post",
         "parameters": [
           {

@@ -64,6 +64,7 @@ JOB_SOURCES: Mapping[str, Source] = MappingProxyType(
         "import_model": Source.IMPORT,
         # A reset runs because a person asked for it.
         "reset": Source.PERSON,
+        "resolve": Source.ENTITY_RESOLUTION,
     }
 )
 

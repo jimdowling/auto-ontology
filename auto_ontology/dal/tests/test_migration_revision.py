@@ -2,12 +2,15 @@
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""The migration runner's steps, and that a run is idempotent and resumable.
+"""The migration runner's steps, where their tables are stored, and that a run
+is idempotent and resumable.
 
 The steps are derived from the schema, so what can go wrong is their order and
 their bookkeeping: a table created before a table it references, two steps
 sharing an id (the second would never run), a run that redoes or skips work
-after an interruption. The live tests drive :func:`migrations.migrate` with a
+after an interruption. The storage tests drive :class:`migrations.AppTablesDDL`
+with doubles of the Hopsworks app, as a client and a cluster with and without
+in-memory tables answer. The live tests drive :func:`migrations.migrate` with a
 DDL double that records what it is asked to do, against the session's real
 ``schema_version`` table; every table already exists, so recording a create
 step without running it is the truth.
@@ -15,8 +18,12 @@ step without running it is the truth.
 
 from __future__ import annotations
 
+import logging
 import os
 import re
+from collections.abc import Iterator
+from contextlib import contextmanager
+from typing import Any
 
 import pytest
 
@@ -93,6 +100,185 @@ def test_every_alteration_step_is_named_in_the_schema() -> None:
         if s.ADDED_BY in item.info
     }
     assert named == {step.id for step in migrations.ALTERATIONS}
+
+
+# --------------------------------------------------------------------------
+# Where a table is stored
+# --------------------------------------------------------------------------
+
+
+class _App:
+    """The tables API of a Hopsworks app whose client takes ``in_memory``.
+
+    ``table`` is what the cluster reports of a table once created.
+    """
+
+    def __init__(self, table: dict[str, Any] | None = None) -> None:
+        self.table = {"in_memory": True, "on_disk": False} if table is None else table
+        self.creates: list[tuple[str, str, bool]] = []
+        self.alters: list[tuple[str, str]] = []
+        self.reads: list[str] = []
+
+    def create_table(self, name: str, definition: str, in_memory: bool = False) -> str:
+        self.creates.append((name, definition, in_memory))
+        return name
+
+    def alter_table(self, name: str, alteration: str) -> None:
+        self.alters.append((name, alteration))
+
+    def get_table(self, name: str) -> dict[str, Any]:
+        self.reads.append(name)
+        return {"name": name, "created": True, **self.table}
+
+
+class _OlderClientApp:
+    """The same API in a client released before the option."""
+
+    def __init__(self) -> None:
+        self.creates: list[tuple[str, str]] = []
+
+    def create_table(self, name: str, definition: str) -> str:
+        self.creates.append((name, definition))
+        return name
+
+
+def _on_disk_warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno == logging.WARNING and "on disk" in record.getMessage()
+    ]
+
+
+def test_the_app_asks_for_every_table_in_memory() -> None:
+    app = _App()
+    ddl = migrations.AppTablesDDL(app)
+    creates = [step for step in migrations.steps() if step.kind == "create"]
+    for step in creates:
+        ddl.create_table(step.table, step.sql)
+    assert app.creates == [(step.table, step.sql, True) for step in creates]
+
+
+def test_no_step_names_an_engine_a_tablespace_or_a_storage() -> None:
+    """The platform refuses a definition that does: the storage is asked for
+    beside the definition, never in it."""
+    chosen = re.compile(r"\b(ENGINE|TABLESPACE|STORAGE)\b", re.IGNORECASE)
+    for step in migrations.steps():
+        assert not chosen.search(step.sql), step.id
+
+
+def test_an_alteration_goes_through_as_it_is() -> None:
+    app = _App()
+    migrations.AppTablesDDL(app).alter_table("t", "ADD COLUMN `c` INT NULL")
+    assert app.alters == [("t", "ADD COLUMN `c` INT NULL")]
+
+
+def test_an_older_client_gets_the_call_it_knows_and_one_warning(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    app = _OlderClientApp()
+    ddl = migrations.AppTablesDDL(app)
+    with caplog.at_level(logging.WARNING, logger=migrations.logger.name):
+        ddl.create_table("a", "id INT PRIMARY KEY")
+        ddl.create_table("b", "id INT PRIMARY KEY")
+    assert app.creates == [("a", "id INT PRIMARY KEY"), ("b", "id INT PRIMARY KEY")]
+    assert len(_on_disk_warnings(caplog)) == 1
+
+
+def test_an_older_cluster_is_reported_once(caplog: pytest.LogCaptureFixture) -> None:
+    """It ignores the request and names no storage for the table it created."""
+    app = _App(table={})
+    ddl = migrations.AppTablesDDL(app)
+    with caplog.at_level(logging.WARNING, logger=migrations.logger.name):
+        ddl.create_table("a", "id INT PRIMARY KEY")
+        ddl.create_table("b", "id INT PRIMARY KEY")
+    assert [in_memory for _, _, in_memory in app.creates] == [True, True]
+    assert app.reads == ["a"]
+    assert len(_on_disk_warnings(caplog)) == 1
+
+
+@pytest.mark.parametrize(
+    "table",
+    [
+        {"in_memory": True, "on_disk": False},
+        # Created on disk by an earlier version of the app, and left there.
+        {"in_memory": False, "on_disk": True},
+    ],
+)
+def test_a_cluster_that_names_the_storage_is_not_reported(
+    table: dict[str, Any], caplog: pytest.LogCaptureFixture
+) -> None:
+    ddl = migrations.AppTablesDDL(_App(table=table))
+    with caplog.at_level(logging.WARNING, logger=migrations.logger.name):
+        ddl.create_table("a", "id INT PRIMARY KEY")
+    assert _on_disk_warnings(caplog) == []
+
+
+def test_another_type_error_is_not_taken_for_an_older_client() -> None:
+    class Broken(_App):
+        def create_table(
+            self, name: str, definition: str, in_memory: bool = False
+        ) -> str:
+            super().create_table(name, definition, in_memory)
+            raise TypeError("unsupported operand type(s)")
+
+    app = Broken()
+    with pytest.raises(TypeError, match="unsupported operand"):
+        migrations.AppTablesDDL(app).create_table("a", "id INT PRIMARY KEY")
+    assert app.creates == [("a", "id INT PRIMARY KEY", True)]
+
+
+def test_a_refused_create_is_not_retried_on_disk() -> None:
+    """Only a client without the option falls back; an error of the cluster is
+    the step's error."""
+
+    class Refusing(_App):
+        def create_table(
+            self, name: str, definition: str, in_memory: bool = False
+        ) -> str:
+            super().create_table(name, definition, in_memory)
+            raise RuntimeError("the database refused the definition")
+
+    app = Refusing()
+    with pytest.raises(RuntimeError, match="refused"):
+        migrations.AppTablesDDL(app).create_table("a", "id INT PRIMARY KEY")
+    assert app.creates == [("a", "id INT PRIMARY KEY", True)]
+
+
+def test_a_failed_read_of_the_storage_does_not_fail_the_create(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    class Unreadable(_App):
+        def get_table(self, name: str) -> dict[str, Any]:
+            raise RuntimeError("no such endpoint")
+
+    app = Unreadable()
+    ddl = migrations.AppTablesDDL(app)
+    with caplog.at_level(logging.WARNING, logger=migrations.logger.name):
+        ddl.create_table("a", "id INT PRIMARY KEY")
+    assert app.creates == [("a", "id INT PRIMARY KEY", True)]
+    assert _on_disk_warnings(caplog) == []
+
+
+def test_the_direct_ddl_creates_in_memory_too(monkeypatch: pytest.MonkeyPatch) -> None:
+    """NDB keeps a table in memory unless its statement names a tablespace."""
+    statements: list[str] = []
+
+    class _Connection:
+        def execute(self, statement: Any) -> None:
+            statements.append(str(statement))
+
+    class _Engine:
+        @contextmanager
+        def begin(self) -> Iterator[_Connection]:
+            yield _Connection()
+
+    monkeypatch.setattr(migrations, "get_engine", lambda: _Engine())
+    migrations.DirectDDL().create_table("t", "id INT PRIMARY KEY")
+    assert statements == [
+        "CREATE TABLE IF NOT EXISTS `t` (id INT PRIMARY KEY) "
+        "ENGINE=ndbcluster DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin"
+    ]
 
 
 # --------------------------------------------------------------------------

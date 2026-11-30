@@ -6,8 +6,9 @@
 
 On Hopsworks the ontology app's database user cannot run DDL: the platform's
 app-tables API creates and alters the app's tables on its behalf, adding the
-engine, tablespace and ``STORAGE DISK`` itself (:class:`AppTablesDDL`). Tests
-and local runs execute the same DDL directly (:class:`DirectDDL`).
+engine and the storage itself; the app asks for every table in memory
+(:class:`AppTablesDDL`). Tests and local runs execute the same DDL directly
+(:class:`DirectDDL`).
 
 The steps are one ``create`` per table in :data:`~auto_ontology.dal.schema.METADATA`,
 in foreign-key order, with the table's indexes inline, followed by
@@ -103,6 +104,14 @@ ALTERATIONS: list[Step] = [
 
 
 class DDL(Protocol):
+    """Creates and alters the store's tables.
+
+    A table is created in RonDB memory, not on disk: the operational tables
+    are small, and an on-disk NDB table holds a whole extent of the tablespace
+    for every partition that has a row. Creating a table that exists leaves it
+    as it is, its storage included, and an alteration keeps a table's storage.
+    """
+
     def create_table(self, name: str, definition: str) -> None: ...
 
     def alter_table(self, name: str, alteration: str) -> None: ...
@@ -113,6 +122,7 @@ class DirectDDL:
 
     def create_table(self, name: str, definition: str) -> None:
         with get_engine().begin() as connection:
+            # No TABLESPACE and no STORAGE: an NDB table is then in memory.
             connection.execute(
                 text(
                     f"CREATE TABLE IF NOT EXISTS `{name}` ({definition}) "
@@ -126,13 +136,62 @@ class DirectDDL:
 
 
 class AppTablesDDL:
-    """Runs the DDL through a Hopsworks app's tables API (``hopsworks_common.app.App``)."""
+    """Runs the DDL through a Hopsworks app's tables API (``hopsworks_common.app.App``).
+
+    Asks for in-memory tables. The environment's Hopsworks client or the
+    cluster may predate that option: a client whose ``create_table`` takes no
+    ``in_memory`` gets the call it knows, and a cluster that does not know the
+    option ignores it. Either way the table is created on disk, as every app
+    table was before, and one warning says so. Not thread-safe; the app
+    migrates from one thread.
+    """
 
     def __init__(self, app: Any) -> None:
         self._app = app
+        self._client_takes_in_memory = True
+        self._platform_checked = False
 
     def create_table(self, name: str, definition: str) -> None:
-        self._app.create_table(name, definition)
+        if not self._client_takes_in_memory:
+            self._app.create_table(name, definition)
+            return
+        try:
+            self._app.create_table(name, definition, in_memory=True)
+        except TypeError as error:
+            # Python raises it for the unknown argument before the client
+            # sends anything; any other TypeError is not this.
+            if "in_memory" not in str(error):
+                raise
+            self._client_takes_in_memory = False
+            logger.warning(
+                "The Hopsworks client in this environment cannot ask for in-memory "
+                "tables; the operational tables are created on disk"
+            )
+            self._app.create_table(name, definition)
+            return
+        self._check_platform_once(name)
+
+    def _check_platform_once(self, name: str) -> None:
+        """Warn when the cluster does not say where ``name`` is stored: it then
+        predates in-memory app tables and created the table on disk.
+
+        Reads the first table created only. A table created on disk by an
+        earlier version of the app stays there and is not reported: the
+        cluster names its storage. A failed read is not an error of the step.
+        """
+        if self._platform_checked:
+            return
+        self._platform_checked = True
+        try:
+            table = self._app.get_table(name)
+        except Exception:
+            logger.debug("Could not read where %s is stored", name, exc_info=True)
+            return
+        if "in_memory" not in table:
+            logger.warning(
+                "This Hopsworks cluster does not create in-memory app tables; the "
+                "operational tables are created on disk"
+            )
 
     def alter_table(self, name: str, alteration: str) -> None:
         self._app.alter_table(name, alteration)

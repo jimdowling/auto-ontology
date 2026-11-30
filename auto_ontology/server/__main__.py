@@ -31,6 +31,8 @@ from auto_ontology.dal import close_store  # noqa: E402
 from auto_ontology.dal.schema_version import require_current_schema  # noqa: E402
 from auto_ontology.server.chat.router import router as chat_router  # noqa: E402
 from auto_ontology.server.chat.worker import get_pool, shutdown_pool  # noqa: E402
+from auto_ontology._dal_switch import graph_mode  # noqa: E402
+from auto_ontology.server import graph_binding, graph_lifecycle  # noqa: E402
 from auto_ontology.server.authz import IdentityMiddleware, authorize  # noqa: E402
 from auto_ontology.server.conversations.router import router as conversations_router  # noqa: E402
 from auto_ontology.server.custom_analyses.router import (  # noqa: E402
@@ -89,6 +91,8 @@ async def lifespan(_app: FastAPI):
     # Here rather than in `create_app`: the OpenAPI spec generator builds the
     # app with no database at all, and the lifespan runs only when it is served.
     _prepare_store_on_hopsworks()
+    if graph_mode():
+        graph_lifecycle.start(_app)
 
     # Kick off the chat worker pool's initial warm spawn at boot. The pool
     # itself is lazy on first use, but eagerly initialising here means the
@@ -99,6 +103,7 @@ async def lifespan(_app: FastAPI):
     finally:
         # Tear down warm subprocesses before exiting so we don't leak them.
         shutdown_pool()
+        graph_lifecycle.stop(_app)
         close_store()
 
 
@@ -112,9 +117,14 @@ def create_app() -> FastAPI:
     app = FastAPI(
         title="Auto Ontology API",
         lifespan=lifespan,
-        dependencies=[Depends(authorize)],
+        # authorize first: a caller it refuses never takes the write lease.
+        dependencies=[
+            Depends(authorize),
+            Depends(graph_binding.bind_graph, scope="function"),
+        ],
     )
     app.add_middleware(IdentityMiddleware)
+    graph_binding.register_handlers(app)
 
     @app.get("/health", include_in_schema=False)
     def readiness() -> dict[str, str]:

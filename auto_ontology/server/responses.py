@@ -209,6 +209,8 @@ class HealthResponse(_Payload):
     status: str
     store: dict[str, str]
     migrations: dict[str, str]
+    #: On the graph store only: the served generation answers a read.
+    graph: dict[str, str] | None = None
 
 
 class SemanticStatusResponse(_Payload):

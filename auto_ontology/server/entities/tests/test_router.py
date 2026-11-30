@@ -24,6 +24,7 @@ from auto_ontology.entities.engine import Alias, resolve_type
 from auto_ontology.entities.tests import catalog as seeded
 from auto_ontology.entities.tests.fakes import alias_row
 from auto_ontology.hopsworks import identity
+from auto_ontology.hopsworks import jobs as hopsworks_jobs
 from auto_ontology.server import authz
 from auto_ontology.server.entities import router as entities
 from auto_ontology.server.entities import service
@@ -48,6 +49,18 @@ def _signed(username: str) -> dict[str, str]:
 def require_store() -> None:
     if not os.environ.get("MYSQL_USER"):
         pytest.skip("MYSQL_* not set")
+
+
+@pytest.fixture(autouse=True)
+def jobs(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    started: list[str] = []
+
+    def start(step: str, args: str | None = None) -> bool:
+        started.append(step)
+        return True
+
+    monkeypatch.setattr(hopsworks_jobs, "start_pipeline_job", start)
+    return started
 
 
 @pytest.fixture
@@ -123,7 +136,7 @@ def _post(client: TestClient, path: str, user: str, body: dict | None = None):
 
 
 def test_certify_and_reject_are_a_persons_decisions(
-    client: TestClient, catalog: seeded.Catalog
+    client: TestClient, catalog: seeded.Catalog, jobs: list[str]
 ) -> None:
     term = catalog.terms["Customer"]
     name, status = catalog.columns["accounts.name"], catalog.columns["accounts.status"]
@@ -131,7 +144,10 @@ def test_certify_and_reject_are_a_persons_decisions(
     certified = _post(
         client, f"/api/terms/{term}/entity-columns/{name}/certify", SCIENTIST
     )
+    # A certified column's values are resolved now, not at the next compile.
+    assert jobs == ["resolve"]
     rejected = _post(client, f"/api/terms/{term}/entity-columns/{status}/reject", OWNER)
+    assert jobs == ["resolve"]
 
     assert certified.status_code == 200, certified.text
     link = certified.json()["data"]

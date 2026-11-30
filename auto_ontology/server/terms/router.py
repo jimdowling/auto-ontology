@@ -14,6 +14,7 @@ from pydantic import BaseModel, Field
 from auto_ontology.dal import sql_attributes as sql_attr_dal
 from auto_ontology.dal import terms as terms_dal
 from auto_ontology.dal.owners import CATALOG_EDIT
+from auto_ontology.server import graph_binding
 from auto_ontology.server.identity import resolve_internal_user
 from auto_ontology.server.owners import enforce_edit_of, owner_from_body
 from auto_ontology.server.pagination import LIMIT_QUERY, SKIP_QUERY
@@ -243,14 +244,7 @@ def update_term(request: Request, term_id: str, body: TermUpdate) -> dict:
         sql_attr_dal.clear_sql_attribute_description_suggestions_for_term(term_id)
 
     if content_changed:
-        try:
-            term_service.refresh_term_embeddings(
-                term_id, refresh_dependent_attrs=name_changed
-            )
-        except Exception:
-            logger.warning(
-                "Failed to refresh Term embeddings for %r", term_id, exc_info=True
-            )
+        graph_binding.after_commit(lambda: _refresh_vectors(term_id, name_changed))
 
     return {
         "data": {
@@ -263,6 +257,17 @@ def update_term(request: Request, term_id: str, body: TermUpdate) -> dict:
             "certification": terms_dal.get_term_certification(term_id),
         }
     }
+
+
+def _refresh_vectors(term_id: str, name_changed: bool) -> None:
+    try:
+        term_service.refresh_term_embeddings(
+            term_id, refresh_dependent_attrs=name_changed
+        )
+    except Exception:
+        logger.warning(
+            "Failed to refresh Term embeddings for %r", term_id, exc_info=True
+        )
 
 
 @router.get("/terms/{term_id}", response_model=TermDetailResponse)

@@ -39,6 +39,7 @@ from auto_ontology.dal.sql_attributes import (
 from auto_ontology.dal.tags import PII_TAG_NAME, get_tag_by_name
 from auto_ontology.dal.terms import get_slim_term_by_id
 from auto_ontology.semantic.constants import LABEL_SQL_ATTRIBUTE
+from auto_ontology.server import graph_binding
 from auto_ontology.server.sql_attributes.description_suggester import (
     suggest_sql_attribute_description,
 )
@@ -284,12 +285,13 @@ def create_sql_attribute(
     row["term_id"] = term_id
     row["database_name"] = database_name
 
-    vdb = get_semantic_vdb()
-    _embed_sql_attribute(
-        embed_params=get_embed_params(),
-        vdb=vdb,
-        attr_id=row["id"],
-        database_name=database_name,
+    graph_binding.after_commit(
+        lambda: _embed_sql_attribute(
+            embed_params=get_embed_params(),
+            vdb=get_semantic_vdb(),
+            attr_id=row["id"],
+            database_name=database_name,
+        )
     )
 
     return row
@@ -398,7 +400,9 @@ def update_sql_attribute(
                 attr_id,
                 str(pii_tag["id"]) if pii_tag else None,
             )
-        _reembed_sql_attribute(attr_id, database_name)
+        graph_binding.after_commit(
+            lambda: _reembed_sql_attribute(attr_id, database_name)
+        )
 
         return {
             "id": attr_id,
@@ -454,7 +458,10 @@ def update_sql_attribute(
         touch=touch,
     )
     if name_changed or description_changed:
-        _reembed_sql_attribute(attr_id, existing.get("database_name"))
+        database_name = existing.get("database_name")
+        graph_binding.after_commit(
+            lambda: _reembed_sql_attribute(attr_id, database_name)
+        )
 
     return get_full_sql_attribute_by_id(attr_id)
 
@@ -468,6 +475,6 @@ def delete_sql_attribute(attr_id: str) -> dict[str, Any] | None:
         return None
 
     delete_sql_attribute_node(attr_id)
-    get_semantic_vdb().delete_by_id(attr_id)
+    graph_binding.after_commit(lambda: get_semantic_vdb().delete_by_id(attr_id))
 
     return {"id": attr_id}

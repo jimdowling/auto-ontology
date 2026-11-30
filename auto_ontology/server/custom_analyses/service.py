@@ -35,6 +35,7 @@ from auto_ontology.dal.custom_analyses import (
     get_custom_analysis_by_id,
     list_custom_analyses,
 )
+from auto_ontology.server import graph_binding
 from auto_ontology.server.sql_utils import get_dialects, get_schemas, validate_sql
 
 if TYPE_CHECKING:
@@ -103,6 +104,17 @@ def _embed_analysis(analysis_id: str) -> None:
     )
 
 
+def _reembed_analysis(analysis_id: str) -> None:
+    _unembed_analysis(analysis_id)
+    _embed_analysis(analysis_id)
+
+
+def _unembed_analysis(analysis_id: str) -> None:
+    from auto_ontology.vdb import get_semantic_vdb
+
+    get_semantic_vdb().delete_by_id(analysis_id)
+
+
 def _persist_analysis_with_sql(
     analysis_node: CatalogNode,
     sql: str,
@@ -145,8 +157,10 @@ def create_custom_analysis(
     Returns ``{id, name, description, sql}``.
 
     *embed* exists for bulk loaders, and defaults to the interactive
-    behaviour. Embedding inline is right when a user creates one analysis --
-    it has to be searchable when the request returns. It is wrong when a
+    behaviour. Embedding is an effect of the write
+    (:func:`~auto_ontology.server.graph_binding.after_commit`), right when a
+    user creates one analysis -- it has to be searchable when the request
+    returns. It is wrong when a
     seeder creates nineteen: each embed is its own network round trip, so the
     load costs one latency per analysis (~2s each, ~40s for nineteen)
     regardless of how little work the database does.
@@ -183,7 +197,7 @@ def create_custom_analysis(
     row = _persist_analysis_with_sql(analysis_node, sql, query_obj)
 
     if embed:
-        _embed_analysis(row["id"])
+        graph_binding.after_commit(lambda: _embed_analysis(row["id"]))
 
     return row
 
@@ -233,12 +247,7 @@ def update_custom_analysis(
     )
 
     row = _persist_analysis_with_sql(analysis_node, sql, query_obj)
-
-    from auto_ontology.vdb import get_semantic_vdb
-
-    get_semantic_vdb().delete_by_id(analysis_id)
-    _embed_analysis(analysis_id)
-
+    graph_binding.after_commit(lambda: _reembed_analysis(analysis_id))
     return row
 
 
@@ -251,9 +260,5 @@ def delete_custom_analysis(analysis_id: str) -> dict[str, str] | None:
         return None
 
     delete_custom_analysis_node(analysis_id)
-
-    from auto_ontology.vdb import get_semantic_vdb
-
-    get_semantic_vdb().delete_by_id(analysis_id)
-
+    graph_binding.after_commit(lambda: _unembed_analysis(analysis_id))
     return {"id": analysis_id}

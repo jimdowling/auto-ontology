@@ -42,12 +42,23 @@ def is_semantic_compilation_running() -> bool:
     return jobs.is_running("compile")
 
 
-def trigger_semantic_reset(database_name: str | None = None) -> None:
-    """Rebuild the semantic layer of one database, or of all of them."""
+def _reset_arguments(database_name: str | None) -> str:
     args = "--semantic"
     if database_name:
         args += f" --database {shlex.quote(database_name)}"
-    _start("reset", args)
+    return args
+
+
+def trigger_semantic_reset(database_name: str | None = None) -> None:
+    """Rebuild the semantic layer of one database, or of all of them."""
+    _start("reset", _reset_arguments(database_name))
+
+
+def start_semantic_reset(database_name: str | None = None) -> bool:
+    """Rebuild the semantic layer of one database, or of all of them; returns
+    whether a run started, False when a reset run is queued or running.
+    Raises what starting a job raises."""
+    return jobs.start_pipeline_job("reset", _reset_arguments(database_name))
 
 
 def trigger_reset(database_name: str) -> None:

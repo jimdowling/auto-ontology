@@ -49,6 +49,12 @@ def find_source(name: str) -> dict[str, Any] | None:
     return next((source for source in list_sources() if source["name"] == name), None)
 
 
+def _source(
+    name: str, schemas: list[str] | None, table_regex: str | None
+) -> dict[str, Any]:
+    return {"data_source": name, "schemas": schemas or [], "table_regex": table_regex}
+
+
 def add_source(
     name: str, schemas: list[str] | None = None, table_regex: str | None = None
 ) -> dict[str, Any]:
@@ -57,14 +63,45 @@ def add_source(
     Raises ``ValueError`` for an invalid source or one of an unsupported type,
     and the connector's error when the data source cannot be reached.
     """
-    source = {"data_source": name, "schemas": schemas or [], "table_regex": table_regex}
-    connector = create_connector(hopsworks.connection_string(source))
+    database_name = probe_source(name, schemas, table_regex)
+    stored = store_source(name, schemas, table_regex, database_name)
+    invalidate_connectors_cache()
+    return stored
+
+
+def probe_source(
+    name: str, schemas: list[str] | None = None, table_regex: str | None = None
+) -> str:
+    """Connect to data source ``name`` once; returns the database name its
+    connector reports. Stores nothing and reads no store.
+
+    Raises ``ValueError`` for an invalid source or one of an unsupported type,
+    and the connector's error when the data source cannot be reached.
+    """
+    connector = create_connector(
+        hopsworks.connection_string(_source(name, schemas, table_regex))
+    )
     try:
-        database_name = connector.database_name
+        return connector.database_name
     finally:
         close = getattr(connector, "close", None)
         if close is not None:
             close()
+
+
+def store_source(
+    name: str,
+    schemas: list[str] | None,
+    table_regex: str | None,
+    database_name: str,
+) -> dict[str, Any]:
+    """Store data source ``name``, whose connector reports ``database_name``
+    (:func:`probe_source`), as a source, or update its filters. The caller
+    drops the connector cache once that is visible.
+
+    Raises ``ValueError`` when another source already reads that database.
+    """
+    source = _source(name, schemas, table_regex)
     clash = next(
         (
             stored
@@ -79,7 +116,6 @@ def add_source(
             f"source {clash['name']!r} already reads"
         )
     connections.insert_connection(connection=source, database_name=database_name)
-    invalidate_connectors_cache()
     return as_api({**source, "database_name": database_name})
 
 

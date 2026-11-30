@@ -67,7 +67,24 @@ def withhold_pii_column_values(
     cleared first, so a re-embed reads no values back from it.
     """
     columns_cleared = clear_values_of_pii_columns(column_ids)
+    vectors_deleted, vectors_reembedded = withhold_pii_vectors(column_ids)
+    result = PiiWithholdingResult(columns_cleared, vectors_deleted, vectors_reembedded)
+    if columns_cleared or vectors_deleted:
+        logger.info(
+            "Withheld PII values: %d column(s) cleared, %d vector(s) deleted, "
+            "%d re-embedded",
+            result.columns_cleared,
+            result.vectors_deleted,
+            result.vectors_reembedded,
+        )
+    return result
 
+
+def withhold_pii_vectors(column_ids: list[str] | None = None) -> tuple[int, int]:
+    """The semantic VDB half of :func:`withhold_pii_column_values`, which
+    reads the graph and writes none of it: what a writing request runs once
+    its clearing of the catalog is accepted. Returns the vectors deleted and
+    re-embedded."""
     stale_by_table: dict[tuple[str, str], set[str]] = defaultdict(set)
     attributes_by_database: dict[str, list[dict]] = defaultdict(list)
     for row in fetch_attributes_of_pii_columns(column_ids):
@@ -94,17 +111,7 @@ def withhold_pii_column_values(
                 "Could not clear PII vectors for %s", database_name, exc_info=True
             )
 
-    vectors_reembedded = _reembed(stale_by_table)
-    result = PiiWithholdingResult(columns_cleared, vectors_deleted, vectors_reembedded)
-    if columns_cleared or vectors_deleted:
-        logger.info(
-            "Withheld PII values: %d column(s) cleared, %d vector(s) deleted, "
-            "%d re-embedded",
-            result.columns_cleared,
-            result.vectors_deleted,
-            result.vectors_reembedded,
-        )
-    return result
+    return vectors_deleted, _reembed(stale_by_table)
 
 
 def _reembed(stale_by_table: dict[tuple[str, str], set[str]]) -> int:

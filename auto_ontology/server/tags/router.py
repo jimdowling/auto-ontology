@@ -11,8 +11,10 @@ from pydantic import BaseModel
 
 from auto_ontology.dal import tags as dal
 from auto_ontology.dal.pii import untag_attributes_of_column
+from auto_ontology._dal_switch import graph_mode
 from auto_ontology.dal.session import write_transaction
-from auto_ontology.ingestion_service.pii import run_pii_withholding
+from auto_ontology.ingestion_service.pii import withhold_pii_in_request
+from auto_ontology.store.context import graph_transaction
 from auto_ontology.server.identity import resolve_internal_user
 from auto_ontology.server.models import TagTargetType
 from auto_ontology.server.owners import enforce_edit_of
@@ -308,7 +310,7 @@ def attach_tag(request: Request, tag_id: str, body: TagTarget) -> dict:
     if body.type.value == dal.TARGET_COLUMN and any(
         dal.is_protected_tag(tag) for tag in tags
     ):
-        run_pii_withholding("tags", [body.id])
+        withhold_pii_in_request("tags", [body.id])
     return _chips(tags)
 
 
@@ -338,7 +340,7 @@ def detach_tag(
         cascade = tag is not None and dal.is_protected_tag(tag)
 
     if cascade:
-        with write_transaction():
+        with graph_transaction() if graph_mode() else write_transaction():
             tags = dal.detach_tag(tag_id=tag_id, kind=target_type, item_id=item_id)
             if tags is None:
                 raise HTTPException(

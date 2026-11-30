@@ -11,12 +11,18 @@ down; turning that into a 500 loses the distinction between "not ready" and
 
 from __future__ import annotations
 
-from auto_ontology.dal.connections import verify_connectivity
 from auto_ontology.dal.schema_version import schema_state
+from auto_ontology.dal.session import store
+from auto_ontology.store import context
+from auto_ontology.store.serving import GraphService
+
+
+def _failed(exc: Exception) -> dict[str, str]:
+    return {"status": "error", "detail": (str(exc) or type(exc).__name__)[:200]}
 
 
 def check_store() -> dict[str, str]:
-    """Probe the pooled connection the application actually uses.
+    """Probe RonDB through the pooled connection the application actually uses.
 
     Through the DAL rather than a fresh connection: a raw connection
     proves the server is reachable, which is not the same as proving this
@@ -24,10 +30,23 @@ def check_store() -> dict[str, str]:
     every request depends on.
     """
     try:
-        verify_connectivity()
+        store().query_read("SELECT 1")
         return {"status": "ok"}
     except Exception as exc:
-        return {"status": "error", "detail": (str(exc) or type(exc).__name__)[:200]}
+        return _failed(exc)
+
+
+def check_graph(service: GraphService | None) -> dict[str, str]:
+    """Probe the generation the graph service serves with the cheapest read,
+    and name it. An error when the app has no running graph service."""
+    if service is None:
+        return {"status": "error", "detail": "the graph service is not running"}
+    try:
+        with context.reading(service) as view:
+            view.read("RETURN 1 AS ok")
+        return {"status": "ok", "generation": str(view.head.generation)}
+    except Exception as exc:
+        return _failed(exc)
 
 
 def check_schema() -> dict[str, str]:

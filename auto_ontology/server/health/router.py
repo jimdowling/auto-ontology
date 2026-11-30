@@ -16,10 +16,11 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
-from auto_ontology.server.health.checks import check_schema, check_store
+from auto_ontology._dal_switch import graph_mode
+from auto_ontology.server.health.checks import check_graph, check_schema, check_store
 from auto_ontology.server.responses import HealthResponse
 
 router = APIRouter()
@@ -36,7 +37,7 @@ router = APIRouter()
         503: {"model": HealthResponse, "description": "Store unreachable"},
     },
 )
-def health() -> JSONResponse:
+def health(request: Request) -> JSONResponse:
     """Readiness probe for the API service.
 
     Two independent checks, because they fail independently and only one of
@@ -51,18 +52,18 @@ def health() -> JSONResponse:
     endpoint returned 500. A readiness probe that a load balancer believes has
     to be right about the second case too.
 
+    On the graph store a third, **graph**: the generation the app serves
+    answers a read.
+
     This backs **readiness** only. Liveness is /health/live, which checks
     nothing: restarting the process cannot fix an unreachable database, so a
     liveness probe gated on one turns a database blip into a rolling restart.
     """
-    store = check_store()
-    migrations = check_schema()
-    healthy = store["status"] == "ok" and migrations["status"] == "ok"
-    body: dict[str, Any] = {
-        "status": "ok" if healthy else "degraded",
-        "store": store,
-        "migrations": migrations,
-    }
+    checks: dict[str, Any] = {"store": check_store(), "migrations": check_schema()}
+    if graph_mode():
+        checks["graph"] = check_graph(getattr(request.app.state, "graph", None))
+    healthy = all(check["status"] == "ok" for check in checks.values())
+    body: dict[str, Any] = {"status": "ok" if healthy else "degraded", **checks}
     return JSONResponse(status_code=200 if healthy else 503, content=body)
 
 

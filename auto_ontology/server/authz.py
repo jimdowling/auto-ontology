@@ -185,20 +185,28 @@ def has_permission(caller: Caller, permission: str) -> bool:
     return permission in permissions_for_role(caller.role)
 
 
+def route_key(request: Request) -> str | None:
+    """The matched route as ``route_permissions.json`` and ``route_graph.json``
+    name it, ``"<METHOD> /api/<path>"`` with every parameter as ``{}``; ``None``
+    for a request outside ``/api`` or one no route matched."""
+    route = request.scope.get("route")
+    if route is None or not request.url.path.startswith("/api/"):
+        return None
+    # FastAPI 0.141 keeps an included router's routes unflattened, so the matched
+    # route's path lacks the router's "/api" prefix; every router is included under it.
+    template = route.path if route.path.startswith("/api/") else f"/api{route.path}"
+    return f"{request.method} {_PARAMETER.sub('{}', template)}"
+
+
 def authorize(request: Request) -> None:
     """403 unless the caller holds every permission the matched route requires."""
     if request.url.path in OPEN_PATHS:
         return
-    route = request.scope.get("route")
-    if route is None or not request.url.path.startswith("/api/"):
+    key = route_key(request)
+    if key is None:
         return
     caller = current_caller(request)
-    # FastAPI 0.141 keeps an included router's routes unflattened, so the matched
-    # route's path lacks the router's "/api" prefix; every router is included under it.
-    template = route.path if route.path.startswith("/api/") else f"/api{route.path}"
-    required = route_permissions().get(
-        f"{request.method} {_PARAMETER.sub('{}', template)}"
-    )
+    required = route_permissions().get(key)
     if required is None:
         if caller.role != "admin":
             raise HTTPException(status_code=403, detail="Admins only")

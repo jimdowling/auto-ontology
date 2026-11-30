@@ -92,7 +92,7 @@ def get_sql_attribute_description_suggestion(request: Request, attr_id: str) -> 
     Returns 404 when no SqlAttribute with that id exists. ``data`` is
     ``null`` when a suggestion could not be produced (e.g. the LLM call
     failed) — that is not treated as an error. Returns 403 when the caller
-    may not edit this attribute. A suggestion is cached on the attribute,
+    may not edit this attribute. A suggestion is cached for the attribute,
     so the same edit check as a save applies.
     """
     enforce_edit_of(request, attr_id, f"SqlAttribute {attr_id!r} not found")

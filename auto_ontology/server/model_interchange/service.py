@@ -11,6 +11,7 @@ import logging
 import zipfile
 from collections import Counter
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
 
 import yaml
@@ -214,6 +215,24 @@ def import_model(
     embed: bool = True,
 ) -> dict[str, Any]:
     """Validate and apply a YAML model document in either supported format."""
+    document, source_format = read_document(yaml_text)
+    embed_buffer = ImportEmbedBuffer() if embed else None
+    summary = apply_document(document, replace=replace, embed_buffer=embed_buffer)
+    summary["format"] = source_format.value
+    if embed_buffer is not None:
+        summary["embeddings"] = embed_imported(embed_buffer)
+    return summary
+
+
+def read_document(yaml_text: str) -> tuple[AutoOntologyModelDocument, ModelFormat]:
+    """The native model document a YAML file in either supported format
+    holds, and the format it was in. Reads no store.
+
+    Raises ``ValueError`` when the YAML is not a mapping, pydantic's
+    ``ValidationError`` when it is not a model document, and
+    :class:`AutoOntologyConversionError` when an Ossie document cannot be
+    converted.
+    """
     payload = yaml.safe_load(yaml_text)
     if not isinstance(payload, dict):
         raise ValueError("YAML document must deserialize to a mapping")
@@ -227,14 +246,111 @@ def import_model(
                 "the converted file. See docs/ossie-interchange.md."
             )
         payload = yaml.safe_load(convert_ossie_to_auto_ontology(yaml_text))
-    document = AutoOntologyModelDocument.model_validate(payload)
-    embed_buffer = ImportEmbedBuffer() if embed else None
-    summary = dal.apply_import_model(
+    return AutoOntologyModelDocument.model_validate(payload), source_format
+
+
+def apply_document(
+    document: AutoOntologyModelDocument,
+    *,
+    replace: bool,
+    embed_buffer: ImportEmbedBuffer | None,
+) -> dict[str, Any]:
+    """Write ``document`` into the store; returns the import's summary. The
+    vectors are left in ``embed_buffer`` for :func:`embed_imported`."""
+    return dal.apply_import_model(
         document,
         replace=replace,
         embed_buffer=embed_buffer,
     )
-    summary["format"] = source_format.value
-    if embed and embed_buffer is not None:
-        summary["embeddings"] = flush_import_embeddings(embed_buffer)
-    return summary
+
+
+def embed_imported(embed_buffer: ImportEmbedBuffer) -> dict[str, Any]:
+    """Embed what an import left in ``embed_buffer``, once it is written."""
+    return flush_import_embeddings(embed_buffer)
+
+
+def document_size(document: AutoOntologyModelDocument) -> int:
+    """How many objects importing ``document`` writes: databases, schemas,
+    tables, columns, keys and joins, Terms with their attributes and
+    semantic keys, SQL attributes and analyses."""
+    data = document.data_layer
+    semantic = document.semantic_layer
+    tables = [
+        table
+        for database in data.databases
+        for schema in database.schemas
+        for table in schema.tables
+    ]
+    return (
+        len(data.databases)
+        + sum(len(database.schemas) for database in data.databases)
+        + len(tables)
+        + sum(len(table.columns) for table in tables)
+        + len(data.foreign_keys)
+        + len(data.joins)
+        + len(semantic.terms)
+        + sum(len(term.columns_attributes) for term in semantic.terms)
+        + len(semantic.semantic_fks)
+        + document_statements(document)
+    )
+
+
+def document_statements(document: AutoOntologyModelDocument) -> int:
+    """How many SQL statements importing ``document`` parses against the
+    catalog: one per SQL attribute and analysis."""
+    semantic = document.semantic_layer
+    return sum(
+        len(getattr(semantic.sql_attributes, source))
+        for source in type(semantic.sql_attributes).model_fields
+    ) + len(semantic.custom_analyses)
+
+
+class ImportJobUnavailable(RuntimeError):
+    """The system directory is not on HopsFS, where the import job reads."""
+
+
+class ImportJobActive(RuntimeError):
+    """An import job is already queued or running."""
+
+
+#: Under the system directory: the documents handed to the import job.
+IMPORTS = "imports"
+
+
+def start_import_job(yaml_text: str, *, replace: bool) -> dict[str, Any]:
+    """Hand ``yaml_text`` to the import job, which imports and embeds it as a
+    writer of its own; returns ``{"job": "started", "file": ...}``, the file
+    named by its path in the project.
+
+    The document is written to a new file under the system directory's
+    ``imports``, which is kept for the job to read. Raises
+    :class:`ImportJobUnavailable` when the system directory is not on HopsFS,
+    :class:`ImportJobActive`, removing the file, when an import job is queued
+    or running, and what starting a job raises.
+    """
+    import shlex
+
+    from auto_ontology.dal.types import new_id
+    from auto_ontology.hopsworks.jobs import start_pipeline_job
+    from auto_ontology.hopsworks.ontology_store import system_directory
+
+    hopsfs = Path("/hopsfs")
+    directory = system_directory() / IMPORTS
+    if not directory.is_relative_to(hopsfs):
+        raise ImportJobUnavailable(
+            f"{directory} is not on HopsFS, where the import job reads"
+        )
+    directory.mkdir(parents=True, exist_ok=True)
+    local = directory / f"{new_id()}.yaml"
+    local.write_text(yaml_text, encoding="utf-8")
+    project_path = str(local.relative_to(hopsfs))
+    args = f"--file {shlex.quote(project_path)}" + ("" if replace else " --merge")
+    try:
+        started = start_pipeline_job("import", args)
+    except BaseException:
+        local.unlink(missing_ok=True)
+        raise
+    if not started:
+        local.unlink(missing_ok=True)
+        raise ImportJobActive("An import job is already queued or running")
+    return {"job": "started", "file": project_path}

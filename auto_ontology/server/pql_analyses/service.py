@@ -28,6 +28,7 @@ from auto_ontology.dal.pql_analyses import (
     list_pql_analyses,
     upsert_pql_analysis_node,
 )
+from auto_ontology.server import graph_binding
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +52,17 @@ def _embed(analysis_id: str) -> None:
         vdb=get_semantic_vdb(),
         analysis_id=analysis_id,
     )
+
+
+def _unembed(analysis_id: str) -> None:
+    from auto_ontology.vdb import get_semantic_vdb
+
+    get_semantic_vdb().delete_by_id(analysis_id)
+
+
+def _reembed(analysis_id: str) -> None:
+    _unembed(analysis_id)
+    _embed(analysis_id)
 
 
 def create_pql_analysis(
@@ -80,7 +92,7 @@ def create_pql_analysis(
 
     analysis_id = str(uuid.uuid4())
     upsert_pql_analysis_node(analysis_id, name, description, pql)
-    _embed(analysis_id)
+    graph_binding.after_commit(lambda: _embed(analysis_id))
 
     return {"id": analysis_id, "name": name, "description": description, "pql": pql}
 
@@ -114,11 +126,7 @@ def update_pql_analysis(
         )
 
     upsert_pql_analysis_node(analysis_id, name, description, pql)
-
-    from auto_ontology.vdb import get_semantic_vdb
-
-    get_semantic_vdb().delete_by_id(analysis_id)
-    _embed(analysis_id)
+    graph_binding.after_commit(lambda: _reembed(analysis_id))
 
     return {"id": analysis_id, "name": name, "description": description, "pql": pql}
 
@@ -132,9 +140,6 @@ def delete_pql_analysis(analysis_id: str) -> dict[str, str] | None:
         return None
 
     delete_pql_analysis_node(analysis_id)
-
-    from auto_ontology.vdb import get_semantic_vdb
-
-    get_semantic_vdb().delete_by_id(analysis_id)
+    graph_binding.after_commit(lambda: _unembed(analysis_id))
 
     return {"id": analysis_id}

@@ -14,6 +14,7 @@ from auto_ontology.dal import sql_attributes as sql_attr_dal
 from auto_ontology.dal import terms as terms_dal
 from auto_ontology.dal.users import resolve_accessible_catalog_ids
 from auto_ontology.semantic.embed import build_semantic_embedder
+from auto_ontology.server import graph_binding
 from auto_ontology.server.datasources import service as datasources_service
 from auto_ontology.utils import (
     get_embed_params,
@@ -99,7 +100,8 @@ def update_column_attribute(
     modified_by: str | None = None,
     touch: bool = False,
 ) -> dict[str, Any] | None:
-    """Update ColumnAttribute metadata and refresh related VDB rows.
+    """Update ColumnAttribute metadata and refresh related VDB rows once the
+    write is accepted (:func:`~auto_ontology.server.graph_binding.after_commit`).
 
     ``sample_values`` live on the owning Column. When provided, this updates
     that Column (same path as catalog column edit), re-embeds the Column in
@@ -157,27 +159,36 @@ def update_column_attribute(
     else:
         row["sample_values"] = stringify_sample_values(row.get("sample_values"))
 
-    embedder = build_semantic_embedder(row.get("database_name") or "", reset=False)
-    if embedder is not None:
-        embedder.vdb.delete_by_id(attr_id)
-        attr = {
-            "id": row["id"],
-            "name": row["name"],
-            "column_description": row.get("column_description"),
-            "family_prefix": row.get("family_prefix"),
-            "term_name": row.get("term_name"),
-            "source_column": row.get("source_column"),
-            "sample_values": row.get("sample_values"),
-            "is_unique": row.get("is_unique"),
-            "table_id": row.get("table_id"),
-            "table_name": row.get("table_name"),
-            "schema_name": row.get("schema_name"),
-        }
-        # Pass Term synonyms only — omit Term name so we re-embed just this attr row.
-        term_ctx = {"synonyms": row.get("term_synonyms") or []}
-        embedder.embed_term(term_ctx, [attr])
+    attr = {
+        "id": row["id"],
+        "name": row["name"],
+        "column_description": row.get("column_description"),
+        "family_prefix": row.get("family_prefix"),
+        "term_name": row.get("term_name"),
+        "source_column": row.get("source_column"),
+        "sample_values": row.get("sample_values"),
+        "is_unique": row.get("is_unique"),
+        "table_id": row.get("table_id"),
+        "table_name": row.get("table_name"),
+        "schema_name": row.get("schema_name"),
+    }
+    # Pass Term synonyms only — omit Term name so we re-embed just this attr row.
+    term_ctx = {"synonyms": row.get("term_synonyms") or []}
+    database_name = row.get("database_name") or ""
+    graph_binding.after_commit(
+        lambda: _reembed_column_attribute(database_name, term_ctx, attr)
+    )
 
     return row
+
+
+def _reembed_column_attribute(
+    database_name: str, term_ctx: dict[str, Any], attr: dict[str, Any]
+) -> None:
+    embedder = build_semantic_embedder(database_name, reset=False)
+    if embedder is not None:
+        embedder.vdb.delete_by_id(attr["id"])
+        embedder.embed_term(term_ctx, [attr])
 
 
 def refresh_term_embeddings(term_id: str, *, refresh_dependent_attrs: bool) -> None:

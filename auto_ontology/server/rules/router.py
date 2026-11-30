@@ -35,7 +35,7 @@ from pydantic import BaseModel, Field
 from auto_ontology.dal import rules as rules_dal
 from auto_ontology.dal import tags as tags_dal
 from auto_ontology.dal.search import search_tokens
-from auto_ontology.dal.session import write_transaction
+from auto_ontology.server import graph_binding
 from auto_ontology.server.identity import resolve_internal_user
 from auto_ontology.server.pagination import LIMIT_QUERY, SKIP_QUERY
 from auto_ontology.server.responses import IdResponse, RulePageResponse, RuleResponse
@@ -351,7 +351,7 @@ def create_rule(request: Request, body: RuleCreate) -> dict:
         filters=filters,
     )
 
-    with write_transaction():
+    with graph_binding.transaction():
         try:
             rule_id = rules_dal.create_rule(
                 name=name,

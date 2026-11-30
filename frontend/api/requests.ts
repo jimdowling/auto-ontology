@@ -2,7 +2,7 @@
 // All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-import axios, { AxiosError, AxiosResponse } from 'axios';
+import axios, { AxiosError, AxiosHeaders, AxiosResponse } from 'axios';
 import { ApiError, PageParams, ResponseWithError } from './types';
 
 // Query params accepted by `requests.get`. Numbers/booleans are serialised by
@@ -36,12 +36,42 @@ const extractServerMessage = (data: unknown): string | undefined => {
 	return typeof detail === 'string' ? detail : undefined;
 };
 
-const errorHandler = (err: AxiosError): ApiError => {
+/** HTTP 423: a job holds the ontology's write lease, and edits wait for it. */
+export const LOCKED = 423;
+
+/** Seconds a `Retry-After` value asks for: a number of seconds, or an HTTP date. */
+export const retryAfterSeconds = (value: unknown, now: number = Date.now()): number | undefined => {
+	if (typeof value !== 'string' || value.trim() === '') return undefined;
+	const seconds = Number(value);
+	if (Number.isFinite(seconds)) return Math.max(Math.ceil(seconds), 0);
+	const at = Date.parse(value);
+	return Number.isNaN(at) ? undefined : Math.max(Math.ceil((at - now) / 1000), 0);
+};
+
+/** What an edit refused with 423 tells the person. */
+export const lockedMessage = (retryAfter?: number): string =>
+	retryAfter == null
+		? 'The ontology is being updated by a job; try again shortly.'
+		: `The ontology is being updated by a job; try again in ${retryAfter} s.`;
+
+const header = (headers: unknown, name: string): unknown =>
+	headers instanceof AxiosHeaders
+		? headers.get(name)
+		: (headers as Record<string, unknown> | undefined)?.[name];
+
+const toApiError = (err: AxiosError, serverMessage: string | undefined): ApiError => {
+	const status = err.response?.status;
+	const retryAfter = retryAfterSeconds(header(err.response?.headers, 'retry-after'));
 	return {
-		message: (err.response != null && extractServerMessage(err.response.data)) || err.message,
+		message: status === LOCKED ? lockedMessage(retryAfter) : serverMessage || err.message,
 		error: true,
+		status,
+		retryAfter,
 	};
 };
+
+export const errorHandler = (err: AxiosError): ApiError =>
+	toApiError(err, err.response != null ? extractServerMessage(err.response.data) : undefined);
 
 const errorHandlerBlob = async (err: AxiosError): Promise<ApiError> => {
 	const data = err.response?.data;
@@ -55,7 +85,7 @@ const errorHandlerBlob = async (err: AxiosError): Promise<ApiError> => {
 	} else {
 		message = extractServerMessage(data);
 	}
-	return { message: message || err.message, error: true };
+	return toApiError(err, message);
 };
 
 const normalizeQueryParams = (params: QueryParams): QueryParams => {

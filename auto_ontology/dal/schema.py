@@ -1859,6 +1859,19 @@ ontology_checkpoint = _table(
     UniqueConstraint("store", "generation", name="uq_ontology_checkpoint_generation"),
 )
 
+# The description a model suggested for a SQL attribute, cached for the
+# attribute's input fingerprint (plan D14): reading a suggestion writes no
+# graph, and a suggestion for an input that has changed since is never
+# served. One row per attribute; no foreign key, since the attribute is a
+# graph node.
+sql_attribute_suggestion = _table(
+    "sql_attribute_suggestion",
+    Column("attribute_id", ID, primary_key=True),
+    Column("fingerprint", String(64), nullable=False),
+    Column("suggestion", Text, nullable=False),
+    Column("created", UTCDateTime, nullable=False, server_default=_NOW),
+)
+
 # The source of truth for which migration steps have landed; see
 # auto_ontology.dal.migrations.
 schema_version = _table(

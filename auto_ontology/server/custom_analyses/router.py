@@ -31,6 +31,7 @@ from auto_ontology.dal.custom_analyses import (
     set_suggestion_state,
 )
 from auto_ontology.dal.types import utcnow
+from auto_ontology.server import graph_binding
 from auto_ontology.server.authz import current_caller
 from auto_ontology.server.chat.sources import build_sources, current_generation
 from auto_ontology.server.models import SourceSemanticQuery
@@ -87,12 +88,27 @@ def _unembed(analysis_id: str) -> None:
     get_semantic_vdb().delete_by_id(analysis_id)
 
 
+def _update_vector(row: dict[str, Any], state: str) -> None:
+    try:
+        if state == s.ANALYSIS_STATE_CERTIFIED:
+            _embed(row)
+        else:
+            _unembed(row["id"])
+    except Exception:
+        # The decision stands without its vector: chat only loses the example.
+        logger.exception("Could not update the vector of analysis %s", row["id"])
+
+
 def _decide(analysis_id: str, state: str, request: Request) -> dict[str, Any]:
-    row = set_suggestion_state(analysis_id, state)
-    if row is None:
-        raise HTTPException(
-            status_code=404, detail=f"No suggested analysis {analysis_id!r}"
-        )
+    # A write of its own rather than the request's: the response says whether
+    # the compile job started, which only a start after the acceptance knows.
+    with graph_binding.writing(request):
+        row = set_suggestion_state(analysis_id, state)
+        if row is None:
+            raise HTTPException(
+                status_code=404, detail=f"No suggested analysis {analysis_id!r}"
+            )
+        graph_binding.after_commit(lambda: _update_vector(row, state))
     # The table has no column for who decided; the log is the record until
     # the graph store carries it (D29).
     logger.info(
@@ -101,14 +117,6 @@ def _decide(analysis_id: str, state: str, request: Request) -> dict[str, Any]:
         state,
         current_caller(request).username,
     )
-    try:
-        if state == s.ANALYSIS_STATE_CERTIFIED:
-            _embed(row)
-        else:
-            _unembed(analysis_id)
-    except Exception:
-        # The decision stands without its vector: chat only loses the example.
-        logger.exception("Could not update the vector of analysis %s", analysis_id)
     return {"data": {"analysis": row, "publication": republish()}}
 
 

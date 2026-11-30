@@ -39,8 +39,10 @@ of a page it is no longer showing anybody.
 from __future__ import annotations
 
 import logging
+from contextlib import AbstractContextManager, nullcontext
 from typing import Any, Callable
 
+from auto_ontology._dal_switch import graph_mode
 from auto_ontology.dal import rules as rules_dal
 from auto_ontology.dal import tags as tags_dal
 from auto_ontology.dal.tags import (
@@ -50,7 +52,7 @@ from auto_ontology.dal.tags import (
     TARGET_TABLE,
     TARGET_TERM,
 )
-from auto_ontology.ingestion_service.pii import run_pii_withholding
+from auto_ontology.ingestion_service.pii import withhold_pii_in_request
 from auto_ontology.semantic.constants import (
     LABEL_COLUMN_ATTRIBUTE,
     LABEL_SQL_ATTRIBUTE,
@@ -58,6 +60,7 @@ from auto_ontology.semantic.constants import (
 )
 from auto_ontology.catalog.constants import Labels
 from auto_ontology.server.search import service as search_service
+from auto_ontology.store.context import graph_transaction
 
 logger = logging.getLogger(__name__)
 
@@ -177,12 +180,15 @@ def withhold_pii_of_targets(targets: list[tuple[str, str]]) -> None:
 
     Call after the transaction :func:`label_targets` ran in has committed,
     never inside it: re-embedding calls the embedding endpoint, which must not
-    hold that transaction open. Columns the rule did not tag ``PII`` are left
-    alone -- the withholding reads the labels, not the rule.
+    hold that transaction open. On the graph the request is one write, and
+    the re-embedding waits for its acceptance
+    (:func:`~auto_ontology.ingestion_service.pii.withhold_pii_in_request`).
+    Columns the rule did not tag ``PII`` are left alone -- the withholding
+    reads the labels, not the rule.
     """
     column_ids = [item_id for kind, item_id in targets if kind == TARGET_COLUMN]
     if column_ids:
-        run_pii_withholding("rules", column_ids)
+        withhold_pii_in_request("rules", column_ids)
 
 
 def _taggable_ids(matched: dict[str, set[str]]) -> dict[str, set[str]]:
@@ -370,6 +376,15 @@ def _apply_one(rule: dict[str, Any], targets: dict[str, set[str]]) -> int:
     )
 
 
+def _one_rule() -> AbstractContextManager[None]:
+    """One rule's phase as a transaction of its own on the graph, so that a
+    statement that fails rolls back that rule's phase alone, which then
+    leaves the job's candidate good for the next: relate lets a transaction
+    whose statement failed do nothing but roll back. On RonDB each write
+    commits by itself, as before."""
+    return graph_transaction() if graph_mode() else nullcontext()
+
+
 def _run_phase(
     replayed: _Replayed,
     phase: Callable[[dict[str, Any], dict[str, set[str]]], int],
@@ -386,7 +401,8 @@ def _run_phase(
     changed: dict[str, int] = {}
     for rule, targets in replayed:
         try:
-            changed[rule["id"]] = phase(rule, targets)
+            with _one_rule():
+                changed[rule["id"]] = phase(rule, targets)
         except Exception:
             failed.add(rule["id"])
             logger.exception("Rule %s could not %s its labels", rule["name"], name)

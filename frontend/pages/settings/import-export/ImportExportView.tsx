@@ -18,7 +18,7 @@ import { ModelFormat } from '@/enums/modelInterchange';
 import { ToastVariant } from '@/enums/toast';
 import { useSmoothProgress } from '@/lib/useSmoothProgress';
 import type { Database } from '@/types/datasources';
-import type { ImportEntityCounts, ImportSummary } from '@/types/modelInterchange';
+import type { ImportEntityCounts, ImportJobSummary, ImportSummary } from '@/types/modelInterchange';
 
 const FORMAT_LABEL: Record<ModelFormat, string> = {
 	[ModelFormat.AUTO_ONTOLOGY]: 'Native Ontology',
@@ -86,7 +86,9 @@ export const ImportExportView = () => {
 	const [confirmImportOpen, setConfirmImportOpen] = useState(false);
 	const [importing, setImporting] = useState(false);
 	const [importError, setImportError] = useState<string | null>(null);
-	const [importSummary, setImportSummary] = useState<ImportSummary | null>(null);
+	const [importSummary, setImportSummary] = useState<ImportSummary | ImportJobSummary | null>(
+		null,
+	);
 
 	useEffect(() => {
 		let active = true;
@@ -406,12 +408,21 @@ export const ImportExportView = () => {
 						</p>
 						<ul className="mt-1.5 space-y-0.5">
 							<li>Read as {FORMAT_LABEL[importSummary.format]}</li>
-							{createdCountEntries(importSummary.created).map(([key, value]) => (
-								<li key={key}>
-									Created {value} {key.replace(/_/g, ' ')}
+							{'job' in importSummary ? (
+								<li>
+									Too large to import here: the import job imports its{' '}
+									{importSummary.objects} objects and embeds them, from{' '}
+									{importSummary.file}.
 								</li>
-							))}
-							{importSummary.embeddings ? (
+							) : null}
+							{'created' in importSummary
+								? createdCountEntries(importSummary.created).map(([key, value]) => (
+										<li key={key}>
+											Created {value} {key.replace(/_/g, ' ')}
+										</li>
+									))
+								: null}
+							{'embeddings' in importSummary && importSummary.embeddings ? (
 								<li>
 									{importSummary.embeddings.skipped
 										? 'Embeddings skipped (embed API key not configured).'

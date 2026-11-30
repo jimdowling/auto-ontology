@@ -29,6 +29,7 @@ from auto_ontology.dal.terms import (
     fetch_column_attribute_embedding_contexts_by_column_id,
 )
 from auto_ontology.semantic.embed import build_semantic_embedder
+from auto_ontology.server import graph_binding
 from auto_ontology.utils.catalog_reembed import (
     refresh_catalog_embeddings as _refresh_vdb_embeddings,
 )
@@ -56,7 +57,9 @@ def update_node_properties(
 
     Returns ``{id, ...updated_fields}``. When the patch touches fields that
     feed retrieval text (``Table``/``Column`` description or column
-    ``sample_values``), stale pgvector rows are deleted and re-appended.
+    ``sample_values``), stale pgvector rows are deleted and re-appended once
+    the write is accepted
+    (:func:`~auto_ontology.server.graph_binding.after_commit`).
 
     Raises ``ValueError`` when the patch would put sample values on a column
     whose declared SQL type cannot hold hand-written text; both routes that
@@ -86,21 +89,25 @@ def update_node_properties(
         properties=properties,
     )
     if reembed_ids:
-        _refresh_vdb_embeddings(reembed_ids)
+        graph_binding.after_commit(lambda: _refresh_vdb_embeddings(reembed_ids))
 
     if patched["label"] == Labels.COLUMN and (
         "sample_values" in properties or "description" in properties
     ):
-        try:
-            _refresh_semantic_column_attribute_embeddings(node_id)
-        except Exception:
-            logger.warning(
-                "Failed to refresh semantic ColumnAttribute embeddings for column %r",
-                node_id,
-                exc_info=True,
-            )
+        graph_binding.after_commit(lambda: _refresh_attribute_vectors(node_id))
 
     return result
+
+
+def _refresh_attribute_vectors(column_id: str) -> None:
+    try:
+        _refresh_semantic_column_attribute_embeddings(column_id)
+    except Exception:
+        logger.warning(
+            "Failed to refresh semantic ColumnAttribute embeddings for column %r",
+            column_id,
+            exc_info=True,
+        )
 
 
 def _reject_uneditable_sample_values(node_id: str) -> None:

@@ -12,10 +12,12 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Response
+from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 
 from auto_ontology.connectors import sources
+from auto_ontology.connectors.registry import invalidate_connectors_cache
+from auto_ontology.server import graph_binding
 from auto_ontology.server.ingestion import proxy
 
 router = APIRouter()
@@ -34,21 +36,31 @@ def list_sources() -> list[dict[str, Any]]:
 
 
 @router.post("/sources", status_code=201)
-def add_source(body: SourceBody) -> dict[str, Any]:
+def add_source(request: Request, body: SourceBody) -> dict[str, Any]:
     """Add a data source, or change its filters, and start ingesting it.
 
     Returns 422 when the data source is unsupported, uses per-user credentials,
     or reads a database another source already reads, and 502 when it cannot
     be reached.
     """
+    # The connection is made before the write: the lease is not held while a
+    # source that does not answer is waited for.
     try:
-        source = sources.add_source(body.name, body.schemas, body.table_regex)
+        database_name = sources.probe_source(body.name, body.schemas, body.table_regex)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(
             status_code=502, detail=f"Could not connect to {body.name!r}: {exc}"
         ) from exc
+    with graph_binding.writing(request):
+        try:
+            source = sources.store_source(
+                body.name, body.schemas, body.table_regex, database_name
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        graph_binding.after_commit(invalidate_connectors_cache)
     proxy.trigger_ingest({"data_source": source["name"]})
     return source
 
@@ -59,5 +71,6 @@ def remove_source(name: str) -> Response:
     database_name = sources.remove_source(name)
     if database_name is None:
         raise HTTPException(status_code=404, detail="Source not found")
-    proxy.trigger_reset(database_name)
+    graph_binding.after_commit(invalidate_connectors_cache)
+    graph_binding.after_commit(lambda: proxy.trigger_reset(database_name))
     return Response(status_code=204)

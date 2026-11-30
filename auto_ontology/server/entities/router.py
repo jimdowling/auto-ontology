@@ -24,6 +24,7 @@ from auto_ontology.dal import schema as s
 from auto_ontology.dal.datasources import fetch_parent_table_id_for_column
 from auto_ontology.entities.aliases import AliasStore, EntityType
 from auto_ontology.entities.errors import CertifiedForAnotherTerm
+from auto_ontology.server import graph_binding
 from auto_ontology.server.authz import current_caller
 from auto_ontology.server.entities import service
 from auto_ontology.server.owners import enforce_edit_of
@@ -181,7 +182,8 @@ def propose_entity_column(request: Request, term_id: str, body: ColumnProposal) 
 def certify_entity_column(request: Request, term_id: str, column_id: str) -> dict:
     """Certify, as the caller, that a column names entities of a Term.
 
-    The next entity resolution run resolves its values; a link nobody
+    Once the certification is stored the resolve job is started, unless a
+    run is already queued or running, and resolves its values; a link nobody
     proposed is created certified. 404 when no Term or column has the id;
     409 when the column is certified for another Term.
     """
@@ -191,7 +193,18 @@ def certify_entity_column(request: Request, term_id: str, column_id: str) -> dic
         links.certify(column_id, term_id, by=current_caller(request).username)
     except CertifiedForAnotherTerm as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
+    graph_binding.after_commit(_start_resolve)
     return {"data": _link(column_id, term_id)}
+
+
+def _start_resolve() -> None:
+    from auto_ontology.hopsworks.jobs import start_pipeline_job
+
+    try:
+        start_pipeline_job("resolve")
+    except Exception:
+        # The certification stands; the next compile resolves its values.
+        logger.exception("Could not start the resolve job")
 
 
 @router.post(

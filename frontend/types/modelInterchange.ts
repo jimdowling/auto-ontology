@@ -41,7 +41,16 @@ export type ImportSummary = {
 	embeddings?: ImportEmbedResult;
 };
 
+/** A document too large to import within a request, handed to the import job (HTTP 202). */
+export type ImportJobSummary = {
+	format: ModelFormat;
+	job: 'started';
+	/** The document's path in the project, which the job reads. */
+	file: string;
+	objects: number;
+};
+
 export type ImportModelResult = {
 	success: boolean;
-	summary: ImportSummary;
+	summary: ImportSummary | ImportJobSummary;
 };

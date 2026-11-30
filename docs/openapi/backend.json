@@ -9463,7 +9463,7 @@
     },
     "/api/model/import": {
       "post": {
-        "description": "Import a native Auto Ontology or Apache Ossie model YAML file or raw YAML body.",
+        "description": "Import a native Auto Ontology or Apache Ossie model YAML file or raw YAML body.\n\nOn the graph store the import is all or nothing, and a document too\nlarge to import within a request is handed to the import job instead,\nwhich imports and embeds it: 202, with ``job``, ``file``, ``objects`` and\n``format`` in the summary; 409 when an import job is already queued or\nrunning.",
         "operationId": "import_model_api_model_import_post",
         "parameters": [
           {
@@ -9506,6 +9506,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ModelImportResponse"
+                }
+              }
+            },
+            "description": "The document is too large to import within a request: the import job imports it, and the summary names the job's file"
           },
           "422": {
             "content": {
@@ -10244,7 +10254,7 @@
     },
     "/api/semantic-compilation/reset": {
       "post": {
-        "description": "Start the reset job for the semantic layer.\n\nThe job deletes the semantic rows and vectors and compiles them again, so\nthe layer is rebuilt without waiting for the next scheduled run. With\n``database_name`` only that database's layer is deleted; without it, every\ndatabase's.",
+        "description": "Start the reset job for the semantic layer.\n\nThe job deletes the semantic rows and vectors and compiles them again, so\nthe layer is rebuilt without waiting for the next scheduled run. With\n``database_name`` only that database's layer is deleted; without it, every\ndatabase's. On the graph store, 409 when a reset run is already queued or\nrunning, which would not start this one, and 502 when the job cannot be\nstarted.",
         "operationId": "reset_api_semantic_compilation_reset_post",
         "parameters": [
           {
@@ -10735,7 +10745,7 @@
     },
     "/api/sql-attributes/{attr_id}/description-suggestion": {
       "get": {
-        "description": "LLM-generated (or cached) description suggestion for a SqlAttribute.\n\nReturns 404 when no SqlAttribute with that id exists. ``data`` is\n``null`` when a suggestion could not be produced (e.g. the LLM call\nfailed) \u2014 that is not treated as an error. Returns 403 when the caller\nmay not edit this attribute. A suggestion is cached on the attribute,\nso the same edit check as a save applies.",
+        "description": "LLM-generated (or cached) description suggestion for a SqlAttribute.\n\nReturns 404 when no SqlAttribute with that id exists. ``data`` is\n``null`` when a suggestion could not be produced (e.g. the LLM call\nfailed) \u2014 that is not treated as an error. Returns 403 when the caller\nmay not edit this attribute. A suggestion is cached for the attribute,\nso the same edit check as a save applies.",
         "operationId": "get_sql_attribute_description_suggestion_api_sql_attributes__attr_id__description_suggestion_get",
         "parameters": [
           {
@@ -11906,7 +11916,7 @@
     },
     "/api/terms/{term_id}/entity-columns/{column_id}/certify": {
       "post": {
-        "description": "Certify, as the caller, that a column names entities of a Term.\n\nThe next entity resolution run resolves its values; a link nobody\nproposed is created certified. 404 when no Term or column has the id;\n409 when the column is certified for another Term.",
+        "description": "Certify, as the caller, that a column names entities of a Term.\n\nOnce the certification is stored the resolve job is started, unless a\nrun is already queued or running, and resolves its values; a link nobody\nproposed is created certified. 404 when no Term or column has the id;\n409 when the column is certified for another Term.",
         "operationId": "certify_entity_column_api_terms__term_id__entity_columns__column_id__certify_post",
         "parameters": [
           {

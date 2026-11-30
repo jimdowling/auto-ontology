@@ -800,6 +800,40 @@ _ANALYSES_STEPS = (
 )
 # endregion
 
+# region reset and interchange
+# ---------------------------------------------------------------------------
+# Reset and model interchange group: no label of its own. A reset deletes
+# other groups' nodes through their OWNED entries; an import writes them.
+#
+# The lookups below are this group's, on other groups' labels: an import
+# matches its YAML ids against ``imported_id`` as well as ``id`` (two indexed
+# lookups, since an OR across them is planned as a scan), as RonDB's
+# ix_<table>_imported_id did; the analyses group indexes its two. A reset and
+# a replacing import find a database's ColumnAttributes by ``table_id``, a
+# plain property and not a relationship.
+# ---------------------------------------------------------------------------
+
+_INTERCHANGE_STEPS = (
+    Step(
+        "interchange-1",
+        (
+            *(
+                _index(f"{name}_imported_id", label, "imported_id")
+                for name, label in (
+                    ("database", DATABASE),
+                    ("schema", SCHEMA),
+                    ("table", TABLE),
+                    ("column", COLUMN),
+                    ("term", TERM),
+                    ("column_attribute", COLUMN_ATTRIBUTE),
+                )
+            ),
+            _index("column_attribute_table_id", COLUMN_ATTRIBUTE, "table_id"),
+        ),
+    ),
+)
+# endregion
+
 # ---------------------------------------------------------------------------
 # All groups
 # ---------------------------------------------------------------------------
@@ -843,6 +877,7 @@ STEPS: tuple[Step, ...] = (
     *_GOVERNANCE_STEPS,
     *_TERMS_STEPS,
     *_ANALYSES_STEPS,
+    *_INTERCHANGE_STEPS,
 )
 
 

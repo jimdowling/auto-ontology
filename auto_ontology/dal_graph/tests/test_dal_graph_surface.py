@@ -9,7 +9,9 @@ counterpart, each with the same parameters: names, kinds and defaults. Type
 hints are left out of the comparison, since the relate side has them where
 the SQL side does not. A module whose SQL-typed functions have no counterpart
 (zone scoping, zones, owners, search) has a subset of its counterpart's, each
-the same.
+the same; one that splits a function for its callers (the reset's graph and
+vector halves) has its counterpart's and the additions listed in
+:data:`ADDED`.
 """
 
 from __future__ import annotations
@@ -42,6 +44,20 @@ PORTED = {
     "custom_analyses": "auto_ontology.dal.custom_analyses",
     "pql_analyses": "auto_ontology.dal.pql_analyses",
     "tags": "auto_ontology.dal.tags",
+    "model_interchange": "auto_ontology.dal.model_interchange",
+    "reset": "auto_ontology.dal.reset",
+}
+#: Public functions a ported module adds to its counterpart's surface. The
+#: reset's graph and vector halves, apart so a job can publish between them.
+ADDED = {
+    "reset": {
+        "delete_all_graph",
+        "delete_all_vectors",
+        "delete_data_graph",
+        "delete_data_vectors",
+        "delete_semantic_graph",
+        "delete_semantic_vectors",
+    },
 }
 PARTIAL = {
     "users": "auto_ontology.dal.users",
@@ -79,6 +95,9 @@ def _surface(module: str) -> dict[str, Any]:
 def test_a_ported_module_has_its_counterparts_surface(module: str) -> None:
     ported = _surface(f"auto_ontology.dal_graph.{module}")
     original = _surface(PORTED[module])
+    added = ADDED.get(module, set())
+    assert added <= set(ported)
+    ported = {name: found for name, found in ported.items() if name not in added}
     assert sorted(ported) == sorted(original)
     changed = {
         name: (original[name], ported[name])

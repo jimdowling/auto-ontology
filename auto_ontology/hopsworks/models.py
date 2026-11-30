@@ -23,7 +23,12 @@ LLM roles and the embedding model. ``llm`` is the strong role (``REASONING``),
   ``LLM_MODEL``/``LLM_API_KEY`` for the strong role, ``LLM_FAST_URL``/
   ``LLM_FAST_MODEL``/``LLM_FAST_API_KEY`` for the cheap one, each falling back
   to the strong role's when that is external too, and ``EMBEDDING_URL``/...
-  for the embedding model.
+  for the embedding model;
+* deployment, for the embedding model only: a Python predictor deployment of
+  the project on CPU, which answers KServe ``:predict`` rather than the
+  OpenAI API, so ``EMBED_DEPLOYMENT`` names it and
+  :func:`auto_ontology.utils.embedding.embed_texts` calls its ``predict``
+  through the Hopsworks SDK, which authenticates.
 
 The serving token is the execution's own API key (``SERVING_API_KEY``), which
 Hopsworks mints without an expiry and deletes when the execution ends, so a
@@ -160,11 +165,34 @@ def _local(config: ModelConfig, name: str) -> Resolved:
     return endpoint, token, config.deployment, {"Authorization": f"ApiKey {token}"}
 
 
+def _embedding_deployment(config: ModelConfig) -> Resolved:
+    """The project's Python deployment ``config`` names: its inference URL,
+    which is only logged, no key, and the model that ``ontology.yaml`` says it
+    serves, which names the vectors store's space."""
+    from auto_ontology.hopsworks.client import login
+
+    deployment = login().get_model_serving().get_deployment(config.deployment)
+    if deployment is None:
+        raise ModelConfigError(
+            f"embedding deployment {config.deployment!r} does not exist in this project"
+        )
+    if deployment.model_server != "PYTHON":
+        raise ModelConfigError(
+            f"embedding deployment {config.deployment!r} is served by "
+            f"{deployment.model_server}, not a Python predictor; set "
+            "embedding.mode to local for a vLLM deployment"
+        )
+    endpoint = deployment.get_inference_url() or config.deployment
+    return endpoint, "", config.model or config.deployment, {}
+
+
 def _resolve(config: ModelConfig, name: str, prefix: str, gateway: Gateway) -> Resolved:
     if config.mode == "local":
         return _local(config, name)
     if config.mode == "gateway":
         return _on_gateway(gateway, config.model)
+    if config.mode == "deployment":
+        return _embedding_deployment(config)
     endpoint = _env(f"{prefix}_URL")
     model = _env(f"{prefix}_MODEL") or config.model
     if not endpoint or not model:
@@ -215,8 +243,9 @@ def configure(config: OntologyConfig) -> dict[str, Any]:
     model of ``llm``, ``llm_fast`` and ``embedding``, never a key.
 
     Raises :class:`ModelConfigError` when a configured deployment is missing,
-    an external endpoint is not set, or the project's LLM gateway does not
-    serve a model set to gateway.
+    an embedding deployment is not a Python predictor, an external endpoint is
+    not set, or the project's LLM gateway does not serve a model set to
+    gateway.
     """
     fast = config.llm_fast or config.llm
     on_gateway = {
@@ -253,8 +282,16 @@ def configure(config: OntologyConfig) -> dict[str, Any]:
         os.environ["NON_REASONING_THINKING"] = "false"
     else:
         os.environ.pop("NON_REASONING_THINKING", None)
+    on_deployment = config.embedding.mode == "deployment"
+    if on_deployment:
+        os.environ["EMBED_DEPLOYMENT"] = config.embedding.deployment
+    else:
+        os.environ.pop("EMBED_DEPLOYMENT", None)
+    # The deployment's predictor writes the prefix from the input type itself.
     os.environ["EMBED_TEXT_PREFIX"] = (
-        "true" if config.embedding.request == "v1-prefix" else "false"
+        "true"
+        if config.embedding.request == "v1-prefix" and not on_deployment
+        else "false"
     )
     # Every request asks for the size the vectors store holds (plan D17).
     os.environ["EMBED_DIMENSIONS"] = str(config.embedding.dimension)

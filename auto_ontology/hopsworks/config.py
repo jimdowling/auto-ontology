@@ -132,14 +132,29 @@ def store_root() -> Path:
     return system_directory() / "relate" / "graph"
 
 
-def _mode(block: dict[str, Any], key: str) -> str:
+_LLM_MODES = ("gateway", "external", "local")
+#: ``deployment`` is a Python predictor deployment of the project, which
+#: answers KServe ``:predict`` rather than the OpenAI API.
+_EMBEDDING_MODES = (*_LLM_MODES, "deployment")
+
+
+def _mode(block: dict[str, Any], key: str, modes: tuple[str, ...] = _LLM_MODES) -> str:
     mode = block["mode"]
-    if mode not in ("gateway", "external", "local"):
+    if mode not in modes:
         raise ConfigError(
-            f"{key}.mode must be gateway, external or local, not {mode!r}"
+            f"{key}.mode must be {', '.join(modes[:-1])} or {modes[-1]}, not {mode!r}"
         )
     if mode == "gateway" and not block.get("model"):
         raise ConfigError(f"{key}.model must name the model in gateway mode")
+    if mode == "deployment" and not block.get("deployment"):
+        raise ConfigError(
+            f"{key}.deployment must name the deployment in deployment mode"
+        )
+    if mode == "deployment" and not block.get("dimension"):
+        raise ConfigError(
+            f"{key}.dimension must be the size of the deployment's vectors in "
+            "deployment mode"
+        )
     return mode
 
 
@@ -166,7 +181,7 @@ def parse(document: dict[str, Any]) -> OntologyConfig:
         # after.
         groups = document.get("feature_groups") or {}
         embedding = document["embedding"]
-        embedding_mode = _mode(embedding, "embedding")
+        embedding_mode = _mode(embedding, "embedding", _EMBEDDING_MODES)
         llm = _model(document, "llm")
         llm_fast = (
             _model(document, "llm_fast")

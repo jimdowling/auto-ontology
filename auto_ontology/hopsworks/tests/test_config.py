@@ -84,6 +84,26 @@ def test_every_model_can_be_on_the_llm_gateway() -> None:
     assert (config.embedding.mode, config.embedding.dimension) == ("gateway", 1024)
 
 
+def test_embeddings_can_come_from_a_cpu_deployment() -> None:
+    config = parse(
+        {
+            **copy.deepcopy(DOCUMENT),
+            "embedding": {
+                "mode": "deployment",
+                "deployment": "e5baseembed",
+                "model": "intfloat/multilingual-e5-base",
+                "dimension": 768,
+            },
+        }
+    )
+
+    assert (config.embedding.mode, config.embedding.deployment) == (
+        "deployment",
+        "e5baseembed",
+    )
+    assert config.embedding.dimension == 768
+
+
 def test_without_feature_groups_the_stem_is_the_slug() -> None:
     document = copy.deepcopy(DOCUMENT)
     del document["feature_groups"]
@@ -116,6 +136,22 @@ def test_tables_are_mounted_and_described_only_when_the_build_said_so() -> None:
         (
             lambda d: d["embedding"].update(mode="gateway", model=None),
             "embedding.model must name the model",
+        ),
+        (
+            lambda d: d["llm"].update(mode="deployment"),
+            "llm.mode must be gateway, external or local, not 'deployment'",
+        ),
+        (
+            lambda d: d["embedding"].update(mode="deployment", deployment=None),
+            "embedding.deployment must name the deployment",
+        ),
+        (
+            lambda d: d["embedding"].update(mode="deployment", dimension=None),
+            "embedding.dimension must be the size",
+        ),
+        (
+            lambda d: d["embedding"].update(mode="vllm"),
+            "embedding.mode must be gateway, external, local or deployment",
         ),
         (lambda d: d["embedding"].update(request="v3"), "embedding.request"),
         (lambda d: d.pop("embedding"), "embedding"),

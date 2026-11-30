@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -435,6 +436,89 @@ def test_a_model_the_project_is_not_granted_is_refused(
     assert "Cluster settings, LLM Providers" in message
     assert "granted now: openai/gpt-5.4, openai/gpt-5.4-mini" in message
     assert serving.looked_up == ["nemotronembed"]
+
+
+class _Deployment:
+    def __init__(self, model_server: str) -> None:
+        self.model_server = model_server
+
+    def get_inference_url(self) -> str:
+        return (
+            "https://istio.example/v1/sales/e5baseembed/v1/models/e5baseembed:predict"
+        )
+
+
+def _embedding_deployment(
+    monkeypatch: pytest.MonkeyPatch, deployment: _Deployment | None
+) -> None:
+    serving = SimpleNamespace(
+        get_deployment=lambda name: deployment if name == "e5baseembed" else None
+    )
+    project = SimpleNamespace(get_model_serving=lambda: serving)
+    monkeypatch.setattr(hopsworks_client, "login", lambda: project)
+
+
+def _on_cpu() -> OntologyConfig:
+    return OntologyConfig(
+        name="sales-ontology",
+        app="sales-ontology",
+        feature_store=None,
+        embedding=EmbeddingConfig(
+            mode="deployment",
+            deployment="e5baseembed",
+            model="intfloat/multilingual-e5-base",
+            dimension=768,
+        ),
+        llm=ModelConfig(mode="external"),
+    )
+
+
+def test_embeddings_from_a_cpu_deployment(monkeypatch: pytest.MonkeyPatch) -> None:
+    _embedding_deployment(monkeypatch, _Deployment("PYTHON"))
+
+    chosen = models.configure(_on_cpu())
+
+    env = models.os.environ
+    assert env["EMBED_DEPLOYMENT"] == "e5baseembed"
+    # The model names the vectors store's space; the predictor writes the
+    # e5 prefix, so the text goes without one.
+    assert env["EMBED_MODEL"] == "intfloat/multilingual-e5-base"
+    assert env["EMBED_TEXT_PREFIX"] == "false"
+    assert env["EMBED_DIMENSIONS"] == "768"
+    assert env["EMBED_API_KEY"] == ""
+    assert chosen["embedding"] == {
+        "mode": "deployment",
+        "endpoint": "https://istio.example/v1/sales/e5baseembed/v1/models/e5baseembed:predict",
+        "model": "intfloat/multilingual-e5-base",
+    }
+
+
+def test_another_embedding_mode_names_no_deployment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _embedding_deployment(monkeypatch, _Deployment("PYTHON"))
+    models.configure(_on_cpu())
+
+    models.configure(_config("external", 1024))
+
+    assert "EMBED_DEPLOYMENT" not in models.os.environ
+    assert models.os.environ["EMBED_TEXT_PREFIX"] == "true"
+
+
+@pytest.mark.parametrize(
+    ("deployment", "message"),
+    [
+        (None, "'e5baseembed' does not exist in this project"),
+        (_Deployment("VLLM"), "served by VLLM, not a Python predictor"),
+    ],
+)
+def test_an_embedding_deployment_that_cannot_predict_is_refused(
+    monkeypatch: pytest.MonkeyPatch, deployment: _Deployment | None, message: str
+) -> None:
+    _embedding_deployment(monkeypatch, deployment)
+
+    with pytest.raises(models.ModelConfigError, match=message):
+        models.configure(_on_cpu())
 
 
 def test_a_deployment_of_the_project_is_served_by_the_gateway(

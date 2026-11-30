@@ -70,12 +70,11 @@ from auto_ontology.semantic.visit_enter import (
     probe_ascending_distinct_values,
 )
 from auto_ontology.store.context import carry
-from auto_ontology.utils.embedding import EmbedParams
+from auto_ontology.utils.embedding import get_embed_params
 from auto_ontology.utils.llm_invoke import (
     get_llm_client,
     invoke_with_structured_output,
 )
-from auto_ontology.utils.model_config import resolve
 from auto_ontology.utils.retriever import Retriever
 from auto_ontology.utils.sample_values import (
     parse_sample_values,
@@ -90,9 +89,6 @@ from auto_ontology.vectors import bound as bound_vectors
 
 logger = logging.getLogger(__name__)
 
-_EMBED_ENDPOINT = resolve("EMBED", "ENDPOINT")
-_EMBED_MODEL = resolve("EMBED", "MODEL")
-_NVIDIA_API_KEY = resolve("EMBED", "API_KEY")
 _WORKERS = 2
 _SYSTEM_PROMPT = """\
 You are a database schema expert. You will be given a foreign-key column \
@@ -444,18 +440,12 @@ def _resolve_connector(database_name: str) -> SQLDatabase | None:
 def _build_retriever(database_name: str) -> Retriever | None:
     """A Retriever over the semantic vectors bound with the caller's graph
     (:class:`~auto_ontology.vdb.relate.RelateVDB`), or None when no vectors
-    are bound or the embedding key is absent."""
-    if not _NVIDIA_API_KEY or bound_vectors.bound() is None:
+    are bound or the embedder has neither a key nor a deployment."""
+    params = get_embed_params()
+    if not (params.api_key or params.deployment) or bound_vectors.bound() is None:
         return None
 
-    return Retriever(
-        get_semantic_vdb(database_name=database_name),
-        EmbedParams(
-            model_name=_EMBED_MODEL,
-            embed_invoke_url=_EMBED_ENDPOINT,
-            api_key=_NVIDIA_API_KEY,
-        ),
-    )
+    return Retriever(get_semantic_vdb(database_name=database_name), params)
 
 
 def _build_query_text(col: dict[str, Any]) -> str:

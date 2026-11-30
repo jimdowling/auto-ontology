@@ -4,12 +4,21 @@
 
 """Tests for the prewarmed chat worker's request loop."""
 
+from collections.abc import Callable
+from contextlib import ExitStack
+from pathlib import Path
 from typing import Any
 
+import pytest
 from pytest import MonkeyPatch
 
+from auto_ontology import _dal_switch
+from auto_ontology.server.chat import settings_dal
 from auto_ontology.server.chat import worker as worker_module
 from auto_ontology.server.chat.entity_phase import Outcome
+from auto_ontology.store import context
+from auto_ontology.store.context import GraphNotBoundError, Refusals
+from auto_ontology.store.testing import AppGraph
 
 
 class _FakeQueue:
@@ -51,11 +60,16 @@ def _run_loop(
     phase: _Phase | None = None,
     read_personal: bool = False,
     out_q: "_FakeQueue | None" = None,
+    pinned: "worker_module.Pinned | None" = None,
+    acronyms: Callable[[], list[dict[str, str]]] | None = lambda: [],
+    connectors: Callable[[], list[Any]] | None = None,
 ) -> dict:
     """Drive one ASK through ``_worker_loop`` and return the agent payload it built.
 
     ``connector_batches`` is what successive ``get_connectors()`` calls return, so a
     worker that booted before the store was reachable can be simulated with ``[[], [...]]``.
+    ``connectors`` replaces ``get_connectors`` instead. ``acronyms`` replaces
+    ``fetch_acronyms``; ``None`` keeps it.
     """
     # Importing the agent module builds LLM clients at import time and lets an
     # EnvironmentError escape when no key is configured. Stub the factories before that
@@ -81,16 +95,19 @@ def _run_loop(
         captured.update(payload)
         return iter(())
 
-    monkeypatch.setattr("auto_ontology.connectors.get_connectors", fake_get_connectors)
+    monkeypatch.setattr(
+        "auto_ontology.connectors.get_connectors", connectors or fake_get_connectors
+    )
     monkeypatch.setattr(
         "auto_ontology.utils.get_data_objects_retriever", lambda: "data"
     )
     monkeypatch.setattr(
         "auto_ontology.utils.get_semantic_objects_retriever", lambda: "semantic"
     )
-    monkeypatch.setattr(
-        "auto_ontology.server.chat.settings_dal.fetch_acronyms", lambda: []
-    )
+    if acronyms is not None:
+        monkeypatch.setattr(
+            "auto_ontology.server.chat.settings_dal.fetch_acronyms", acronyms
+        )
     monkeypatch.setattr(
         "auto_ontology.server.chat.settings_dal.fetch_custom_prompts", lambda: ""
     )
@@ -106,7 +123,7 @@ def _run_loop(
     in_q = _FakeQueue(
         [(worker_module._MSG_ASK, ("q", None, None, [], evidence, read_personal))]
     )
-    worker_module._worker_loop(in_q, out_q or _FakeQueue())
+    worker_module._worker_loop(in_q, out_q or _FakeQueue(), pinned)
     return captured
 
 
@@ -193,6 +210,119 @@ def test_a_question_naming_no_entity_gets_no_anchors(monkeypatch: MonkeyPatch) -
     assert "value_anchors" not in payload
 
 
+# --------------------------------------------------------------------------
+# The graph store (AUTO_ONTOLOGY_DAL=graph): run on either leg, since the
+# worker's binding does not depend on which modules the leg aliases.
+# --------------------------------------------------------------------------
+
+
+def test_a_pinned_worker_reads_its_generation_after_a_newer_one_is_served(
+    monkeypatch: MonkeyPatch, app_graph: AppGraph
+) -> None:
+    from auto_ontology.dal_graph import acronyms
+
+    monkeypatch.setenv(_dal_switch.VARIABLE, _dal_switch.GRAPH)
+    # The graph's acronyms on the SQL leg too.
+    monkeypatch.setattr(settings_dal, "settings", acronyms)
+    with app_graph.seed("first"):
+        acronyms.create_acronym("ARR", "annual recurring revenue")
+    with app_graph.service.reading() as first:
+        with app_graph.seed("second"):
+            acronyms.create_acronym("MRR", "monthly recurring revenue")
+        assert app_graph.service.head != first.head
+
+        payload = _run_loop(
+            monkeypatch,
+            connector_batches=[["boot-connector"]],
+            pinned=worker_module.Pinned(str(first.path), first.head.id),
+            acronyms=None,
+        )
+
+    assert payload["acronyms"] == [
+        {"name": "ARR", "description": "annual recurring revenue"}
+    ]
+
+
+class _Refusing:
+    """``context.refusals`` of a process in which ``refuse()`` is a call the
+    graph refused and the code that met it swallowed."""
+
+    def __init__(self) -> None:
+        self.count = 0
+
+    def refusals(self) -> Refusals:
+        return Refusals(unbound=self.count, read_only=0)
+
+    def refuse(self) -> None:
+        self.count += 1
+
+
+def test_a_refusal_swallowed_at_init_fails_the_worker_instead_of_starting_it(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(_dal_switch.VARIABLE, _dal_switch.GRAPH)
+    refusing = _Refusing()
+    monkeypatch.setattr(context, "refusals", refusing.refusals)
+    out_q = _FakeQueue()
+
+    def no_connectors_after_a_refusal() -> list[str]:
+        refusing.refuse()
+        return []
+
+    payload = _run_loop(
+        monkeypatch,
+        connector_batches=[],
+        out_q=out_q,
+        connectors=no_connectors_after_a_refusal,
+    )
+
+    assert payload == {}
+    [(error, message), done] = out_q.puts
+    assert (error, done) == (worker_module._TAG_ERROR, (worker_module._TAG_DONE, None))
+    assert message.startswith("Worker init failed: the chat worker's graph refused 1")
+
+
+def test_a_refusal_swallowed_in_a_question_fails_it_instead_of_answering(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(_dal_switch.VARIABLE, _dal_switch.GRAPH)
+    refusing = _Refusing()
+    monkeypatch.setattr(context, "refusals", refusing.refusals)
+    out_q = _FakeQueue()
+
+    def no_acronyms_after_a_refusal() -> list[dict[str, str]]:
+        refusing.refuse()
+        return []
+
+    _run_loop(
+        monkeypatch,
+        connector_batches=[["boot-connector"]],
+        out_q=out_q,
+        acronyms=no_acronyms_after_a_refusal,
+    )
+
+    tags = [put[0] for put in out_q.puts]
+    assert tags == [
+        worker_module._TAG_READY,
+        worker_module._TAG_EVENT,
+        worker_module._TAG_ERROR,
+        worker_module._TAG_DONE,
+    ]
+    assert "refused 1 call(s) with no graph bound" in out_q.puts[2][1]
+
+
+def test_acronyms_are_not_taken_as_none_when_no_graph_is_bound(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    def unbound(**_: Any) -> list[dict[str, Any]]:
+        raise GraphNotBoundError("no graph is bound here")
+
+    monkeypatch.setattr(settings_dal.settings, "list_acronyms", unbound)
+
+    with pytest.raises(GraphNotBoundError):
+        settings_dal.fetch_acronyms()
+
+
 class _FakeProc:
     """Process stub whose liveness and exit code the test controls."""
 
@@ -241,6 +371,8 @@ def _fake_worker(
     worker._out_q = _FakeOutQueue(out_items)  # type: ignore[assignment]
     worker._in_q = _FakeQueue()  # type: ignore[assignment]
     worker._startup_error = None
+    worker._pin = ExitStack()
+    worker.pinned = None
     return worker
 
 
@@ -331,7 +463,7 @@ def test_acquire_cold_start_fails_fast_when_the_worker_dies(
     monkeypatch.setattr(
         worker_module,
         "PrewarmedWorker",
-        lambda: _fake_worker(_FakeProc(alive=False, exitcode=1)),
+        lambda _service=None: _fake_worker(_FakeProc(alive=False, exitcode=1)),
     )
     pool = worker_module.WarmPool()
 
@@ -346,10 +478,71 @@ def test_standby_that_fails_to_start_is_not_kept(monkeypatch: MonkeyPatch) -> No
     monkeypatch.setattr(
         worker_module,
         "PrewarmedWorker",
-        lambda: _fake_worker(_FakeProc(alive=False, exitcode=1)),
+        lambda _service=None: _fake_worker(_FakeProc(alive=False, exitcode=1)),
     )
     pool = worker_module.WarmPool()
 
     pool._spawn_sync()
 
     assert pool._standby is None
+
+
+class _Unspawned(_PrewarmedWorker):
+    """A worker whose generation is pinned for real, with no subprocess."""
+
+    def _spawn(self, pinned: "worker_module.Pinned | None") -> None:
+        self._proc = _FakeProc(alive=True)  # type: ignore[assignment]
+        self._in_q = _FakeQueue()  # type: ignore[assignment]
+        self._out_q = _FakeOutQueue([(worker_module._TAG_READY, None)])  # type: ignore[assignment]
+
+
+def test_the_pool_hands_out_and_keeps_only_workers_of_the_generation_served(
+    monkeypatch: MonkeyPatch, app_graph: AppGraph
+) -> None:
+    from auto_ontology.dal_graph import acronyms
+    from auto_ontology.store.tests.support import wait_for
+
+    monkeypatch.setattr(worker_module, "PrewarmedWorker", _Unspawned)
+    monkeypatch.setattr(
+        worker_module.WarmPool, "_spawn_async", lambda self: self._spawn_sync()
+    )
+    service = app_graph.service
+    pool = worker_module.WarmPool(service)
+    try:
+        first = service.head
+        assert pool._standby is not None
+        assert pool._standby.generation == first.id
+
+        in_flight = pool.acquire()
+        assert in_flight.generation == first.id
+        with app_graph.seed("second"):
+            acronyms.create_acronym("MRR", "monthly recurring revenue")
+        second = service.head
+        # The new generation's standby, spawned on a thread of the pool's.
+        wait_for(lambda: pool._standby is not None)
+        assert pool._standby.generation == second.id
+
+        # The generation the chat in flight reads stays while it does.
+        assert in_flight.pinned is not None
+        first_directory = Path(in_flight.pinned.path)
+        assert first_directory.name == first.id
+        assert first_directory.is_dir()
+        pool.return_alive(in_flight)
+        assert not in_flight.is_alive()
+        assert not first_directory.exists()
+        assert pool._standby.generation == second.id
+
+        # A standby whose generation was superseded before the listener
+        # replaced it is never handed out.
+        assert pool._stop_listening is not None
+        pool._stop_listening()
+        stale = pool._standby
+        with app_graph.seed("third"):
+            acronyms.create_acronym("NRR", "net revenue retention")
+        fresh = pool.acquire()
+        assert fresh is not stale
+        assert fresh.generation == service.head.id
+        assert not stale.is_alive()
+        fresh.kill()
+    finally:
+        pool.shutdown()

@@ -839,11 +839,14 @@ class SourceEntityResolution(ApiModel):
 class AnswerSources(ApiModel):
     """Where one answer came from and when.
 
-    ``ontology_generation`` names the published ontology the app read when the
-    question was asked, null when none is published. ``entity_resolutions``
-    are the names in the question resolved to entities before the agent ran;
-    ``entity_resolution_skipped`` says why that lookup, or its part by
-    embedding, did not run, null when it ran or had nothing to look up.
+    ``ontology_generation`` names the ontology the answer was read from: with
+    the ontology in the graph store, the checkpoint id of the accepted
+    generation the answering chat worker read; otherwise the graph checkpoint
+    published when the question was asked; null when none is published.
+    ``entity_resolutions`` are the names in the question resolved to entities
+    before the agent ran; ``entity_resolution_skipped`` says why that lookup,
+    or its part by embedding, did not run, null when it ran or had nothing to
+    look up.
     """
 
     question: str

@@ -39,6 +39,8 @@ def _run_pump(events: list[dict[str, Any]]) -> router._Slot:
     """Drain ``events`` through ``_pump`` and return the slot it filled."""
 
     class _FakeWorker:
+        generation = None
+
         def events(self) -> Iterator[dict[str, Any]]:
             return iter(events)
 

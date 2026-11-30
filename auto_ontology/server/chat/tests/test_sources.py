@@ -15,6 +15,7 @@ from typing import Any, Iterator
 import pytest
 
 from auto_ontology.server.chat import router, sources
+from auto_ontology.store.context import GraphNotBoundError
 from auto_ontology.server.models import (
     AnswerSources,
     SourceModels,
@@ -22,6 +23,8 @@ from auto_ontology.server.models import (
 )
 
 ASKED = datetime(2026, 11, 29, 10, 0, 0, tzinfo=UTC)
+#: Before the pump's fixture replaces it.
+ORIGINAL_DATA_SOURCES = sources.data_sources_by_database
 ANSWERED = datetime(2026, 11, 29, 10, 0, 14, tzinfo=UTC)
 
 ANSWER_SQL = (
@@ -354,6 +357,9 @@ def persisted_fixture(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
 
 def _pump(events: list[dict[str, Any]] | Exception) -> router._Slot:
     class Worker:
+        # In graph mode the record names the worker's generation.
+        generation = "checkpoint-x"
+
         def events(self) -> Iterator[dict[str, Any]]:
             if isinstance(events, Exception):
                 raise events
@@ -451,3 +457,21 @@ def test_a_record_that_cannot_be_built_does_not_cost_the_answer(
     assert result == {"type": "result", "answer": {"response": "Mary"}}
     assert persisted[0]["response"] == "Mary"
     assert persisted[0]["sources"] is None
+
+
+def test_a_record_whose_read_meets_no_graph_ends_the_run_without_its_answer(
+    persisted: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def unbound() -> list[dict[str, Any]]:
+        raise GraphNotBoundError("no graph is bound here")
+
+    monkeypatch.setattr(sources, "data_sources_by_database", ORIGINAL_DATA_SOURCES)
+    monkeypatch.setattr("auto_ontology.dal.connections.list_connections", unbound)
+    slot = _pump([{"type": "result", "answer": {"response": "Mary"}, "sql_runs": []}])
+
+    [error] = slot.buffer
+    assert error == {
+        "type": "error",
+        "message": "Agent stream failed: no graph is bound here",
+    }
+    assert persisted[0]["response"] == error["message"]

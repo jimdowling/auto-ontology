@@ -7,6 +7,7 @@ history, through the app's identity check, against the session's store."""
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import json
@@ -52,6 +53,9 @@ def _signed(username: str) -> dict[str, str]:
 class Worker:
     """A chat worker whose run ran ``ANSWER_SQL`` and answered."""
 
+    # In graph mode the record names the worker's generation.
+    generation = "checkpoint-gen-1"
+
     def submit(self, *_args: Any, **_kwargs: Any) -> None:
         pass
 
@@ -82,6 +86,8 @@ class Worker:
 
 
 class Pool:
+    service = None
+
     def acquire(self) -> Worker:
         return Worker()
 
@@ -177,6 +183,32 @@ def test_the_final_event_and_the_history_carry_the_answers_sources(
         ).status_code
         == 404
     )
+
+
+def test_the_semantic_layer_is_checked_off_the_event_loop(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    where: list[str] = []
+
+    def calculated() -> bool:
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            where.append("thread")
+        else:
+            where.append("event loop")
+        return False
+
+    monkeypatch.setattr(chat, "semantic_layer_calculated", calculated)
+
+    response = client.post(
+        "/api/chat/completions",
+        json={"question": "Who rented most?"},
+        headers=_signed(SCIENTIST),
+    )
+
+    assert response.status_code == 409
+    assert where == ["thread"]
 
 
 def test_a_stateless_question_gets_its_sources_on_the_event_only(

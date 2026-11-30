@@ -37,6 +37,7 @@ from auto_ontology.server.models import (
     SourceStatement,
     SourceTable,
 )
+from auto_ontology.store.context import GraphContextError
 
 logger = logging.getLogger(__name__)
 
@@ -181,7 +182,11 @@ def configured_models() -> SourceModels:
 
 def data_sources_by_database() -> dict[str, str]:
     """The Hopsworks data source each source database is read through; empty,
-    with a warning, when the store cannot be read."""
+    with a warning, when the store cannot be read.
+
+    Raises :class:`~auto_ontology.store.context.GraphContextError` when no
+    graph is bound to the caller: a programming error, never an empty result.
+    """
     from auto_ontology.dal.connections import list_connections
 
     try:
@@ -190,6 +195,8 @@ def data_sources_by_database() -> dict[str, str]:
             for source in list_connections()
             if source.get("data_source")
         }
+    except GraphContextError:
+        raise
     except Exception:  # noqa: BLE001 — the record says "unknown" instead
         logger.warning("Could not read the sources", exc_info=True)
         return {}

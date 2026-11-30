@@ -13,6 +13,7 @@ from __future__ import annotations
 import logging
 
 from auto_ontology.dal import settings
+from auto_ontology.store.context import GraphContextError
 
 logger = logging.getLogger(__name__)
 
@@ -20,13 +21,19 @@ logger = logging.getLogger(__name__)
 def fetch_acronyms() -> list[dict[str, str]]:
     """Return acronyms as ``[{"name": ..., "description": ...}, ...]``.
 
-    Shape matches the ``acronyms`` field of the text-to-SQL payload.
+    Shape matches the ``acronyms`` field of the text-to-SQL payload. Empty
+    when the store cannot be read; raises
+    :class:`~auto_ontology.store.context.GraphContextError` when no graph is
+    bound to the caller, a programming error that must not become an answer
+    without acronyms.
     """
     try:
         return [
             {"name": row["name"], "description": row["description"]}
             for row in settings.list_acronyms()
         ]
+    except GraphContextError:
+        raise
     except Exception:
         # Settings are best-effort: a DB hiccup here must not break chat.
         logger.exception("Failed to fetch acronyms; continuing with empty list")

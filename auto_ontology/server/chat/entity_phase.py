@@ -21,7 +21,8 @@ is asked of when that is known, at most :data:`MAX_SPELLINGS` of them, and
 the answer's sources one
 :class:`~auto_ontology.server.models.SourceEntityResolution`. A failure leaves
 the question without anchors, or without those found by embedding, and says
-why in ``entity_resolution_skipped``; it never fails the question.
+why in ``entity_resolution_skipped``; it never fails the question, save when
+no graph is bound, which is a programming error.
 """
 
 from __future__ import annotations
@@ -35,6 +36,7 @@ from auto_ontology.entities.aliases import AliasLookup, EntityType, readable
 from auto_ontology.entities.lookup import EntityAlias
 from auto_ontology.entities.mentions import EmbedMany, find_mentions
 from auto_ontology.server.models import SourceEntityResolution, SourceEntitySpelling
+from auto_ontology.store.context import GraphContextError
 
 logger = logging.getLogger(__name__)
 
@@ -88,9 +90,13 @@ class EntityPhase:
         self, question: str, *, read_personal: bool, database: str | None
     ) -> Outcome:
         """Resolve the entities ``question`` names. ``database`` is the one it
-        is asked of, ``None`` when that is not known. Never raises."""
+        is asked of, ``None`` when that is not known. Raises only
+        :class:`~auto_ontology.store.context.GraphContextError`, when no graph
+        is bound to the caller: a programming error, never a skipped phase."""
         try:
             links = self.certified()
+        except GraphContextError:
+            raise
         except Exception as error:
             logger.warning("Could not read the certified entity columns", exc_info=True)
             return Outcome(

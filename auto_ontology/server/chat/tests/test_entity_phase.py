@@ -11,10 +11,13 @@ import json
 from collections.abc import Sequence
 from typing import Any
 
+import pytest
+
 from auto_ontology.entities.aliases import AliasLookup
 from auto_ontology.entities.tests.fakes import RecordingEmbedder, sample_aliases
 from auto_ontology.server.chat.entity_phase import MAX_SPELLINGS, EntityPhase
 from auto_ontology.server.models import SourceEntityResolution
+from auto_ontology.store.context import GraphNotBoundError
 
 LINKS = [
     {"term_id": "term-1", "term_name": "Customer", "column_id": "c-1"},
@@ -184,6 +187,16 @@ def test_a_failure_answers_without_anchors_and_says_why() -> None:
             "the entity aliases could not be read: RuntimeError: no Hopsworks login"
         )
     assert len(attempts) == 2, "a store that failed to open is opened again"
+
+
+def test_a_missing_graph_fails_the_question_instead_of_skipping_the_phase() -> None:
+    def unbound() -> list[dict[str, Any]]:
+        raise GraphNotBoundError("no graph is bound here")
+
+    phase = EntityPhase(open_store=sample_aliases, certified=unbound)
+
+    with pytest.raises(GraphNotBoundError):
+        phase.run("Orders of IBM", read_personal=False, database=None)
 
 
 def test_an_embedder_that_fails_keeps_the_names_found_by_spelling() -> None:

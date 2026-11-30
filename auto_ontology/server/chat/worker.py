@@ -23,16 +23,40 @@ first conversation to ask finds it prewarmed, and any additional concurrent
 conversations simply pay a cold start (``acquire()`` spawns a fresh
 subprocess on demand) — there is no cap on how many can run at once, just
 no more than one pre-warmed spare at a time.
+
+With the ontology in the graph store (``AUTO_ONTOLOGY_DAL=graph``) a worker
+reads one accepted generation for its whole life. The subprocess opens that
+generation's directory read-only itself, so its open, and every read of
+every question, cost the app nothing; the app keeps the directory, and only
+the directory, while the worker lives (:meth:`GraphService.lend
+<auto_ontology.store.serving.GraphService.lend>`). The pool tags each worker
+with its generation and hands out, takes back and keeps as the standby only a
+worker of the generation the service serves; a new generation replaces the
+standby (:meth:`GraphService.on_served
+<auto_ontology.store.serving.GraphService.on_served>`), and a chat in flight
+finishes on the generation it started on.
 """
 
 from __future__ import annotations
 
 import logging
 import multiprocessing as mp
+import os
 import threading
 import time
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
+from pathlib import Path
 from queue import Empty
-from typing import Any, Generator
+from typing import TYPE_CHECKING, Any, Generator
+
+from auto_ontology._dal_switch import graph_mode
+from auto_ontology.store.errors import ServiceStoppedError
+
+if TYPE_CHECKING:
+    from auto_ontology.store.history import Head
+    from auto_ontology.store.serving import GraphService
 
 logger = logging.getLogger(__name__)
 
@@ -61,11 +85,76 @@ _QUEUE_POLL_S = 0.25
 _TERMINATE_GRACE_S = 1.0
 
 
+@dataclass(frozen=True)
+class Pinned:
+    """The accepted generation a worker reads: the directory it opens
+    read-only, which the app keeps while the worker lives, and the
+    generation's checkpoint id."""
+
+    path: str
+    generation: str
+
+
+def _no_check() -> None:
+    pass
+
+
+def _refusals_since() -> Callable[[], None]:
+    """A check that raises :class:`~auto_ontology.store.context.GraphContextError`
+    when the graph refused a call since this was called, in any thread of the
+    process, so that a refusal the code which met it turned into an empty
+    result (no acronyms, no connectors) never becomes an answer. Outside
+    graph mode the check does nothing."""
+    if not graph_mode():
+        return _no_check
+    from auto_ontology.store import context
+
+    before = context.refusals()
+
+    def check() -> None:
+        now = context.refusals()
+        if now.total > before.total:
+            raise context.GraphContextError(
+                f"the chat worker's graph refused {now.unbound - before.unbound} "
+                f"call(s) with no graph bound and {now.read_only - before.read_only} "
+                "write(s), and the code that met the refusal went on without "
+                "the graph: a thread started without carry(), or an except that "
+                "swallowed a GraphContextError"
+            )
+
+    return check
+
+
+@contextmanager
+def _graph_of(pinned: Pinned | None) -> Iterator[None]:
+    """In graph mode, bind the generation ``pinned`` names for the block,
+    opened read-only by this process on a reader thread of its own. Without
+    ``pinned``, and outside graph mode, nothing is bound: in graph mode the
+    worker's first read of the graph is then refused. Raises what opening the
+    directory raises."""
+    if not graph_mode() or pinned is None:
+        yield
+        return
+    from auto_ontology.store import context
+
+    # As the app's graph service does: relate 1.4.0 otherwise loads on a pool
+    # of threads, one per core, that stays after the open.
+    os.environ.setdefault("RELATE_LOAD_THREADS", "1")
+    with context.reading_snapshot(Path(pinned.path)):
+        yield
+
+
 def _worker_loop(
     in_q: "mp.Queue[tuple[str, Any]]",
     out_q: "mp.Queue[tuple[str, Any]]",
+    pinned: Pinned | None = None,
 ) -> None:
-    """Subprocess entry: import once, then process ``ask`` messages forever."""
+    """Subprocess entry: import once, then process ``ask`` messages forever.
+
+    In graph mode every graph read of the process, at init and for every
+    question, reads ``pinned``; a call the graph refused fails the init or
+    the question it happened in, even where the code that met it carried on.
+    """
 
     # `multiprocessing` with the `spawn` start method does NOT inherit the
     # parent's logging configuration — the child runs straight into this
@@ -80,7 +169,20 @@ def _worker_loop(
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
 
+    with ExitStack() as process:
+        _serve(in_q, out_q, lambda: process.enter_context(_graph_of(pinned)))
+
+
+def _serve(
+    in_q: "mp.Queue[tuple[str, Any]]",
+    out_q: "mp.Queue[tuple[str, Any]]",
+    open_graph: Callable[[], object],
+) -> None:
+    """Import once, then process ``ask`` messages forever. ``open_graph``
+    binds the process's graph, first thing in the init."""
     try:
+        open_graph()
+        refused = _refusals_since()
         from auto_ontology.retrieval.text_to_sql.main import (
             stream_agent_response,
         )
@@ -118,6 +220,7 @@ def _worker_loop(
                     "No LLM available for follow-up resolution; using raw questions"
                 )
                 follow_up_llm = None
+        refused()
     except BaseException as exc:  # noqa: BLE001 — surface init failure to parent
         logger.exception("Worker init failed")
         try:
@@ -152,6 +255,7 @@ def _worker_loop(
             read_personal,
         ) = payload
         try:
+            refused = _refusals_since()
             # Connections are resolved once at worker init. If that
             # lookup came back empty — the store not yet reachable when this
             # subprocess booted, or the first connection created afterwards —
@@ -186,6 +290,7 @@ def _worker_loop(
                     else None
                 ),
             )
+            refused()
             out_q.put(
                 (_TAG_EVENT, {"type": ENTITY_RESOLUTION_EVENT, **resolved.record()})
             )
@@ -205,7 +310,9 @@ def _worker_loop(
                 agent_payload["target_db"] = target_db
             if resolved.anchors:
                 agent_payload["value_anchors"] = resolved.anchors
+            refused()
             for event in stream_agent_response(agent_payload):
+                refused()
                 out_q.put((_TAG_EVENT, event))
         except BaseException as exc:  # noqa: BLE001 — surface to parent
             logger.exception("Agent run failed")
@@ -225,26 +332,54 @@ class PrewarmedWorker:
 
     Lifecycle:
 
-        worker = PrewarmedWorker()  # spawns subprocess; returns immediately
+        worker = PrewarmedWorker(service)  # spawns subprocess; returns immediately
         worker.submit(question)     # enqueue question
         for event in worker.events():  # iterate until DONE / proc death
             ...
         # Optionally reuse: worker is now idle, can take another submit().
-        worker.kill()               # SIGTERM → SIGKILL; idempotent
+        worker.kill()               # SIGTERM → SIGKILL, then the loan ends; idempotent
     """
 
-    def __init__(self) -> None:
+    def __init__(self, service: GraphService | None = None) -> None:
+        """Spawn the subprocess and return at once.
+
+        With ``service``, the app's graph service (graph mode), the
+        subprocess opens the generation the service serves now and reads it
+        for its whole life; the service keeps its directory until
+        :meth:`kill`. Raises
+        :class:`~auto_ontology.store.errors.ServiceStoppedError` unless the
+        service is running.
+        """
+        #: The generation the subprocess reads; ``None`` without a service.
+        self.pinned: Pinned | None = None
+        self._pin = ExitStack()
+        if service is not None:
+            loan = self._pin.enter_context(service.lend())
+            self.pinned = Pinned(str(loan.path), loan.head.id)
+        # Set by ``drain_until_ready`` when the subprocess reports an init
+        # error or exits before sending READY; ``events()`` raises it.
+        self._startup_error: str | None = None
+        try:
+            self._spawn(self.pinned)
+        except BaseException:
+            self._pin.close()
+            raise
+
+    @property
+    def generation(self) -> str | None:
+        """The checkpoint id of the generation the worker reads; ``None``
+        without a service."""
+        return self.pinned.generation if self.pinned is not None else None
+
+    def _spawn(self, pinned: Pinned | None) -> None:
         self._ctx = mp.get_context("spawn")
         self._in_q: "mp.Queue[tuple[str, Any]]" = self._ctx.Queue()
         self._out_q: "mp.Queue[tuple[str, Any]]" = self._ctx.Queue()
         self._proc = self._ctx.Process(
             target=_worker_loop,
-            args=(self._in_q, self._out_q),
+            args=(self._in_q, self._out_q, pinned),
             daemon=True,
         )
-        # Set by ``drain_until_ready`` when the subprocess reports an init
-        # error or exits before sending READY; ``events()`` raises it.
-        self._startup_error: str | None = None
         self._proc.start()
 
     def is_alive(self) -> bool:
@@ -363,14 +498,17 @@ class PrewarmedWorker:
             # Nothing else is sent before READY; ignore anything stray.
 
     def kill(self) -> None:
+        """Stop the subprocess, then end the loan of its generation's
+        directory, which may go from then on. Idempotent; the worker's one
+        holder calls it."""
         proc = self._proc
-        if not proc.is_alive():
-            return
-        proc.terminate()
-        proc.join(timeout=_TERMINATE_GRACE_S)
         if proc.is_alive():
-            proc.kill()
+            proc.terminate()
             proc.join(timeout=_TERMINATE_GRACE_S)
+            if proc.is_alive():
+                proc.kill()
+                proc.join(timeout=_TERMINATE_GRACE_S)
+        self._pin.close()
 
 
 class WarmPool:
@@ -388,18 +526,42 @@ class WarmPool:
 
     All spawn work happens off the request thread so we never block a POST
     on subprocess startup unless the standby genuinely isn't there yet.
+
+    With ``service``, the app's graph service (graph mode), each worker reads
+    the generation the service served when it was spawned, and the pool deals
+    only in workers of the generation it serves now: ``acquire()`` kills a
+    standby of an older one and cold-starts, ``return_alive`` kills a worker
+    whose generation was superseded while it answered, and every generation
+    the service serves from now on replaces the standby, on a thread of the
+    pool's.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, service: GraphService | None = None) -> None:
         self._lock = threading.Lock()
+        #: The app's graph service the workers read; ``None`` with the RonDB
+        #: store.
+        self.service = service
         self._standby: PrewarmedWorker | None = None
+        self._stop_listening: Callable[[], None] | None = None
+        if service is not None:
+            self._stop_listening = service.on_served(self._served)
         self._spawn_async()
+
+    def _current(self, worker: PrewarmedWorker) -> bool:
+        """Whether ``worker`` reads the generation served now; never, once
+        the service has stopped."""
+        if self.service is None:
+            return True
+        try:
+            return worker.generation == self.service.head.id
+        except ServiceStoppedError:
+            return False
 
     def _spawn_async(self) -> None:
         threading.Thread(target=self._spawn_sync, daemon=True).start()
 
     def _spawn_sync(self) -> None:
-        worker = PrewarmedWorker()
+        worker = PrewarmedWorker(self.service)
         # Block here (off the request path) until imports complete, so
         # ``acquire()`` is more likely to hand back a fully warm worker.
         # We don't enforce a timeout — initial imports can be slow on
@@ -413,20 +575,39 @@ class WarmPool:
             worker.kill()
             return
         with self._lock:
-            if self._standby is None:
+            if self._standby is None and self._current(worker):
                 self._standby = worker
                 return
-        # A concurrent return_alive filled the slot first; drop the spare.
+        # A concurrent return_alive filled the slot first, or a newer
+        # generation was served meanwhile and its listener spawns the
+        # standby: drop the spare.
         worker.kill()
+
+    def _served(self, head: Head) -> None:
+        with self._lock:
+            stale = self._standby
+            if stale is not None and stale.generation == head.id:
+                return
+            self._standby = None
+        threading.Thread(target=self._renew, args=(stale,), daemon=True).start()
+
+    def _renew(self, stale: PrewarmedWorker | None) -> None:
+        # The old one goes first: the pod has the least room for two
+        # workers' graphs at once.
+        if stale is not None:
+            stale.kill()
+        self._spawn_sync()
 
     def acquire(self) -> PrewarmedWorker:
         with self._lock:
             w = self._standby
             self._standby = None
-        if w is not None and w.is_alive():
+        if w is not None and w.is_alive() and self._current(w):
             return w
-        # Standby missing/dead — pay cold start synchronously this once.
-        w = PrewarmedWorker()
+        if w is not None:
+            w.kill()
+        # Standby missing/dead/stale — pay cold start synchronously this once.
+        w = PrewarmedWorker(self.service)
         if not w.drain_until_ready():
             # Hand the failed worker back anyway: its ``events()`` raises the
             # startup error, which the router streams as an error event, and
@@ -437,7 +618,13 @@ class WarmPool:
 
     def return_alive(self, worker: PrewarmedWorker) -> None:
         if not worker.is_alive():
+            worker.kill()
             self._spawn_async()
+            return
+        if not self._current(worker):
+            # Its generation was superseded while it answered; the listener
+            # of the new one spawned the standby.
+            worker.kill()
             return
         with self._lock:
             if self._standby is None:
@@ -455,6 +642,8 @@ class WarmPool:
     def shutdown(self) -> None:
         """Tear down on server shutdown so we don't leak orphaned subprocs."""
 
+        if self._stop_listening is not None:
+            self._stop_listening()
         with self._lock:
             standby = self._standby
             self._standby = None
@@ -466,12 +655,41 @@ _pool: WarmPool | None = None
 _pool_lock = threading.Lock()
 
 
+def start_pool(service: GraphService | None = None) -> WarmPool:
+    """Start the app's pool, for the app's lifespan, and its first standby.
+
+    In graph mode ``service`` is the app's running graph service, whose
+    generations the workers read (:class:`WarmPool`); the lifespan calls
+    :func:`shutdown_pool` before it stops the service. Raises ``ValueError``
+    in graph mode without a service, and ``RuntimeError`` when the pool is
+    running already.
+    """
+    global _pool
+    if service is None and graph_mode():
+        raise ValueError(
+            "in graph mode the chat workers read generations of the app's "
+            "graph service: start the pool with start_pool(app.state.graph)"
+        )
+    with _pool_lock:
+        if _pool is not None:
+            raise RuntimeError("the chat worker pool is running already")
+        _pool = WarmPool(service)
+        return _pool
+
+
 def get_pool() -> WarmPool:
-    """Lazily-initialised module-level pool. Safe under thread races."""
+    """The app's pool. With the RonDB store it is started on first use; in
+    graph mode only :func:`start_pool` starts it, and this raises
+    ``RuntimeError`` until then."""
 
     global _pool
     with _pool_lock:
         if _pool is None:
+            if graph_mode():
+                raise RuntimeError(
+                    "the chat worker pool is not running: in graph mode the "
+                    "app's lifespan starts it with start_pool(app.state.graph)"
+                )
             _pool = WarmPool()
         return _pool
 
@@ -483,14 +701,3 @@ def shutdown_pool() -> None:
         _pool = None
     if pool is not None:
         pool.shutdown()
-
-
-def refresh_chat_workers() -> None:
-    """Replace the warm standby worker so the next request loads fresh connectors."""
-    pool = get_pool()
-    with pool._lock:
-        standby = pool._standby
-        pool._standby = None
-    if standby is not None:
-        standby.kill()
-    pool._spawn_async()

@@ -25,7 +25,8 @@ from auto_ontology.dal.datasources import fetch_col_table_contexts
 from auto_ontology.dal.term_families import ATTRIBUTE_FAMILY_PREFIXES
 from auto_ontology.semantic.constants import SEMANTIC_SOURCE
 from auto_ontology.store import cypher, graph_schema
-from auto_ontology.store.context import graph_transaction
+from auto_ontology.store.context import GraphContextError, graph_transaction
+from auto_ontology.utils.sample_values import stringify_sample_values
 
 logger = logging.getLogger(__name__)
 
@@ -227,6 +228,51 @@ def find_column_attribute_by_column_id(column_id: str) -> str | None:
         semantic=SEMANTIC_SOURCE,
     )
     return rows[0]["id"] if rows else None
+
+
+def fetch_attr_sample_values(attr_ids: list[str]) -> dict[str, list[str]]:
+    """Profiled sample values of each attribute's owning column, keyed by attribute id.
+
+    The owning column is the one linked by ``HAS_ATTRIBUTE``. Values are the
+    column's persisted ``sample_values``: the full distinct set for a
+    low-cardinality text column, the most common few otherwise, so a value that
+    is absent here may still exist in the warehouse. PII-tagged columns and
+    empty profiles are left out, including samples stored before a column was
+    tagged. An attribute with several owning columns gets their values in
+    column id order.
+
+    Returns ``{}`` on a failed read rather than raising, like its neighbours:
+    this only widens what counts as covered. A missing graph binding raises
+    :class:`~auto_ontology.store.context.GraphContextError`.
+    """
+    if not attr_ids:
+        return {}
+    try:
+        rows = cypher.read_rows(
+            "UNWIND $rows AS attr_id\n"
+            "MATCH (a:ColumnAttribute) WHERE a.id = attr_id\n"
+            "WITH attr_id, a MATCH (c:Column)-[:HAS_ATTRIBUTE]->(a)\n"
+            "WHERE c.sample_values IS NOT NULL\n"
+            "RETURN attr_id, c.id AS column_id, c.sample_values AS sample_values,\n"
+            "  [(c)-[:TAGGED]->(g:Tag) | g.name] AS tags\n"
+            "ORDER BY attr_id, column_id",
+            list(dict.fromkeys(attr_ids)),
+        )
+    except GraphContextError:
+        raise
+    except Exception:
+        logger.warning("fetch_attr_sample_values: query failed", exc_info=True)
+        return {}
+
+    result: dict[str, list[str]] = {}
+    for row in rows:
+        # MySQL's lower(trim(name)): spaces only are trimmed.
+        if any((name or "").strip(" ").lower() == _PII for name in row["tags"]):
+            continue
+        values = stringify_sample_values(row["sample_values"])
+        if values:
+            result.setdefault(row["attr_id"], []).extend(values)
+    return result
 
 
 def fetch_attr_column_contexts(

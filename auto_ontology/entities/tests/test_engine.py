@@ -119,8 +119,8 @@ def test_companies_by_rules_alone_merge_nothing_wrongly() -> None:
     result = _resolve(_aliases(COMPANIES))
 
     precision, recall, found, wanted = _precision_recall(COMPANIES, result.rows)
-    assert (precision, found, wanted) == (1.0, 25, 27)
-    assert recall == pytest.approx(0.926, abs=0.001)
+    assert (precision, found, wanted) == (1.0, 23, 27)
+    assert recall == pytest.approx(0.852, abs=0.001)
     entities = _entities(result.rows)
     assert {
         "IBM",
@@ -129,11 +129,8 @@ def test_companies_by_rules_alone_merge_nothing_wrongly() -> None:
         "IBM Corporation",
         "Intl Business Machines",
     } in entities
-    assert {
-        "Tailspin Toys",
-        "Tailspin Toys (Head Office)",
-        "TAILSPIN TOYS INC",
-    } in entities
+    assert {"Tailspin Toys", "TAILSPIN TOYS INC"} in entities
+    assert {"Tailspin Toys (Head Office)"} in entities
     assert {"Apple Hospitality"} in entities
     assert {"Fourth Coffee"} in entities and {"First Coffee"} in entities
     assert result.report.pairs_to_model == 0
@@ -151,9 +148,33 @@ def test_companies_with_a_model_for_the_uncertain_band() -> None:
         frozenset(("Fabrikam Inc", "Fabricam Inc")),
         frozenset(("APPLE INC", "Apple Hospitality")),
         frozenset(("Fourth Coffee", "First Coffee")),
+        frozenset(("Tailspin Toys", "Tailspin Toys (Head Office)")),
     }
-    assert result.report.pairs_to_model == 3
-    assert result.report.merges["model"] == 1
+    assert result.report.pairs_to_model == 4
+    assert result.report.merges["model"] == 2
+
+
+def test_stores_named_by_their_branch_in_brackets_stay_apart() -> None:
+    stores = ColumnRef("sales", "main", "customers", "name", "customers", 1)
+    aliases = [
+        Alias(stores, "Tailspin Toys (Seattle 1)"),
+        Alias(stores, "Tailspin Toys (Austin 6)"),
+        Alias(stores, "Tailspin Toys (Austin 11)"),
+        Alias(CRM, "TAILSPIN TOYS (SEATTLE 1)"),
+        Alias(CRM, "Tailspin Toys Inc. (Austin 11)"),
+        Alias(CRM, "Tailspin Toys - Austin 6"),
+        Alias(CRM, "Tailspin Toys (Seattle 2)"),
+    ]
+
+    result = _resolve(aliases, adjudicate=RecordingModel(answer="same"))
+
+    assert _entities(result.rows) == [
+        {"TAILSPIN TOYS (SEATTLE 1)", "Tailspin Toys (Seattle 1)"},
+        {"Tailspin Toys (Austin 11)", "Tailspin Toys Inc. (Austin 11)"},
+        {"Tailspin Toys (Austin 6)", "Tailspin Toys - Austin 6"},
+        {"Tailspin Toys (Seattle 2)"},
+    ]
+    assert result.report.pairs_to_model == 0
 
 
 def test_products_whose_codes_differ_stay_apart() -> None:
@@ -416,10 +437,10 @@ def test_the_report_counts_what_it_did() -> None:
     report = _resolve(_aliases(COMPANIES), adjudicate=model).report
 
     assert (report.values, report.clusters) == (29, 13)
-    assert report.merges == {"normalised": 11, "rule": 4, "model": 1}
+    assert report.merges == {"normalised": 10, "rule": 4, "model": 2}
     line = report.line()
     assert (
         "29 values" in line
         and "13 entities" in line
-        and "3 pairs sent to the model" in line
+        and "4 pairs sent to the model" in line
     )

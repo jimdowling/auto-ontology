@@ -89,7 +89,14 @@ class FeatureGroup:
     def __getitem__(self, name: str) -> Column:
         return Column(name)
 
+    def _check_types(self, frame: pd.DataFrame) -> None:
+        # hsfs refuses a frame whose int64 column feeds an ``int`` feature.
+        for feature in self.features:
+            if feature.type == "int" and feature.name in frame:
+                assert str(frame[feature.name].dtype) == "int32", feature.name
+
     def insert(self, frame: pd.DataFrame, write_options: dict[str, Any]) -> None:
+        self._check_types(frame)
         self.write_options = write_options
         both = [self.frame, frame] if len(self.frame) else [frame]
         keyed = pd.concat(both).drop_duplicates(list(KEY), keep="last")
@@ -102,6 +109,7 @@ class FeatureGroup:
         self, frame: pd.DataFrame, storage: str, write_options: dict
     ) -> None:
         assert storage == "online"
+        self._check_types(frame)
         self.removed.append(frame)
         gone = set(frame.itertuples(index=False, name=None))
         self.frame = self.frame[

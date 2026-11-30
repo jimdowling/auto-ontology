@@ -7,11 +7,18 @@
 Two spellings with one normalised form are one entity without further
 evidence, so the form removes only what never tells two entities apart:
 case (Unicode NFC and case folding, as term families compare names), the dots
-of an acronym (``I.B.M.`` is ``ibm``), punctuation and spacing, a qualifier in
-brackets (``Tailspin Toys (Head Office)`` is ``tailspin toys``), a leading
+of an acronym (``I.B.M.`` is ``ibm``), punctuation and spacing, a leading
 ``the``, and legal-form suffixes (``Inc``, ``Corp``, ``GmbH``, ``AB``...) at the
-end. Letters and digits are split apart, so ``X100``, ``X-100`` and ``X 100``
-agree.
+end of the name. Letters and digits are split apart, so ``X100``, ``X-100``
+and ``X 100`` agree.
+
+A qualifier in brackets loses its brackets and keeps its words, after the
+name's own: ``Tailspin Toys Inc. (Austin 11)`` is ``tailspin toys austin 11``.
+A qualifier often tells two entities apart, as the stores
+``Tailspin Toys (Seattle 1)`` and ``Tailspin Toys (Austin 6)`` are; a name with
+a qualifier and the same name without it hold all of the other's words, so
+the pair is at least unsure and the embedding or the model decides
+(:func:`~auto_ontology.entities.pairs.score`).
 
 A name compared with another of a different normalised form is only compared
 when the two share a blocking key (:func:`blocking_keys`).
@@ -89,15 +96,21 @@ def _undot(match: regex.Match[str]) -> str:
     return regex.sub(r"[.\s]", "", match.group(0))
 
 
-def _words(raw: str) -> tuple[list[str], list[str]]:
-    """The folded words of ``raw``, and the same words as written."""
+def _words(raw: str) -> tuple[list[str], list[str], list[str]]:
+    """The folded words of ``raw`` outside brackets and inside them, and all
+    its words as written. A name wholly in brackets is all outside."""
     text = unicodedata.normalize("NFC", raw)
     text = _ACRONYM.sub(_undot, text)
-    unbracketed = _BRACKETED.sub(" ", text)
-    if _WORD.search(unbracketed):
-        text = unbracketed
     text = _LETTER_DIGIT.sub(" ", _APOSTROPHES.sub("", text))
-    return _WORD.findall(_fold(text)), _WORD.findall(text)
+    outside = _BRACKETED.sub(" ", text)
+    inside = " ".join(match.group(0)[1:-1] for match in _BRACKETED.finditer(text))
+    if not _WORD.search(outside):
+        outside, inside = text, ""
+    return (
+        _WORD.findall(_fold(outside)),
+        _WORD.findall(_fold(inside)),
+        _WORD.findall(text),
+    )
 
 
 def _strip(words: list[str]) -> list[str]:
@@ -133,6 +146,9 @@ class Name:
     #: The name is one word written in capitals or with dots, as ``IBM``
     #: and ``I.B.M.`` are: an acronym, where ``Gap`` may be a word.
     capitals: bool = False
+    #: The words of its bracketed qualifiers, the last of :attr:`words` and
+    #: :attr:`full_words`; they never go into an acronym.
+    qualifier: tuple[str, ...] = ()
 
     @property
     def normalised(self) -> str:
@@ -157,7 +173,11 @@ class Name:
     def acronyms(self) -> frozenset[str]:
         """The initials this name could be abbreviated to, when it has two
         words or more."""
-        return frozenset(_initials(list(self.words)) | _initials(list(self.full_words)))
+        cut = len(self.qualifier)
+        return frozenset(
+            _initials(list(self.words[: len(self.words) - cut]))
+            | _initials(list(self.full_words[: len(self.full_words) - cut]))
+        )
 
     @property
     def is_acronym(self) -> bool:
@@ -173,12 +193,18 @@ class Name:
 def parse(raw: str) -> Name:
     """``raw`` with its normalised words. A name with no letter or digit has
     no words."""
-    full, written = _words(raw)
-    words = _strip(full)
+    outside, qualifier, written = _words(raw)
+    words = _strip(outside) + qualifier
     capitals = len(words) == 1 and any(
         word.isupper() and _fold(word) == words[0] for word in written
     )
-    return Name(raw=raw, words=tuple(words), full_words=tuple(full), capitals=capitals)
+    return Name(
+        raw=raw,
+        words=tuple(words),
+        full_words=tuple(outside + qualifier),
+        capitals=capitals,
+        qualifier=tuple(qualifier),
+    )
 
 
 def normalise(raw: str) -> str:

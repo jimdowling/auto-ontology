@@ -12,7 +12,7 @@ from auto_ontology.hopsworks import models
 from auto_ontology.hopsworks.config import EmbeddingConfig, ModelConfig, OntologyConfig
 
 
-def _config(mode: str, dimension: int) -> OntologyConfig:
+def _config(mode: str, dimension: int, llm_mode: str = "external") -> OntologyConfig:
     return OntologyConfig(
         name="sales-ontology",
         app="sales-ontology",
@@ -23,7 +23,7 @@ def _config(mode: str, dimension: int) -> OntologyConfig:
         embedding=EmbeddingConfig(
             mode=mode, deployment="nemotronembed", dimension=dimension
         ),
-        llm=ModelConfig(mode="external"),
+        llm=ModelConfig(mode=llm_mode, deployment="nemotronllm"),
     )
 
 
@@ -58,3 +58,11 @@ def test_the_local_deployment_is_not_asked_for_a_size() -> None:
     models.os.environ["EMBED_DIMENSIONS"] = "1024"
     models.configure(_config("local", 2048))
     assert "EMBED_DIMENSIONS" not in models.os.environ
+
+
+def test_thinking_is_switched_off_only_for_the_local_deployment() -> None:
+    models.configure(_config("local", 2048, llm_mode="local"))
+    assert models.os.environ["NON_REASONING_THINKING"] == "false"
+
+    models.configure(_config("external", 1024, llm_mode="external"))
+    assert "NON_REASONING_THINKING" not in models.os.environ

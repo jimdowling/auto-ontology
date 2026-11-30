@@ -20,7 +20,9 @@ from auto_ontology.entities.normalize import blocking_keys, normalise, parse
         ("IBM Corporation", "ibm"),
         ("International Business Machines Corp.", "international business machines"),
         ("TAILSPIN TOYS INC", "tailspin toys"),
-        ("Tailspin Toys (Head Office)", "tailspin toys"),
+        ("Tailspin Toys (Head Office)", "tailspin toys head office"),
+        ("Tailspin Toys Inc. (Austin 11)", "tailspin toys austin 11"),
+        ("Northwind Gifts (Houston 18) Co.", "northwind gifts houston 18"),
         ("Contoso, Ltd.", "contoso"),
         ("Foo Co. Ltd", "foo"),
         ("The Home Depot, Inc.", "home depot"),
@@ -54,6 +56,13 @@ def test_an_acronym_is_written_in_capitals_or_with_dots() -> None:
     assert parse("IBM Corporation").capitals
     assert not parse("ibm").capitals
     assert not parse("Gap Inc").capitals
+
+
+def test_a_qualifier_never_goes_into_an_acronym() -> None:
+    name = parse("International Business Machines (Head Office)")
+    assert name.qualifier == ("head", "office")
+    assert "ibm" in name.acronyms
+    assert "initials:ibm" in blocking_keys(name)
 
 
 def test_an_acronym_and_the_name_it_abbreviates_share_a_block() -> None:

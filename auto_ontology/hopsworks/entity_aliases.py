@@ -188,6 +188,16 @@ def record_of(row: AliasRow) -> dict[str, Any]:
     return record
 
 
+def frame_of(records: Sequence[dict[str, Any]], columns: Sequence[str]) -> Any:
+    """``records`` as a pandas frame whose ``source_version`` is ``int32``:
+    the client checks each column's type against the feature's, and an
+    ``int`` feature refuses pandas' default ``int64``."""
+    import pandas as pd
+
+    frame = pd.DataFrame(list(records), columns=list(columns))
+    return frame.astype({"source_version": "int32"})
+
+
 def _records(frame: Any) -> list[dict[str, Any]]:
     if frame is None:
         return []
@@ -267,8 +277,6 @@ class HopsworksAliasStore:
         return [row_of(record) for record in _records(frame)]
 
     def write(self, entity_type: EntityType, rows: Sequence[AliasRow]) -> int:
-        import pandas as pd
-
         if not rows:
             return 0
         group = self._group(entity_type, create=True)
@@ -276,7 +284,7 @@ class HopsworksAliasStore:
         for start in range(0, len(rows), BATCH):
             batch = rows[start : start + BATCH]
             group.insert(
-                pd.DataFrame([record_of(row) for row in batch]),
+                frame_of([record_of(row) for row in batch], (*COLUMNS, "embedding")),
                 write_options={
                     "wait_for_online_ingestion": True,
                     "online_ingestion_options": {"timeout": INGESTION_TIMEOUT_S},
@@ -294,15 +302,19 @@ class HopsworksAliasStore:
         return written
 
     def delete(self, entity_type: EntityType, keys: Collection[AliasKey]) -> int:
-        import pandas as pd
-
         group = self._group(entity_type, create=False)
         if group is None or not keys:
             return 0
         listed = list(keys)
         for start in range(0, len(listed), BATCH):
             group.remove_rows(
-                pd.DataFrame(listed[start : start + BATCH], columns=list(KEY)),
+                frame_of(
+                    [
+                        dict(zip(KEY, key, strict=True))
+                        for key in listed[start : start + BATCH]
+                    ],
+                    KEY,
+                ),
                 storage="online",
                 write_options={"wait_for_online_ingestion": True},
             )

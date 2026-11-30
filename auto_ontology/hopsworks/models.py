@@ -101,7 +101,12 @@ def configure(config: OntologyConfig) -> dict[str, Any]:
     endpoint, api_key, model, headers = _resolve(config.llm, "LLM")
     for role in LLM_ROLES:
         _set(role, endpoint=endpoint, api_key=api_key, model=model, headers=headers)
-    os.environ["NON_REASONING_THINKING"] = "false"
+    # Thinking is switched off through vLLM's chat template; an external API
+    # such as OpenAI's refuses the field with a 400 on every call.
+    if config.llm.mode == "local":
+        os.environ["NON_REASONING_THINKING"] = "false"
+    else:
+        os.environ.pop("NON_REASONING_THINKING", None)
 
     embed_endpoint, embed_key, embed_model, embed_headers = _resolve(
         config.embedding, "EMBEDDING"

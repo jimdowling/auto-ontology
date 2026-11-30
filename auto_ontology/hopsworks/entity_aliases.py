@@ -13,18 +13,22 @@ entities, or the rows of some spellings or entities, is SQL on its online
 table. The embedding of each normalised spelling is in the group of the same
 name ending in ``_entity_vectors``, version 1, keyed by ``normalized_value``,
 with an embedding index (``ontology.yaml``'s embedding dimension) for the
-nearest-name lookup. Both descriptions name the system (``... of ontology
-system <stem>: ...``), the Term and its id.
+nearest-name lookup. Both descriptions begin with whose group it is,
+:func:`~auto_ontology.entities.aliases.owner_phrase`: ``Entity aliases of
+ontology system <slug>; term <Term id>: ...``, then the Term's name.
+
+Both are written to the online store only, never the offline one, so a row
+removed online is gone.
 
 They are two because a feature group with an embedding index keeps its online
 rows in the vector database alone, where a string is analysed text: its
 online table stays empty, and an equality filter matches a single lower-case
 word only, never a name of two words or an entity's id.
 
-Hopsworks keeps their history; the job writes only the rows that changed and
-removes the ones whose spelling is gone. A vector stays when its spellings
-are gone, and finds no row. A form that a row of personal data has is never
-embedded, and its vector, written while no such row had it, is removed.
+The job writes only the rows that changed and removes the ones whose
+spelling is gone. A form that a row of personal data has is never embedded,
+and the job removes the vector of every form it may not embed, whether a row
+has the form or not (:meth:`HopsworksAliasStore.vector_keys`).
 
 The alias feature group of a type with a column tagged as personal data
 carries the ``pii`` keyword, kept in step as
@@ -45,13 +49,18 @@ from datetime import UTC, datetime
 from typing import Any
 
 from auto_ontology.entities.aliases import (
+    BATCH,
     VERSION,
     AliasKey,
     AliasRow,
     EntityType,
     alias_feature_group,
     cosine,
+    group_stem,
     is_alias_group_of,
+    owner_of,
+    owner_phrase,
+    term_key,
     vectors_of,
 )
 from auto_ontology.entities.errors import AliasesUnavailable
@@ -107,8 +116,6 @@ COLUMNS = (
     "decided_at",
     "decided_by",
 )
-#: Rows per insert.
-BATCH = 5000
 #: Seconds to wait for one batch's online ingestion.
 INGESTION_TIMEOUT_S = 600
 _ALIAS_SUFFIX = "_entity_alias"
@@ -275,33 +282,40 @@ def _remove(group: Any, key: Sequence[str], values: Collection[Any]) -> int:
 def _term_key_of(name: str, prefix: str) -> str | None:
     """The term key ending alias feature group ``name`` of the system of stem
     ``prefix``, or ``None`` when the name is no such group's."""
-    head = f"{prefix}_" if prefix else ""
+    head = f"{group_stem(prefix)}_" if prefix else ""
     if not name.startswith(head) or not name.endswith(_ALIAS_SUFFIX):
         return None
     key = name[len(head) : -len(_ALIAS_SUFFIX)].rpartition("_")[2]
     return key if re.fullmatch(r"[0-9a-f]{8}", key) else None
 
 
-def _described(head: str, entity_type: EntityType, tail: str) -> str:
-    """A group's description: ``head``, which names the system, then the
-    Term's name and id and ``tail``. Only the Term's name is cut to
-    Hopsworks' description limit, so the system's name, by which teardown
-    tells the system's groups from another's, is always there."""
-    after = f" ({entity_type.term_id})" + (f", {tail}" if tail else "")
-    room = DESCRIPTION_LIMIT - len(head) - len(" Term ") - len(after)
-    named = entity_type.name[: max(room, 0)]
-    return f"{head} Term {named}{after}"[:DESCRIPTION_LIMIT]
+def _described(
+    kind: str, system: str, entity_type: EntityType, what: str, tail: str
+) -> str:
+    """A group's description: ``<kind> of <owner phrase>: <what> Term <name>``
+    and ``tail``. Only the Term's name is cut to Hopsworks' description
+    limit, so the owner phrase, by which the alias store and teardown tell
+    whose group it is, is always whole."""
+    head = f"{kind} of {owner_phrase(system, entity_type.term_id)}: {what} Term "
+    after = f", {tail}" if tail else ""
+    room = DESCRIPTION_LIMIT - len(head) - len(after)
+    return f"{head}{entity_type.name[: max(room, 0)]}{after}"[:DESCRIPTION_LIMIT]
 
 
 class HopsworksAliasStore:
     """An :class:`~auto_ontology.entities.aliases.AliasStore` in
-    ``feature_store``.
+    ``feature_store``, of the system whose slug is ``system`` and whose
+    feature groups are named after ``prefix``.
 
-    A type's groups are found by its Term's id
-    (:func:`~auto_ontology.entities.aliases.is_alias_group_of`): under the
-    name :func:`~auto_ontology.entities.aliases.alias_feature_group` gives
-    now, else under the name the Term had when they were made, from the
-    feature store's listing. A Term renamed since keeps its groups.
+    A type's groups are found by its Term's id: under the name
+    :func:`~auto_ontology.entities.aliases.alias_feature_group` gives now,
+    unless their description names another owner
+    (:func:`~auto_ontology.entities.aliases.owner_of`), else in the feature
+    store's listing as the group whose description names this system and
+    the Term, under the name the Term had when it was made
+    (:func:`~auto_ontology.entities.aliases.is_alias_group_of`). A Term
+    renamed since keeps its groups; one whose groups were made before
+    descriptions named an owner keeps them while it keeps its name.
 
     ``marks`` records which feature groups carry the ``pii`` keyword because
     the ontology set it (:class:`~auto_ontology.hopsworks.mounting.StoredMarks`
@@ -315,6 +329,7 @@ class HopsworksAliasStore:
         self,
         feature_store: Any,
         *,
+        system: str,
         prefix: str,
         dimension: int,
         feature: Callable[..., Any] = _hsfs_feature,
@@ -322,6 +337,7 @@ class HopsworksAliasStore:
         marks: Any = None,
     ) -> None:
         self._feature_store = feature_store
+        self._system = system
         self._prefix = prefix
         self._dimension = dimension
         self._feature = feature
@@ -356,12 +372,18 @@ class HopsworksAliasStore:
         if name is not None:
             return self._groups[name]
         group = self._get(alias_feature_group(entity_type, self._prefix))
+        if group is not None and self._owned(group, entity_type) is False:
+            raise AliasesUnavailable(
+                f"{group.name} is not the alias feature group of "
+                f"{owner_phrase(self._system, entity_type.term_id)}"
+            )
         if group is None:
             group = next(
                 (
                     listed
                     for listed in self._listed()
                     if is_alias_group_of(listed.name, entity_type, self._prefix)
+                    and self._owned(listed, entity_type)
                 ),
                 None,
             )
@@ -369,6 +391,14 @@ class HopsworksAliasStore:
             self._names[entity_type.term_id] = group.name
             self._groups[group.name] = group
         return group
+
+    def _owned(self, group: Any, entity_type: EntityType) -> bool | None:
+        """Whether ``group``'s description names this system and
+        ``entity_type``'s Term as its owner; ``None`` when it names none."""
+        owner = owner_of(getattr(group, "description", None))
+        if owner is None:
+            return None
+        return owner == (self._system, entity_type.term_id)
 
     def _create(self, name: str, create: dict[str, Any]) -> Any:
         if name not in self._groups:
@@ -393,9 +423,10 @@ class HopsworksAliasStore:
             name,
             {
                 "description": _described(
-                    f"Entity aliases of ontology system {self._prefix}: the "
-                    "spellings in its sources of the entities of",
+                    "Entity aliases",
+                    self._system,
                     entity_type,
+                    "the spellings in its sources of the entities of",
                     "and the entity each names",
                 ),
                 "primary_key": list(KEY),
@@ -423,9 +454,10 @@ class HopsworksAliasStore:
             name,
             {
                 "description": _described(
-                    f"Entity alias embeddings of ontology system {self._prefix}: "
-                    "the normalised spellings of the entities of",
+                    "Entity alias embeddings",
+                    self._system,
                     entity_type,
+                    "the normalised spellings of the entities of",
                     "",
                 ),
                 "primary_key": [VECTOR_COLUMNS[0]],
@@ -457,6 +489,7 @@ class HopsworksAliasStore:
     def _insert(self, group: Any, name: str, frame: Any) -> None:
         group.insert(
             frame,
+            storage="online",
             write_options={
                 "wait_for_online_ingestion": True,
                 "online_ingestion_options": {"timeout": INGESTION_TIMEOUT_S},
@@ -505,25 +538,54 @@ class HopsworksAliasStore:
         vectors = self._vectors(entity_type, create=False)
         return 0 if vectors is None else _remove(vectors, VECTOR_COLUMNS[:1], values)
 
+    def vector_keys(self, entity_type: EntityType) -> set[str]:
+        """As the protocol says, read from the vector database, which
+        answers at most its result window of documents (OpenSearch's
+        ``index.max_result_window``, 10,000 unless the cluster sets it)."""
+        vectors = self._vectors(entity_type, create=False)
+        return set() if vectors is None else self._keys(vectors)
+
+    @staticmethod
+    def _keys(vectors: Any) -> set[str]:
+        try:
+            frame = vectors.read(online=True, dataframe_type="pandas")
+        except Exception as error:
+            raise AliasesUnavailable(f"{vectors.name}: {error}") from error
+        if frame is None or not len(frame):
+            return set()
+        return {str(value) for value in frame[VECTOR_COLUMNS[0]]}
+
     def delete(self, entity_type: EntityType, keys: Collection[AliasKey]) -> int:
         group = self._group(entity_type, create=False)
         return 0 if group is None else _remove(group, KEY, keys)
 
     def stored(self) -> dict[str, str]:
         """As the protocol says, from one listing of the feature store: the
-        alias feature groups whose description names this system, so that
-        a system whose stem begins another's never takes the other's groups
-        for its own."""
-        named = f"of ontology system {self._prefix}:"
+        alias feature groups whose description names this system as their
+        owner, the Term's key in the name and the id in the description
+        agreeing, and those made before descriptions named an owner whose
+        description says ``of ontology system <stem>:``. A system whose stem
+        begins another's never takes the other's groups for its own."""
+        earlier = f"of ontology system {self._prefix}:"
         found: dict[str, str] = {}
         for group in self._listed():
             key = _term_key_of(group.name, self._prefix)
-            if key is not None and named in (getattr(group, "description", None) or ""):
-                found[key] = group.name
-                self._groups.setdefault(group.name, group)
+            if key is None:
+                continue
+            description = getattr(group, "description", None) or ""
+            owner = owner_of(description)
+            if owner is None:
+                if earlier not in description:
+                    continue
+            elif owner[0] != self._system or term_key(owner[1]) != key:
+                continue
+            found[key] = group.name
+            self._groups.setdefault(group.name, group)
         return found
 
     def clear(self, key: str) -> int:
+        """As the protocol says: the embeddings are every one the vector
+        feature group has, whether a row has its form or not."""
         name = self.stored().get(key)
         if name is None:
             return 0
@@ -537,12 +599,13 @@ class HopsworksAliasStore:
                 )
             )
         ]
-        if not rows:
-            return 0
-        _remove(group, KEY, [row.key for row in rows])
         vectors = self._get(vectors_of(name))
         if vectors is not None:
-            _remove(vectors, VECTOR_COLUMNS[:1], {row.normalized_value for row in rows})
+            keys = self._keys(vectors)
+            if keys:
+                _remove(vectors, VECTOR_COLUMNS[:1], keys)
+        if rows:
+            _remove(group, KEY, [row.key for row in rows])
         self._mark(group, False)
         return len(rows)
 

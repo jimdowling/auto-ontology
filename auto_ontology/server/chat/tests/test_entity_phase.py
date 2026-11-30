@@ -15,7 +15,11 @@ import pytest
 
 from auto_ontology.entities.aliases import AliasLookup
 from auto_ontology.entities.personal import PersonalColumns
-from auto_ontology.entities.tests.fakes import RecordingEmbedder, sample_aliases
+from auto_ontology.entities.tests.fakes import (
+    RecordingEmbedder,
+    linked,
+    sample_aliases,
+)
 from auto_ontology.server.chat.entity_phase import MAX_SPELLINGS, EntityPhase
 from auto_ontology.server.models import SourceEntityResolution
 from auto_ontology.store.context import GraphNotBoundError
@@ -40,7 +44,10 @@ def _phase(
         return aliases
 
     return EntityPhase(
-        open_store=open_store, certified=lambda: links, embed=embed
+        open_store=open_store,
+        certified=lambda: links,
+        embed=embed,
+        personal=lambda term_ids: linked(aliases),
     ), opened
 
 
@@ -238,15 +245,16 @@ def test_an_entity_with_many_spellings_gives_at_most_the_limit() -> None:
 def test_a_column_tagged_since_its_rows_were_resolved_is_withheld() -> None:
     accounts_name = ("crm", "public", "accounts", "name")
     asked: list[list[str]] = []
+    store = sample_aliases()
 
     def tagged_now(term_ids: Sequence[str]) -> PersonalColumns:
         asked.append(list(term_ids))
         return PersonalColumns(
-            linked=frozenset({accounts_name}), tagged=frozenset({accounts_name})
+            linked=linked(store).linked, tagged=frozenset({accounts_name})
         )
 
     phase = EntityPhase(
-        open_store=sample_aliases, certified=lambda: LINKS, personal=tagged_now
+        open_store=lambda: store, certified=lambda: LINKS, personal=tagged_now
     )
 
     outcome = phase.run("Orders of IBM", read_personal=False, database=None)
@@ -256,6 +264,26 @@ def test_a_column_tagged_since_its_rows_were_resolved_is_withheld() -> None:
     assert '"IBM"' not in json.dumps([outcome.anchors, outcome.record()])
     # The Terms of the certified columns, read with them.
     assert asked == [["term-2", "term-1"]]
+
+
+def test_a_row_whose_column_the_generation_read_does_not_link_is_withheld() -> None:
+    store = sample_aliases()
+    accounts_name = ("crm", "public", "accounts", "name")
+
+    def older(term_ids: Sequence[str]) -> PersonalColumns:
+        # The worker's generation predates the link of the column.
+        return PersonalColumns(linked=linked(store).linked - {accounts_name})
+
+    phase = EntityPhase(
+        open_store=lambda: store, certified=lambda: LINKS, personal=older
+    )
+
+    outcome = phase.run(
+        "How many orders did I.B.M. place?", read_personal=False, database=None
+    )
+
+    assert outcome.anchors == [] and outcome.resolutions == []
+    assert '"IBM"' not in json.dumps([outcome.anchors, outcome.record()])
 
 
 def test_a_feature_store_that_fails_is_a_skipped_lookup_not_no_entity() -> None:
@@ -271,6 +299,7 @@ def test_a_feature_store_that_fails_is_a_skipped_lookup_not_no_entity() -> None:
     fs.failure = fs.listing_failure = ClientError(503)
     store = HopsworksAliasStore(
         fs,
+        system="sales",
         prefix="sales",
         dimension=64,
         feature=Feature,

@@ -181,6 +181,8 @@ class _Binding(Graph, Protocol):
 
     def after_commit(self, effect: Effect) -> None: ...
 
+    def confirm_writer(self) -> None: ...
+
 
 class _ReadingRequest:
     def __init__(self, view: Reading | Snapshot) -> None:
@@ -199,6 +201,9 @@ class _ReadingRequest:
     def after_commit(self, effect: Effect) -> NoReturn:
         raise self._read_only()
 
+    def confirm_writer(self) -> NoReturn:
+        raise self._read_only()
+
     def _read_only(self) -> GraphContextError:
         return _refuse(
             "read_only",
@@ -214,6 +219,7 @@ class _WritingRequest:
         self.read = write.read
         self.write = write.write
         self.after_commit = effects.add
+        self.confirm_writer = write.lease.confirm
         self._origin = Origin(
             Source.PERSON, by or write.operation_id, write.operation_id
         )
@@ -240,6 +246,9 @@ class _Job:
 
     def after_commit(self, effect: Effect) -> None:
         effect()
+
+    def confirm_writer(self) -> None:
+        self._writer.lease.confirm()
 
 
 _bound: ContextVar[_Binding | None] = ContextVar("auto_ontology_graph", default=None)
@@ -333,6 +342,20 @@ def after_commit(effect: Effect) -> None:
     :class:`GraphNotBoundError` without a binding.
     """
     _require().after_commit(effect)
+
+
+def confirm_writer() -> None:
+    """Require the calling context's writer to hold its lease now, by the
+    database's clock (:meth:`Lease.confirm
+    <auto_ontology.store.lease.Lease.confirm>`): right before an effect
+    outside the graph that only the lease's holder may have, such as a write
+    of the alias feature groups, which no publication fences.
+
+    Raises :class:`~auto_ontology.store.errors.LeaseLostError` when it does
+    not, :class:`GraphReadOnlyError` in a reading request and
+    :class:`GraphNotBoundError` without a binding.
+    """
+    _require().confirm_writer()
 
 
 def carry(work: Callable[P, T]) -> Callable[P, T]:

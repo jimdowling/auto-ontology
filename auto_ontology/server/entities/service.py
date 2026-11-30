@@ -11,7 +11,8 @@ not read is counted and left out, and so is the entity's name unless the
 caller may read every spelling, since the name is one of them or a person's.
 Whether a spelling is personal data is its column's ``PII`` tag now
 (:mod:`auto_ontology.entities.personal`), not only what the row recorded when
-it was resolved.
+it was resolved, and a spelling of a column no longer linked to the Term is
+taken for personal data.
 
 The alias rows are the system's feature groups
 (:mod:`auto_ontology.hopsworks.entity_aliases`), read and written as the app's
@@ -21,7 +22,7 @@ Hopsworks login.
 from __future__ import annotations
 
 import threading
-from collections.abc import Collection, Iterable, Sequence
+from collections.abc import Callable, Collection, Iterable, Sequence
 from typing import Any
 
 from auto_ontology.dal.entity_columns import list_by_term
@@ -57,6 +58,7 @@ def alias_store() -> AliasStore:
                 config = load()
                 _store = HopsworksAliasStore(
                     feature_store(config.feature_store),
+                    system=config.name,
                     prefix=config.feature_group_stem,
                     dimension=config.embedding.dimension,
                 )
@@ -137,13 +139,17 @@ def merge(
     *,
     caller: Caller,
     name: str | None,
+    fence: Callable[[], None],
 ) -> dict[str, Any]:
     """Join ``others`` to ``into`` as ``caller``'s decision; returns the
     joined entity. The rows written carry their column's ``PII`` tag as it is
     now. Raises ``LookupError``, writing nothing, when one of them has no
-    spelling."""
+    spelling, and what :func:`~auto_ontology.entities.decisions.merge`
+    raises, ``fence``'s errors among them."""
     store = current(store, kind)
-    pinned = decisions.merge(store, kind, into, others, by=caller.username, name=name)
+    pinned = decisions.merge(
+        store, kind, into, others, by=caller.username, name=name, fence=fence
+    )
     return view(into, pinned, caller)
 
 
@@ -156,6 +162,7 @@ def split(
     caller: Caller,
     into: str | None,
     name: str | None,
+    fence: Callable[[], None],
 ) -> dict[str, Any]:
     """Move spelling ``key`` out of entity ``canonical_id`` as ``caller``'s
     decision, into entity ``into`` or a new one; returns the entity it moved
@@ -163,7 +170,9 @@ def split(
 
     Raises ``LookupError``, writing nothing, when the entity has no such
     spelling, the caller may not read it, or ``into`` has no spelling: a
-    spelling the caller may not see cannot be confirmed by guessing it.
+    spelling the caller may not see cannot be confirmed by guessing it. And
+    what :func:`~auto_ontology.entities.decisions.split` raises, ``fence``'s
+    errors among them.
     """
     store = current(store, kind)
     row = next(
@@ -177,7 +186,14 @@ def split(
     if row is None or not may_read_values(caller, personal=row.pii):
         raise LookupError(f"{kind.name} entity {canonical_id} has no such spelling")
     moved = decisions.split(
-        store, kind, canonical_id, key, by=caller.username, into=into, name=name
+        store,
+        kind,
+        canonical_id,
+        key,
+        by=caller.username,
+        into=into,
+        name=name,
+        fence=fence,
     )
     # Read back without the moved row: the read may not see the write yet.
     joined: Sequence[AliasRow] = (

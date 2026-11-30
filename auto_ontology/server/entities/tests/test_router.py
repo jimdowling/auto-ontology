@@ -81,6 +81,12 @@ def customer(catalog: seeded.Catalog) -> EntityType:
 def aliases(
     catalog: seeded.Catalog, customer: EntityType, monkeypatch: pytest.MonkeyPatch
 ) -> MemoryAliasStore:
+    """The Customer's spellings in the columns the model proposed for it:
+    a spelling of a column linked to no Term is withheld from everyone."""
+    from auto_ontology.dal import entity_columns as ec
+
+    for column in ("accounts.name", "accounts.contact_name", "customers.company"):
+        ec.propose(catalog.columns[column], customer.term_id)
     crm, billing = catalog.database("crm"), catalog.database("billing")
     store = MemoryAliasStore()
     store.write(
@@ -92,12 +98,19 @@ def aliases(
                 "e-ibm",
                 "IBM",
                 database=billing,
+                schema="main",
                 table="customers",
                 column="company",
             ),
             alias_row("Apple Inc", "e-apple", "Apple Inc", database=crm),
             alias_row(
-                "Apple", "e-apple", "Apple Inc", database=billing, table="customers"
+                "Apple",
+                "e-apple",
+                "Apple Inc",
+                database=billing,
+                schema="main",
+                table="customers",
+                column="company",
             ),
             alias_row(
                 "Jo Smith",
@@ -112,6 +125,7 @@ def aliases(
                 "e-jo",
                 "Jo Smith",
                 database=billing,
+                schema="main",
                 table="customers",
                 column="company",
             ),
@@ -547,6 +561,67 @@ def test_a_column_tagged_after_resolution_is_withheld_at_once(
     } == {"IBM", "Apple Inc"}
 
 
+def test_a_spelling_whose_column_link_went_is_withheld_from_everyone(
+    client: TestClient,
+    catalog: seeded.Catalog,
+    customer: EntityType,
+    aliases: MemoryAliasStore,
+) -> None:
+    from auto_ontology.dal import entity_columns as ec
+
+    path = f"/api/terms/{catalog.terms['Customer']}/entities"
+    assert "Apple Inc" in json.dumps(client.get(path, headers=_signed(OWNER)).json())
+
+    # The rows outlive the link: no resolve ran since it went.
+    ec.withdraw_proposals(catalog.tables["accounts"])
+    page = client.get(path, headers=_signed(OWNER)).json()
+
+    entities = {entity["id"]: entity for entity in page["data"]}
+    assert [s["raw_value"] for s in entities["e-ibm"]["spellings"]] == [
+        "International Business Machines Corp."
+    ]
+    assert (entities["e-apple"]["name"], entities["e-apple"]["withheld"]) == (None, 1)
+    assert "Apple Inc" not in json.dumps(page) and '"IBM"' not in json.dumps(page)
+
+
+def test_a_merge_refuses_409_when_a_spelling_was_decided_after_its_read(
+    client: TestClient,
+    catalog: seeded.Catalog,
+    customer: EntityType,
+    aliases: MemoryAliasStore,
+) -> None:
+    from dataclasses import replace
+
+    read = aliases.by_canonical
+    meanwhile: list[str] = []
+
+    def then_split(entity_type: EntityType, ids: object) -> list:
+        rows = read(entity_type, ids)
+        if not meanwhile:
+            meanwhile.append("split")
+            (apple,) = [r for r in rows if r.raw_value == "Apple"]
+            MemoryAliasStore.write(
+                aliases,
+                customer,
+                [replace(apple, canonical_id="e-new", method="person")],
+            )
+        return rows
+
+    aliases.by_canonical = then_split  # type: ignore[method-assign]
+
+    response = _post(
+        client,
+        f"/api/terms/{catalog.terms['Customer']}/entities/merge",
+        SCIENTIST,
+        {"into": "e-ibm", "others": ["e-apple"]},
+    )
+
+    assert response.status_code == 409, response.text
+    rows = {row.raw_value: row for row in aliases.read(customer)}
+    assert rows["Apple"].canonical_id == "e-new"
+    assert rows["IBM"].method == "normalised"
+
+
 def test_entities_answer_503_when_hopsworks_fails_a_read(
     client: TestClient,
     catalog: seeded.Catalog,
@@ -564,6 +639,7 @@ def test_entities_answer_503_when_hopsworks_fails_a_read(
     fs = FeatureStore()
     store = HopsworksAliasStore(
         fs,
+        system="sales",
         prefix="sales",
         dimension=64,
         feature=Feature,
@@ -674,3 +750,45 @@ def test_merge_and_split_wait_for_no_resolve_run_and_check_the_edit_first(
     assert merged.status_code == 200, merged.text
     rows = [row for stored in store.rows.values() for row in stored.values()]
     assert {row.method for row in rows} == {"person"}
+
+
+def test_a_merge_whose_lease_was_taken_over_before_its_write_writes_nothing(
+    served: tuple[TestClient, seeded.Catalog, MemoryAliasStore],
+    app_graph: AppGraph,
+) -> None:
+    from auto_ontology.dal import schema as s
+    from auto_ontology.dal.session import store as rondb
+    from auto_ontology.store import _db
+
+    client, found, store = served
+    read = store.by_canonical
+    taken: list[lease.Lease] = []
+
+    def then_taken_over(entity_type: EntityType, ids: object) -> list:
+        rows = read(entity_type, ids)
+        if not taken:
+            # The app's write stalled past its lease, and a resolve run took it.
+            rondb().query_write(
+                s.job_lease.update()
+                .where(s.job_lease.c.name == app_graph.lease_name)
+                .values(expires_at=_db.after(-5))
+            )
+            taken.append(lease.acquire(app_graph.lease_name, "resolve#8@job"))
+        return rows
+
+    store.by_canonical = then_taken_over  # type: ignore[method-assign]
+    try:
+        refused = _post(
+            client,
+            f"/api/terms/{found.terms['Customer']}/entities/merge",
+            SCIENTIST,
+            {"into": "e-ibm", "others": ["e-apple"]},
+        )
+    finally:
+        for held in taken:
+            held.release()
+
+    assert refused.status_code == 423, refused.text
+    assert refused.json()["holder"] == "resolve#8@job"
+    rows = [row for stored in store.rows.values() for row in stored.values()]
+    assert all(row.method != "person" for row in rows)

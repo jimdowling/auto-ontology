@@ -11678,7 +11678,7 @@
     },
     "/api/terms/{term_id}/entities": {
       "get": {
-        "description": "One page of a Term's entities, ordered by name, each with its\nspellings: where each is stored, how it was matched, and who decided it\nand when. ``total`` counts the Term's entities.\n\nA spelling the caller may not read is left out and counted in\n``withheld``: one from a column tagged ``PII`` now, and every spelling\nfor a reader. ``name`` is then null too. 404 when no Term has the id; 503\nwhen the alias feature groups cannot be opened or read.",
+        "description": "One page of a Term's entities, ordered by name, each with its\nspellings: where each is stored, how it was matched, and who decided it\nand when. ``total`` counts the Term's entities.\n\nA spelling the caller may not read is left out and counted in\n``withheld``: one from a column tagged ``PII`` now or no longer linked\nto the Term, and every spelling for a reader. ``name`` is then null too.\n404 when no Term has the id; 503 when the alias feature groups cannot be\nopened or read.",
         "operationId": "list_entities_api_terms__term_id__entities_get",
         "parameters": [
           {
@@ -11748,7 +11748,7 @@
     },
     "/api/terms/{term_id}/entities/merge": {
       "post": {
-        "description": "Join entities of a Term into one, as the caller's decision.\n\nEvery spelling of them is pinned to ``into``: no later resolution run\nmoves it. Returns the joined entity as the caller may see it. 404 when no\nTerm or entity has an id; 422 when nothing is left to join; 423 while a\npipeline job, the resolve job among them, holds the ontology; 503 when\nthe alias feature groups cannot be opened or read.",
+        "description": "Join entities of a Term into one, as the caller's decision.\n\nEvery spelling of them is pinned to ``into``: no later resolution run\nmoves it. Returns the joined entity as the caller may see it. 404 when no\nTerm or entity has an id; 409 when a spelling of them was decided again\nwhile the merge ran; 422 when nothing is left to join; 423 while a\npipeline job, the resolve job among them, holds the ontology; 503 when\nthe alias feature groups cannot be opened or read. A merge stopped by\n409 or 423 may have pinned some of the spellings already.",
         "operationId": "merge_entities_api_terms__term_id__entities_merge_post",
         "parameters": [
           {
@@ -11801,7 +11801,7 @@
     },
     "/api/terms/{term_id}/entities/{entity_id}/split": {
       "post": {
-        "description": "Move one spelling out of an entity of a Term, as the caller's decision:\ninto entity ``into``, or into a new entity of its own.\n\nThe spelling is pinned there: no later resolution run moves it back.\nReturns the entity it moved into as the caller may see it. 404 when no\nTerm or entity has an id, or the entity has no such spelling the caller\nmay read; 423 while a pipeline job, the resolve job among them, holds the\nontology; 503 when the alias feature groups cannot be opened or read.",
+        "description": "Move one spelling out of an entity of a Term, as the caller's decision:\ninto entity ``into``, or into a new entity of its own.\n\nThe spelling is pinned there: no later resolution run moves it back.\nReturns the entity it moved into as the caller may see it. 404 when no\nTerm or entity has an id, or the entity has no such spelling the caller\nmay read; 409 when the spelling, or the entity it joins, was decided\nagain while the split ran; 423 while a pipeline job, the resolve job\namong them, holds the ontology; 503 when the alias feature groups cannot\nbe opened or read.",
         "operationId": "split_spelling_api_terms__term_id__entities__entity_id__split_post",
         "parameters": [
           {

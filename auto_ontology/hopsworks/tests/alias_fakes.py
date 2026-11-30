@@ -4,7 +4,8 @@
 
 """A fake of the ``hopsworks`` client's feature store, enough for the alias
 feature groups: groups keyed by name and version, their online rows in a
-frame, and SQL on them run on SQLite."""
+frame, which a write to the offline store would fail, and SQL on them run on
+SQLite."""
 
 from __future__ import annotations
 
@@ -54,6 +55,8 @@ class FeatureGroup:
         self.removed: list[pd.DataFrame] = []
         self.statuses = ["UPSERTED"]
         self.write_options: dict[str, Any] = {}
+        #: Refuses every read from the vector database when set.
+        self.read_failure: Exception | None = None
 
     def _check_types(self, frame: pd.DataFrame) -> None:
         # hsfs refuses a frame whose int64 column feeds an ``int`` feature.
@@ -61,7 +64,13 @@ class FeatureGroup:
             if feature.type == "int" and feature.name in frame:
                 assert str(frame[feature.name].dtype) == "int32", feature.name
 
-    def insert(self, frame: pd.DataFrame, write_options: dict[str, Any]) -> None:
+    def insert(
+        self,
+        frame: pd.DataFrame,
+        storage: str | None = None,
+        write_options: dict[str, Any] | None = None,
+    ) -> None:
+        assert storage == "online", "the offline store would keep the rows"
         self._check_types(frame)
         self.write_options = write_options
         both = [self.frame, frame] if len(self.frame) else [frame]
@@ -85,6 +94,14 @@ class FeatureGroup:
                 for row in self.frame[key].itertuples(index=False, name=None)
             ]
         ].reset_index(drop=True)
+
+    def read(self, online: bool, dataframe_type: str) -> pd.DataFrame:
+        """The group's rows, as an embedding index's group answers a read
+        online: from the vector database."""
+        assert online and dataframe_type == "pandas"
+        if self.read_failure is not None:
+            raise self.read_failure
+        return self.frame.copy()
 
     def find_neighbors(
         self, vector: list[float], k: int

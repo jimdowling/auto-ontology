@@ -209,3 +209,15 @@ def test_a_holder_that_stops_renewing_is_fenced_after_its_time_to_live() -> None
             _locked_check(lease)
     # The stalled holder's release left the new holder's row alone.
     _locked_check(taken)
+
+
+def test_confirm_is_a_locked_check_of_its_own_and_fails_after_a_takeover() -> None:
+    first = leases.acquire(holder="app")
+    first.confirm()
+    _expire()
+    second = leases.acquire(holder="resolve#3@job")
+
+    with pytest.raises(LeaseLostError):
+        first.confirm()
+    assert first.lost
+    second.confirm()

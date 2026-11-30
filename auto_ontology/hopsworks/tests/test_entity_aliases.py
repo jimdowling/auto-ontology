@@ -9,12 +9,15 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from typing import Any
 
+import pandas as pd
 import pytest
 
 from auto_ontology.entities.aliases import (
     AliasRow,
     EntityType,
     alias_feature_group,
+    owner_of,
+    owner_phrase,
     term_key,
     vector_feature_group,
 )
@@ -24,6 +27,7 @@ from auto_ontology.hopsworks.entity_aliases import (
     KEY,
     AliasIngestionError,
     HopsworksAliasStore,
+    record_of,
 )
 from auto_ontology.hopsworks.tests.alias_fakes import (
     ClientError,
@@ -72,6 +76,7 @@ def fs() -> FeatureStore:
 def store(fs: FeatureStore) -> HopsworksAliasStore:
     return HopsworksAliasStore(
         fs,
+        system="sales",
         prefix="sales",
         dimension=2,
         feature=Feature,
@@ -278,6 +283,7 @@ def _store(
     project's record of the keywords it set, which every process shares."""
     return HopsworksAliasStore(
         fs,
+        system=prefix.replace("_", "-"),
         prefix=prefix,
         dimension=2,
         feature=Feature,
@@ -309,22 +315,14 @@ def test_systems_whose_stem_and_term_join_alike_keep_their_rows_apart(fs) -> Non
     assert [row.raw_value for row in sales.read(eu_customer)] == ["IBM"]
     assert [row.raw_value for row in sales_eu.read(customer)] == ["Apple"]
     # Teardown tells a system's groups from another's by the description.
-    described = {created["name"]: created["description"] for created in fs.created}
-
-    def named(system: str) -> set[str]:
-        return {
-            name
-            for name, text in described.items()
-            if f"of ontology system {system}:" in text
-        }
-
-    assert named("sales") == {
-        alias_feature_group(eu_customer, "sales"),
-        vector_feature_group(eu_customer, "sales"),
+    owners = {
+        created["name"]: owner_of(created["description"]) for created in fs.created
     }
-    assert named("sales_eu") == {
-        alias_feature_group(customer, "sales_eu"),
-        vector_feature_group(customer, "sales_eu"),
+    assert owners == {
+        alias_feature_group(eu_customer, "sales"): ("sales", "term-a"),
+        vector_feature_group(eu_customer, "sales"): ("sales", "term-a"),
+        alias_feature_group(customer, "sales_eu"): ("sales-eu", "term-b"),
+        vector_feature_group(customer, "sales_eu"): ("sales-eu", "term-b"),
     }
 
 
@@ -351,8 +349,8 @@ def test_the_descriptions_name_the_system_and_the_term_whatever_its_length(
     for created in fs.created:
         description = created["description"]
         assert len(description) <= 256
-        assert "of ontology system sales:" in description
-        assert "(term-9)" in description
+        assert "ontology system sales; term term-9: " in description
+        assert owner_of(description) == ("sales", "term-9")
 
 
 def test_a_failing_feature_store_is_not_an_absent_group(fs, store) -> None:
@@ -432,3 +430,137 @@ def test_clearing_a_store_removes_its_rows_and_their_vectors(fs, store) -> None:
     assert fs.groups[(ALIASES, 1)].keywords == ["sales"]
     assert other.clear(term_key(CUSTOMER.term_id)) == 0
     assert other.clear(term_key("no-such-term")) == 0
+
+
+def test_rows_and_their_vectors_go_to_the_online_store_only(fs, store) -> None:
+    # The fake refuses an insert that would reach the offline store too.
+    store.write(CUSTOMER, [_row("IBM")])
+
+    for name in (ALIASES, VECTORS):
+        group = fs.groups[(name, 1)]
+        assert len(group.frame) == 1
+        assert group.write_options["start_offline_materialization"] is False
+
+
+def _planted(fs: FeatureStore, name: str, description: str, raw: str) -> None:
+    """A group of ``name`` that this store did not make, holding one row."""
+    group = fs.get_or_create_feature_group(
+        name=name,
+        version=1,
+        features=[Feature(c, "string") for c in COLUMNS],
+        primary_key=list(KEY),
+        description=description,
+    )
+    group.insert(
+        pd.DataFrame([{**record_of(_row(raw)), "source_version": 1}]).astype(
+            {"source_version": "int32"}
+        ),
+        storage="online",
+        write_options={},
+    )
+
+
+def test_a_listed_group_is_taken_only_when_its_description_names_the_term(
+    fs, store
+) -> None:
+    key = term_key(CUSTOMER.term_id)
+    # Named as CUSTOMER's under an earlier name, as another Term's whose id
+    # hashes to the same key would be, and as another system's.
+    _planted(
+        fs,
+        f"sales_client_{key}_entity_alias",
+        f"Entity aliases of {owner_phrase('sales', 'term-77')}: the spellings",
+        "Contoso",
+    )
+    _planted(
+        fs,
+        f"sales_supplier_{key}_entity_alias",
+        f"Entity aliases of {owner_phrase('sales-eu', CUSTOMER.term_id)}: x",
+        "Fabrikam",
+    )
+
+    assert store.read(CUSTOMER) == []
+    store.write(CUSTOMER, [_row("IBM")])
+    assert [row.raw_value for row in store.read(CUSTOMER)] == ["IBM"]
+    assert store.stored() == {key: ALIASES}
+
+
+def test_a_group_made_before_descriptions_named_an_owner_still_serves(fs) -> None:
+    _planted(
+        fs,
+        ALIASES,
+        "Entity aliases of ontology system sales: the spellings in its sources "
+        "of the entities of Term Customer (term-1), and the entity each names",
+        "IBM",
+    )
+    store = _store(fs, "sales")
+
+    assert [row.raw_value for row in store.read(CUSTOMER)] == ["IBM"]
+    assert store.stored() == {term_key(CUSTOMER.term_id): ALIASES}
+    assert _store(fs, "sales_eu").stored() == {}
+
+
+def test_a_group_of_the_name_that_another_term_owns_is_refused(fs) -> None:
+    _planted(
+        fs,
+        ALIASES,
+        f"Entity aliases of {owner_phrase('sales', 'term-77')}: the spellings",
+        "Contoso",
+    )
+
+    with pytest.raises(AliasesUnavailable):
+        _store(fs, "sales").read(CUSTOMER)
+
+
+def test_vector_keys_are_the_vector_groups_own(fs, store) -> None:
+    assert store.vector_keys(CUSTOMER) == set()
+    store.write(
+        CUSTOMER,
+        [_row("IBM"), _row("Apple", embedding=(0.0, 1.0), normalized_value="apple")],
+    )
+    store.delete(CUSTOMER, [("accounts", 1, "name", "Apple")])
+
+    assert store.vector_keys(CUSTOMER) == {"ibm", "apple"}
+
+    fs.groups[(VECTORS, 1)].read_failure = ClientError(503)
+    with pytest.raises(AliasesUnavailable):
+        store.vector_keys(CUSTOMER)
+
+
+def test_clearing_removes_every_vector_whatever_rows_are_left(fs, store) -> None:
+    store.write(
+        CUSTOMER,
+        [_row("IBM"), _row("Apple", embedding=(0.0, 1.0), normalized_value="apple")],
+    )
+    # An earlier clear removed the rows and stopped before the vectors.
+    store.delete(
+        CUSTOMER, [("accounts", 1, "name", "IBM"), ("accounts", 1, "name", "Apple")]
+    )
+
+    assert store.clear(term_key(CUSTOMER.term_id)) == 0
+
+    assert fs.groups[(VECTORS, 1)].frame.empty
+
+
+def test_a_system_whose_stem_is_too_long_for_a_name_still_has_its_groups(fs) -> None:
+    slug = "sales-ontology-of-the-northern-region-west"
+    stem = slug.replace("-", "_")
+    store = HopsworksAliasStore(
+        fs,
+        system=slug,
+        prefix=stem,
+        dimension=2,
+        feature=Feature,
+        embedding_index=lambda name, dimension: ("index", name, dimension),
+        marks=Marks(),
+    )
+
+    store.write(CUSTOMER, [_row("IBM")])
+
+    assert [row.raw_value for row in store.read(CUSTOMER)] == ["IBM"]
+    for created in fs.created:
+        assert len(created["name"]) <= 63
+        assert owner_of(created["description"]) == (slug, CUSTOMER.term_id)
+    assert store.stored() == {
+        term_key(CUSTOMER.term_id): alias_feature_group(CUSTOMER, stem)
+    }

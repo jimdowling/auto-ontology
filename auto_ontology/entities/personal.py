@@ -11,7 +11,10 @@ from the current tags of the columns the rows are stored in
 (:func:`personal_columns`, read from the graph), through
 :class:`CurrentPersonalData`. A row is personal data when its column is
 tagged now or the row says it is: a column untagged since then stays
-withheld until the resolve job rewrites its rows.
+withheld until the resolve job rewrites its rows. A row whose column the
+graph read no longer links to the Term (the column or its link was removed,
+or a newer generation added it) has no tag to read, and is taken for
+personal data too.
 """
 
 from __future__ import annotations
@@ -60,9 +63,11 @@ class PersonalColumns:
         return where in self.tagged if where in self.linked else None
 
     def __call__(self, row: AliasRow) -> bool:
-        """Whether ``row`` is personal data: its column is tagged now, or the
-        row recorded that it was."""
-        return row.pii or row.location[:4] in self.tagged
+        """Whether ``row`` is personal data: its column is tagged now, the
+        row recorded that it was, or the column is not linked, so whether it
+        is cannot be told."""
+        where = row.location[:4]
+        return row.pii or where in self.tagged or where not in self.linked
 
 
 def personal_columns(term_ids: Iterable[str]) -> PersonalColumns:
@@ -145,6 +150,9 @@ class CurrentPersonalData:
 
     def drop_vectors(self, entity_type: EntityType, values: Collection[str]) -> int:
         return self._store.drop_vectors(entity_type, values)
+
+    def vector_keys(self, entity_type: EntityType) -> set[str]:
+        return self._store.vector_keys(entity_type)
 
     def stored(self) -> dict[str, str]:
         return self._store.stored()

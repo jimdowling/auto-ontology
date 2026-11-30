@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from datetime import UTC, datetime
 
 import pytest
@@ -16,6 +17,7 @@ from auto_ontology.entities.aliases import (
     EntityType,
     MemoryAliasStore,
     alias_feature_group,
+    group_stem,
     is_alias_group_of,
     term_key,
     vector_feature_group,
@@ -171,8 +173,28 @@ def test_alias_feature_group_names() -> None:
             "_entity_vectors"
         )
         assert aliases.startswith(prefix)
-    with pytest.raises(ValueError, match="too long"):
-        alias_feature_group(CUSTOMER, "s" * 40)
+
+
+def test_a_stem_too_long_for_a_name_is_cut_with_a_hash_of_the_whole() -> None:
+    key = term_key("term-1")
+    whole = "s" * 39
+    assert alias_feature_group(CUSTOMER, whole) == f"{whole}_{key}_entity_alias"
+    # Stems of slugs the factory accepts, longer than the term key leaves
+    # room for, the first two alike up to the cut.
+    region = "sales_ontology_of_the_northern_region"
+    names = set()
+    for stem in (f"{region}_west", f"{region}_east", "x" * 50):
+        aliases = alias_feature_group(CUSTOMER, stem)
+        vectors = vector_feature_group(CUSTOMER, stem)
+        assert len(vectors) <= 63 and len(aliases) <= 63
+        cut = group_stem(stem)
+        assert (
+            len(cut) <= 30 and cut[-8:] == hashlib.sha256(stem.encode()).hexdigest()[:8]
+        )
+        assert aliases == f"{cut}_customer_{key}_entity_alias"
+        assert is_alias_group_of(aliases, CUSTOMER, stem)
+        names.add(aliases)
+    assert len(names) == 3
 
 
 def test_terms_whose_names_normalise_alike_get_groups_of_their_own() -> None:

@@ -119,6 +119,21 @@ class Lease:
             self._lost.set()
             self.check()
 
+    def confirm(self) -> None:
+        """:meth:`lock` in a transaction of its own: whether this token is
+        the lease's live one now, before an effect outside the database that
+        only the holder may have. Proves nothing about the moment after.
+
+        Raises :class:`LeaseLostError` when it is not. A database error is
+        raised and decides nothing.
+        """
+
+        def locked() -> None:
+            with write_transaction():
+                self.lock()
+
+        _db.retrying(locked)
+
     def renew(self) -> bool:
         """Move the expiry a time to live ahead of the database's clock.
 

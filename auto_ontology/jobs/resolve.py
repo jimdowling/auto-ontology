@@ -15,10 +15,17 @@ gone are removed; a row a person decided is never written over or removed.
 A column tagged ``PII`` is resolved only while the ``entity_resolution_pii``
 switch is on; its values are then never embedded or shown to the model, and
 the alias feature group carries the ``pii`` keyword. A row the run does not
-resolve, a person's included, takes its column's tag as it is now, and a
-spelling that became personal data loses the embedding of its form, removed
-row or not. The model sees a value with up to three other text columns of one
-source row holding it, never a column tagged ``PII``.
+resolve, a person's included, takes its column's tag as it is now. Each run
+then reconciles the type's embeddings with its rows: a normalised form keeps
+its embedding only while a row it keeps has the form and no row with the
+form is personal data (:mod:`auto_ontology.entities.personal`), so the
+embeddings of forms that became personal data, and of forms no row has any
+more, go, whatever an earlier run left. The model sees a value with up to
+three other text columns of one source row holding it, never a column tagged
+``PII``.
+
+The alias store is written only while the run holds the writer lease, which
+is checked right before each write (``Resolver.fence``).
 
 A Term that has an alias store and no certified column any more (its last
 one rejected) has its store emptied, a person's decisions included.
@@ -44,6 +51,7 @@ from typing import TYPE_CHECKING, Any
 from auto_ontology.entities.aliases import (
     RAW_VALUE_LIMIT,
     AliasKey,
+    AliasRow,
     AliasStore,
     ColumnRef,
     EntityType,
@@ -58,7 +66,7 @@ from auto_ontology.entities.engine import (
     resolve_type,
 )
 from auto_ontology.entities.pairs import METHOD_PERSON
-from auto_ontology.entities.personal import personal_columns
+from auto_ontology.entities.personal import PersonalColumns, personal_columns
 from auto_ontology.jobs.runtime import pipeline
 
 if TYPE_CHECKING:
@@ -231,13 +239,26 @@ def _rows(read: ColumnRead, values: Sequence[Any]) -> list[tuple[str, dict[str, 
     return rows
 
 
+def _embeddable(rows: Iterable[AliasRow], personal: PersonalColumns) -> set[str]:
+    """The normalised forms of ``rows`` that may have an embedding: those of
+    a row that is not personal data, as ``personal`` tells, and of no row
+    that is."""
+    public: set[str] = set()
+    private: set[str] = set()
+    for row in rows:
+        (private if personal(row) else public).add(row.normalized_value)
+    return public - private
+
+
 @dataclass
 class Resolver:
     """Resolves every entity type with certified columns into ``store``.
 
     ``connector_for`` finds a catalog database's connector, ``mounted`` a
     table's feature group. ``embed`` and ``adjudicate`` may be ``None``:
-    uncertain pairs then stay apart.
+    uncertain pairs then stay apart. ``fence`` runs right before each write
+    of ``store`` and raises to stop the type's resolution
+    (:func:`~auto_ontology.store.context.confirm_writer` in a job).
     """
 
     store: AliasStore
@@ -249,6 +270,7 @@ class Resolver:
     max_values: int = MAX_VALUES
     decided_by: str = "entity_resolution"
     now: Callable[[], datetime] = lambda: datetime.now(UTC)
+    fence: Callable[[], None] = lambda: None
 
     def run(self, only: str | None = None) -> tuple[list[Report], int]:
         """Resolve every type, or only Term ``only``, then empty the alias
@@ -443,17 +465,30 @@ class Resolver:
             and (now := columns.tagged_now(row)) is not None
             and now != row.pii
         ]
-        written = self.store.write(entity_type, [*resolution.changed, *retagged])
-        deleted = self.store.delete(entity_type, stale) if stale else 0
-        # Removed or not, a spelling that became personal data loses the
-        # embedding of its form.
-        became_personal = {
-            row.normalized_value for row in previous if not row.pii and columns(row)
-        }
-        if became_personal:
-            self.store.drop_vectors(entity_type, became_personal)
         kept = {row.key: row for row in previous if row.key not in gone}
         kept.update((row.key, row) for row in [*resolution.rows, *retagged])
+        embeddable = _embeddable(kept.values(), columns)
+        changed = [
+            row if row.normalized_value in embeddable else replace(row, embedding=None)
+            for row in [*resolution.changed, *retagged]
+        ]
+        # Before the rows change: a run cut short then leaves the next one the
+        # rows that name these forms, which the vector listing may not reach.
+        unwanted = (
+            self.store.vector_keys(entity_type)
+            | {row.normalized_value for row in previous if not row.pii}
+        ) - embeddable
+        if unwanted:
+            self.fence()
+            self.store.drop_vectors(entity_type, unwanted)
+        written = 0
+        if changed:
+            self.fence()
+            written = self.store.write(entity_type, changed)
+        deleted = 0
+        if stale:
+            self.fence()
+            deleted = self.store.delete(entity_type, stale)
         holds_pii = any(row.pii for row in kept.values())
         if written or deleted or holds_pii:
             self.store.mark_pii(entity_type, holds_pii)
@@ -547,12 +582,14 @@ def configured_resolver() -> Resolver:
     from auto_ontology.hopsworks.config import load
     from auto_ontology.hopsworks.entity_aliases import HopsworksAliasStore
     from auto_ontology.infra.feature_flags import is_entity_resolution_pii_enabled
+    from auto_ontology.store.context import confirm_writer
     from auto_ontology.store.lease import default_holder
 
     config = load()
     return Resolver(
         store=HopsworksAliasStore(
             feature_store(config.feature_store),
+            system=config.name,
             prefix=config.feature_group_stem,
             dimension=config.embedding.dimension,
         ),
@@ -562,6 +599,7 @@ def configured_resolver() -> Resolver:
         adjudicate=ModelAdjudicator(_ask),
         allow_pii=is_entity_resolution_pii_enabled(),
         decided_by=default_holder(),
+        fence=confirm_writer,
     )
 
 

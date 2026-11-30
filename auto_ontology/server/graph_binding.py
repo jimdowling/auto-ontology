@@ -393,6 +393,26 @@ def writing(request: Request) -> Iterator[None]:
         yield
 
 
+def confirm_writer(request: Request) -> None:
+    """Require the write a ``manual`` route entered with :func:`writing` to
+    hold the lease still, by the database's clock, right before the route
+    changes what the lease guards outside the graph.
+
+    Raises :class:`LeaseHeldError`, answered 423 and naming who holds the
+    lease now when anyone does, when the write lost it. Blocking. In an app
+    without a graph service, checks nothing.
+    """
+    service = _service(request)
+    if service is None:
+        return
+    try:
+        context.confirm_writer()
+    except LeaseLostError as error:
+        writes = _writes(request, service)
+        _refuse_if_held(writes)
+        raise LeaseHeldError(writes.lease_name or "graph") from error
+
+
 def reading(request: Request) -> AbstractContextManager[Any]:
     """Pin the accepted generation for the block, for a ``manual`` route.
     In an app without a graph service, binds nothing."""

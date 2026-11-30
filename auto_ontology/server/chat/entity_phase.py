@@ -15,7 +15,9 @@ reads them from the store. Rows of personal data are not looked at unless the
 asking member may read them, which the app decides
 (:func:`~auto_ontology.server.authz.may_read_values`) and passes in. A row is
 personal data when its column is tagged ``PII`` now, read from the store with
-the types (:mod:`auto_ontology.entities.personal`), or the row says so.
+the types (:mod:`auto_ontology.entities.personal`), when the row says so, and
+when the generation the worker reads links its column to no Term of the
+types, as for a row resolved from a column linked after that generation.
 
 Each entity found (:func:`~auto_ontology.entities.mentions.find_mentions`)
 gives the agent one value anchor per spelling, of the database the question
@@ -222,6 +224,7 @@ def configured() -> EntityPhase:
         config = load()
         return HopsworksAliasStore(
             feature_store(config.feature_store),
+            system=config.name,
             prefix=config.feature_group_stem,
             dimension=config.embedding.dimension,
         )

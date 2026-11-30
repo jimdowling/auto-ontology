@@ -329,23 +329,38 @@ def _tag_pii(column_id: str) -> None:
     attach_tag(tag_id=tag["id"], kind=TARGET_COLUMN, item_id=column_id)
 
 
-def test_a_column_tagged_after_resolution_loses_its_vectors_pinned_rows_included(
-    world,
-) -> None:
-    from auto_ontology.entities import decisions
-    from auto_ontology.entities.aliases import vector_feature_group
+def _hopsworks_store() -> tuple[Any, Any]:
+    """An alias store on a fake feature store, and the fake."""
     from auto_ontology.hopsworks.entity_aliases import HopsworksAliasStore
     from auto_ontology.hopsworks.tests.alias_fakes import Feature, FeatureStore, Marks
 
     fs = FeatureStore()
     store = HopsworksAliasStore(
         fs,
+        system="sales",
         prefix="sales",
         dimension=64,
         feature=Feature,
         embedding_index=lambda name, dimension: (name, dimension),
         marks=Marks(),
     )
+    return store, fs
+
+
+def _vector_forms(fs: Any, entity_type: EntityType) -> set[str]:
+    from auto_ontology.entities.aliases import vector_feature_group
+
+    vectors = fs.groups[(vector_feature_group(entity_type, "sales"), 1)]
+    return set(vectors.frame["normalized_value"])
+
+
+def test_a_column_tagged_after_resolution_loses_its_vectors_pinned_rows_included(
+    world,
+) -> None:
+    from auto_ontology.entities import decisions
+    from auto_ontology.entities.aliases import vector_feature_group
+
+    store, fs = _hopsworks_store()
     customer = world["customer"]
     _resolver(world, store=store).run(customer.name)
     rows = _by_raw(store, customer)
@@ -361,11 +376,98 @@ def test_a_column_tagged_after_resolution_loses_its_vectors_pinned_rows_included
     _resolver(world, store=store).run(customer.name)
 
     after = _by_raw(store, customer)
-    assert not forms & set(vectors.frame["normalized_value"])
+    # TAILSPIN TOYS INC, in a column that is not personal data, has the form
+    # of Tailspin Toys, whose row went.
+    assert forms & set(vectors.frame["normalized_value"]) == {"tailspin toys"}
     # The person's row stays, as personal data now; the computed ones go.
     assert (after["Apple Inc"].method, after["Apple Inc"].pii) == ("person", True)
     assert {"IBM", "I.B.M.", "Fabrikam Inc", "Tailspin Toys"}.isdisjoint(after)
     assert not any(row.pii for raw, row in after.items() if raw != "Apple Inc")
+
+
+def test_a_vector_no_row_has_goes_with_the_next_run(world) -> None:
+    from auto_ontology.entities.aliases import vector_feature_group
+    from auto_ontology.hopsworks.entity_aliases import VECTOR_COLUMNS, frame_of
+
+    store, fs = _hopsworks_store()
+    customer = world["customer"]
+    _resolver(world, store=store).run(customer.name)
+    # Left by a run cut short after its spelling's row was removed.
+    vectors = fs.groups[(vector_feature_group(customer, "sales"), 1)]
+    vectors.insert(
+        frame_of(
+            [{"normalized_value": "contoso", "embedding": [0.5] * 64}], VECTOR_COLUMNS
+        ),
+        storage="online",
+        write_options={},
+    )
+
+    _resolver(world, store=store).run(customer.name)
+
+    assert "contoso" not in _vector_forms(fs, customer)
+    assert "fabrikam" in _vector_forms(fs, customer)
+
+
+def test_a_retag_cut_short_before_its_vectors_went_loses_them_on_the_next_run(
+    world,
+) -> None:
+    from auto_ontology.entities.aliases import alias_feature_group
+
+    store, fs = _hopsworks_store()
+    customer = world["customer"]
+    _resolver(world, store=store).run(customer.name)
+    forms = {
+        row.normalized_value
+        for row in store.read(customer)
+        if row.table_name == "accounts"
+    }
+    _tag_pii(world["catalog"].columns["accounts.name"])
+    # The earlier run wrote the rows as personal data and stopped there.
+    aliases = fs.groups[(alias_feature_group(customer, "sales"), 1)]
+    aliases.frame.loc[aliases.frame["table_name"] == "accounts", "pii"] = True
+
+    _resolver(world, store=store).run(customer.name)
+
+    assert forms & _vector_forms(fs, customer) == {"tailspin toys"}
+
+
+def test_a_changed_public_spelling_never_embeds_the_form_of_a_personal_one(
+    world,
+) -> None:
+    from auto_ontology.entities import decisions
+
+    store, fs = _hopsworks_store()
+    customer = world["customer"]
+    _resolver(world, store=store).run(customer.name)
+    apple = _by_raw(store, customer)["Apple Inc"]
+    decisions.split(store, customer, apple.canonical_id, apple.key, by="ada")
+    _tag_pii(world["catalog"].columns["accounts.name"])
+    _resolver(world, store=store).run(customer.name)
+    assert _by_raw(store, customer)["Apple Inc"].pii
+    assert "apple" not in _vector_forms(fs, customer)
+
+    billing = world["connectors"][world["catalog"].database("billing")]
+    billing.connection.execute(
+        "INSERT INTO customers VALUES (5, 'APPLE INC', 'Cupertino')"
+    )
+    _resolver(world, store=store).run(customer.name)
+
+    assert not _by_raw(store, customer)["APPLE INC"].pii
+    assert "apple" not in _vector_forms(fs, customer)
+
+
+def test_a_run_that_lost_the_lease_writes_nothing(world) -> None:
+    from auto_ontology.store.context import confirm_writer
+
+    store = MemoryAliasStore()
+
+    # The test's binding is a job whose lease was never taken.
+    reports, failed = _resolver(world, store=store, fence=confirm_writer).run(
+        world["customer"].name
+    )
+
+    assert (reports, failed) == ([], 1)
+    assert store.rows == {}
 
 
 def test_a_term_whose_last_certified_column_is_rejected_loses_its_aliases(

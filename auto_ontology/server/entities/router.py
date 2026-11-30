@@ -15,7 +15,9 @@ Merging and splitting rewrite alias rows, which the resolve job rewrites too:
 they bind themselves (``manual`` in ``route_graph.json``) and, after the edit
 check on the accepted generation, hold the writer lease while they read and
 write the rows, so a resolve run in progress refuses them (423) and none
-starts until they end.
+starts until they end. Right before each write of the rows they check that
+they hold the lease still (423 when another writer took it over) and that
+none of the rows was decided again since they read it (409).
 """
 
 from __future__ import annotations
@@ -31,7 +33,11 @@ from auto_ontology.dal import entity_columns as links
 from auto_ontology.dal import schema as s
 from auto_ontology.dal.datasources import fetch_parent_table_id_for_column
 from auto_ontology.entities.aliases import AliasStore, EntityType
-from auto_ontology.entities.errors import AliasesUnavailable, CertifiedForAnotherTerm
+from auto_ontology.entities.errors import (
+    AliasesUnavailable,
+    CertifiedForAnotherTerm,
+    DecidedMeanwhile,
+)
 from auto_ontology.server import graph_binding
 from auto_ontology.server.authz import current_caller
 from auto_ontology.server.entities import service
@@ -116,13 +122,19 @@ def _store() -> AliasStore:
 @contextmanager
 def _aliases_answering() -> Iterator[None]:
     """Answer 503 when Hopsworks fails a read of the alias feature groups,
-    which is never an empty result."""
+    which is never an empty result, and 409 when a decision finds a row it
+    read decided again."""
     try:
         yield
     except AliasesUnavailable as error:
         logger.warning("Cannot read the entity aliases: %s", error)
         raise HTTPException(
             status_code=503, detail="The entity aliases cannot be read"
+        ) from error
+    except DecidedMeanwhile as error:
+        raise HTTPException(
+            status_code=409,
+            detail="The entities changed since they were read: read them again",
         ) from error
 
 
@@ -257,9 +269,10 @@ def list_entities(
     and when. ``total`` counts the Term's entities.
 
     A spelling the caller may not read is left out and counted in
-    ``withheld``: one from a column tagged ``PII`` now, and every spelling
-    for a reader. ``name`` is then null too. 404 when no Term has the id; 503
-    when the alias feature groups cannot be opened or read.
+    ``withheld``: one from a column tagged ``PII`` now or no longer linked
+    to the Term, and every spelling for a reader. ``name`` is then null too.
+    404 when no Term has the id; 503 when the alias feature groups cannot be
+    opened or read.
     """
     kind = _entity_type(term_id)
     store = _store()
@@ -275,9 +288,11 @@ def merge_entities(request: Request, term_id: str, body: EntityMerge) -> dict:
 
     Every spelling of them is pinned to ``into``: no later resolution run
     moves it. Returns the joined entity as the caller may see it. 404 when no
-    Term or entity has an id; 422 when nothing is left to join; 423 while a
+    Term or entity has an id; 409 when a spelling of them was decided again
+    while the merge ran; 422 when nothing is left to join; 423 while a
     pipeline job, the resolve job among them, holds the ontology; 503 when
-    the alias feature groups cannot be opened or read.
+    the alias feature groups cannot be opened or read. A merge stopped by
+    409 or 423 may have pinned some of the spellings already.
     """
     others = sorted({other for other in body.others if other != body.into})
     with graph_binding.reading(request):
@@ -296,6 +311,7 @@ def merge_entities(request: Request, term_id: str, body: EntityMerge) -> dict:
                     others,
                     caller=current_caller(request),
                     name=body.name,
+                    fence=lambda: graph_binding.confirm_writer(request),
                 )
         except LookupError as error:
             raise HTTPException(status_code=404, detail="Entity not found") from error
@@ -314,8 +330,10 @@ def split_spelling(
     The spelling is pinned there: no later resolution run moves it back.
     Returns the entity it moved into as the caller may see it. 404 when no
     Term or entity has an id, or the entity has no such spelling the caller
-    may read; 423 while a pipeline job, the resolve job among them, holds the
-    ontology; 503 when the alias feature groups cannot be opened or read.
+    may read; 409 when the spelling, or the entity it joins, was decided
+    again while the split ran; 423 while a pipeline job, the resolve job
+    among them, holds the ontology; 503 when the alias feature groups cannot
+    be opened or read.
     """
     with graph_binding.reading(request):
         _editable(request, term_id)
@@ -333,6 +351,7 @@ def split_spelling(
                     caller=current_caller(request),
                     into=body.into,
                     name=body.name,
+                    fence=lambda: graph_binding.confirm_writer(request),
                 )
         except LookupError as error:
             raise HTTPException(

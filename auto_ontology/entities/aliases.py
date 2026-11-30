@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+import re
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -44,6 +45,15 @@ _VECTORS_SUFFIX = "_entity_vectors"
 #: Longest ``source`` and ``raw_value``: they are the online table's key.
 SOURCE_LIMIT = 255
 RAW_VALUE_LIMIT = 255
+#: Rows per write of a store: one insert into a feature group, at most.
+BATCH = 5000
+#: Longest system stem a group's name keeps whole: with the separator, the
+#: term key and the longer suffix it fills Hopsworks' name limit.
+_STEM_LIMIT = NAME_LIMIT - 1 - 8 - len(_VECTORS_SUFFIX)
+#: What a longer stem is cut to, its hash included, leaving 8 characters of
+#: the Term's name in the group's name.
+_CUT_STEM = _STEM_LIMIT - 9
+_OWNER = re.compile(r"\bontology system ([^\s;]+); term ([^\s:;]+)")
 
 #: Where a written fact came from, as the graph's ``src`` property names it
 #: (plan D29), by the method that matched the alias.
@@ -69,34 +79,51 @@ def term_key(term_id: str) -> str:
     return hashlib.sha256(term_id.encode()).hexdigest()[:8]
 
 
+def owner_phrase(system: str, term_id: str) -> str:
+    """What the description of each alias and vector feature group says of
+    whose it is: ``ontology system <slug>; term <Term id>``, the system's
+    slug and the Term's whole id, which its name holds only a hash of."""
+    return f"ontology system {system}; term {term_id}"
+
+
+def owner_of(description: str | None) -> tuple[str, str] | None:
+    """The system slug and Term id of :func:`owner_phrase` in a feature
+    group's description, or ``None`` when it has none: a group made before
+    descriptions carried it, or not an alias store's."""
+    found = _OWNER.search(description or "")
+    return (found[1], found[2]) if found else None
+
+
+def group_stem(prefix: str) -> str:
+    """The system's feature-group stem ``prefix`` as the names of its alias
+    feature groups begin: whole up to 39 characters, else its first ones and
+    ``_`` and 8 hex digits of the SHA-256 of the whole stem, 30 in all."""
+    if len(prefix) <= _STEM_LIMIT:
+        return prefix
+    return _cut(prefix, _CUT_STEM, prefix)
+
+
 def _base(entity_type: EntityType, prefix: str) -> str:
-    head = f"{prefix}_" if prefix else ""
+    head = f"{group_stem(prefix)}_" if prefix else ""
     key = term_key(entity_type.term_id)
     # Both groups share the base, so it is cut for the longer suffix.
     room = NAME_LIMIT - len(_VECTORS_SUFFIX) - len(head) - len(key) - 1
     slug = valid_name(entity_type.name)[: max(room, 0)].rstrip("_")
-    base = f"{head}{slug}_{key}" if slug else f"{head}{key}"
-    if len(base) + len(_VECTORS_SUFFIX) > NAME_LIMIT:
-        raise ValueError(
-            f"The feature group stem {prefix!r} is too long to name entity alias "
-            f"feature groups: at most {NAME_LIMIT - len(_VECTORS_SUFFIX) - len(key) - 1} "
-            "characters"
-        )
-    return base
+    return f"{head}{slug}_{key}" if slug else f"{head}{key}"
 
 
 def alias_feature_group(entity_type: EntityType, prefix: str = "") -> str:
     """The alias feature group of ``entity_type`` as a new one is named:
-    ``<prefix>_<term slug>_<term key>_entity_alias``, where the term key is
-    :func:`term_key` of the Term's id and the slug of its name is cut so the
-    whole fits Hopsworks' name limit. ``prefix`` is the system's
-    feature-group stem.
+    ``<stem>_<term slug>_<term key>_entity_alias``, where the stem is
+    :func:`group_stem` of ``prefix``, the system's feature-group stem, the
+    term key is :func:`term_key` of the Term's id, and the slug of its name
+    is cut so the whole fits Hopsworks' name limit.
 
     The key, not the slug, tells Terms apart: two Terms whose names normalise
     alike, or two systems whose stem and Term name join into the same text,
     get groups of their own. A Term renamed later keeps the group it has,
-    which the alias store finds by the key (:func:`is_alias_group_of`).
-    Raises ``ValueError`` when ``prefix`` leaves no room for the key.
+    which the alias store finds by the key (:func:`is_alias_group_of`) and
+    the description's :func:`owner_phrase`.
     """
     return _base(entity_type, prefix) + _SUFFIX
 
@@ -115,9 +142,11 @@ def vectors_of(alias_group: str) -> str:
 
 
 def is_alias_group_of(name: str, entity_type: EntityType, prefix: str = "") -> bool:
-    """Whether feature group ``name`` is ``entity_type``'s alias feature group
-    in the system of stem ``prefix``, under any name the Term had."""
-    head = f"{prefix}_" if prefix else ""
+    """Whether feature group ``name`` is named as ``entity_type``'s alias
+    feature group in the system of stem ``prefix``, under any name the Term
+    had. A name says it of more than one Term's group (:func:`term_key` is a
+    hash); the description says whose it is (:func:`owner_of`)."""
+    head = f"{group_stem(prefix)}_" if prefix else ""
     if not name.startswith(head):
         return False
     tail = f"{term_key(entity_type.term_id)}{_SUFFIX}"
@@ -275,6 +304,11 @@ class AliasStore(AliasLookup, Protocol):
         asked for."""
         ...
 
+    def vector_keys(self, entity_type: EntityType) -> set[str]:
+        """The normalised spellings the type has an embedding of, whether a
+        row has them or not."""
+        ...
+
     def stored(self) -> dict[str, str]:
         """The :func:`term_key` of every entity type of the system that has a
         store of aliases, empty or not, to the store's name for it."""
@@ -282,8 +316,8 @@ class AliasStore(AliasLookup, Protocol):
 
     def clear(self, key: str) -> int:
         """Delete every row of the entity type whose :func:`term_key` is
-        ``key``, a person's decisions included, and the embeddings of their
-        spellings, and drop the ``pii`` keyword; returns how many rows went."""
+        ``key``, a person's decisions included, and every embedding of the
+        type, and drop the ``pii`` keyword; returns how many rows went."""
         ...
 
 
@@ -329,6 +363,9 @@ class MemoryAliasStore:
             if row.embedding and row.normalized_value in wanted:
                 stored[key] = replace(row, embedding=None)
         return len(values)
+
+    def vector_keys(self, entity_type: EntityType) -> set[str]:
+        return {row.normalized_value for row in self.read(entity_type) if row.embedding}
 
     def stored(self) -> dict[str, str]:
         return {term_key(term_id): term_id for term_id in self.rows}

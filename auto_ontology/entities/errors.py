@@ -22,3 +22,9 @@ class AliasesUnavailable(RuntimeError):
     """The alias feature groups cannot be opened or read: the Hopsworks
     login, the feature store or its online database failed or refused. Never
     an absent group, which reads as no aliases."""
+
+
+class DecidedMeanwhile(RuntimeError):
+    """A spelling a person's merge or split was about to write was decided
+    again after the decision read it, by another person or a resolve run.
+    What the decision wrote before it found out stands."""

@@ -380,6 +380,11 @@ class Write:
         """Whether the write became a generation. False until the block ends."""
         return self.head != self.base
 
+    @property
+    def lease(self) -> Lease:
+        """The lease the write holds, renewed until the block ends."""
+        return self._lease
+
     def read(
         self, query: str, parameters: dict[str, Any] | None = None
     ) -> list[dict[str, Any]]:

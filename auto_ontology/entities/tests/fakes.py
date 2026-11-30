@@ -15,6 +15,7 @@ from datetime import UTC, datetime
 from auto_ontology.entities.adjudicate import Candidate
 from auto_ontology.entities.aliases import AliasRow, EntityType, MemoryAliasStore
 from auto_ontology.entities.normalize import normalise
+from auto_ontology.entities.personal import PersonalColumns
 
 DIMENSION = 64
 
@@ -78,21 +79,22 @@ def alias_row(
     name: str,
     *,
     database: str = "crm",
+    schema: str = "public",
     table: str = "accounts",
     column: str = "name",
     kind: str = "Customer",
     pii: bool = False,
 ) -> AliasRow:
-    """A resolved spelling in ``database.public.table``, embedded with
+    """A resolved spelling in ``database.schema.table``, embedded with
     :func:`trigram_vector` unless it is personal data."""
     form = normalise(raw)
     return AliasRow(
-        source=f"{database}.public.{table}",
+        source=f"{database}.{schema}.{table}",
         source_version=0,
         column_name=column,
         raw_value=raw,
         database_name=database,
-        schema_name="public",
+        schema_name=schema,
         table_name=table,
         entity_type=kind,
         canonical_id=entity,
@@ -152,3 +154,13 @@ def sample_aliases() -> MemoryAliasStore:
         ],
     )
     return store
+
+
+def linked(store: MemoryAliasStore) -> PersonalColumns:
+    """Every column ``store`` has a row of, linked to its Term and tagged as
+    the rows say."""
+    rows = [row for kind in store.rows.values() for row in kind.values()]
+    return PersonalColumns(
+        linked=frozenset(row.location[:4] for row in rows),
+        tagged=frozenset(row.location[:4] for row in rows if row.pii),
+    )

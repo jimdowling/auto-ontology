@@ -11,6 +11,7 @@ import contextlib
 import pytest
 
 from auto_ontology.jobs import compile as compile_job
+from auto_ontology.jobs.runtime import UNPUBLISHED
 
 
 @pytest.fixture
@@ -23,7 +24,11 @@ def calls(monkeypatch: pytest.MonkeyPatch) -> list[object]:
             raise RuntimeError("the LLM timed out")
         return 3
 
-    monkeypatch.setattr(compile_job, "pipeline_lease", contextlib.nullcontext)
+    monkeypatch.setattr(
+        compile_job,
+        "pipeline",
+        lambda kind, wait_seconds=0: contextlib.nullcontext(UNPUBLISHED),
+    )
     monkeypatch.setattr(compile_job, "is_semantic_compilation_enabled", lambda: True)
     monkeypatch.setattr(
         compile_job.embed, "database_names", lambda: ["crm", "retail", "sales"]
@@ -75,10 +80,12 @@ def test_a_pass_that_is_switched_off_publishes_nothing(
     assert calls == []
 
 
-def test_compile_all_still_answers_whether_every_database_compiled(
+def test_a_pass_answers_whether_every_database_compiled(
     calls: list[object],
 ) -> None:
-    assert compile_job.compile_all() is False
+    result = compile_job.compile_pass()
+    assert result.succeeded is False
+    assert result.compiled == ["retail", "sales"]
     assert not [call for call in calls if call[0] == "publish"]
     assert "resolve" not in calls
 

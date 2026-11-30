@@ -35,7 +35,8 @@ logger = logging.getLogger(__name__)
 
 _app_handle: Any = None
 
-#: Job step names to their modules under auto_ontology.jobs.
+#: Job step names to their modules under auto_ontology.jobs; see
+#: :func:`job_modules`.
 JOB_MODULES = {
     "ingest": "ingest",
     "compile": "compile",
@@ -161,14 +162,32 @@ def app() -> None:
     main(port=int(os.environ.get("APP_PORT", "8080")))
 
 
+def job_modules() -> dict[str, str]:
+    """The steps a job runs, to their modules under ``auto_ontology.jobs``:
+    :data:`JOB_MODULES`, without ``graph`` while the ontology is on relate,
+    where every step publishes the graph itself."""
+    from auto_ontology._dal_switch import graph_mode
+
+    if graph_mode():
+        return {step: module for step, module in JOB_MODULES.items() if step != "graph"}
+    return dict(JOB_MODULES)
+
+
 def job(step: str) -> None:
-    """Run one pipeline step (``ingest``, ``compile``, ``embed``, ``reset``,
-    ``import``, ``graph``, ``resolve``). Does nothing in a spawned child process."""
+    """Run one pipeline step of :func:`job_modules`. Does nothing in a spawned
+    child process. Exits with a message for a step it does not run."""
     if _in_spawned_child():
         return
+    modules = job_modules()
+    if step not in modules:
+        gone = " (each step publishes the graph itself)" if step == "graph" else ""
+        sys.exit(
+            f"No pipeline step {step!r}{gone}: the steps are "
+            f"{', '.join(sorted(modules))}"
+        )
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
     )
     rest = bootstrap(sys.argv[1:], job=True)
-    module = import_module(f"auto_ontology.jobs.{JOB_MODULES[step]}")
+    module = import_module(f"auto_ontology.jobs.{modules[step]}")
     sys.exit(module.main(rest))

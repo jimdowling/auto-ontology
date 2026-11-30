@@ -9,7 +9,9 @@ store exactly as compilation embeds them; rows whose text changed since they
 were last written (or that were never written, because compilation commits a
 Term before embedding it and swallows an embedding failure) are embedded and
 written, and vectors of Terms and attributes that no longer exist are removed.
-Run after edits, and at the end of every compile.
+Run after edits, and at the end of every compile. With the ontology on
+relate the job reads the graph's head through a candidate it never publishes
+(:mod:`.runtime`).
 """
 
 from __future__ import annotations
@@ -19,12 +21,13 @@ import logging
 from collections import defaultdict
 from typing import Any
 
-from sqlalchemy import select
-
-from auto_ontology.dal import schema as s
-from auto_ontology.dal.session import store
+from auto_ontology.dal.datasources import (
+    fetch_databases,
+    fetch_schema_ids_for_database,
+    fetch_tables_for_schema,
+)
 from auto_ontology.dal.terms import fetch_terms_and_attributes_for_table
-from auto_ontology.jobs.runtime import pipeline_lease
+from auto_ontology.jobs.runtime import pipeline
 from auto_ontology.semantic.embed import _build_rows
 from auto_ontology.utils.embedding import batch_embed_chunks, get_embed_params
 from auto_ontology.vdb import get_semantic_vdb
@@ -38,28 +41,15 @@ LABELS = ("Term", "ColumnAttribute")
 
 
 def database_names() -> list[str]:
-    return [
-        row["name"]
-        for row in store().query_read(
-            select(s.catalog_database.c.name).order_by(s.catalog_database.c.name)
-        )
-    ]
+    """The catalog's databases that have a schema, by name."""
+    return [row["name"] for row in fetch_databases(zone_ids=None)]
 
 
 def _table_ids(database_name: str) -> list[str]:
     return [
-        row["id"]
-        for row in store().query_read(
-            select(s.catalog_table.c.id)
-            .join(
-                s.catalog_schema, s.catalog_schema.c.id == s.catalog_table.c.schema_id
-            )
-            .join(
-                s.catalog_database,
-                s.catalog_database.c.id == s.catalog_schema.c.database_id,
-            )
-            .where(s.catalog_database.c.name == database_name)
-        )
+        table["id"]
+        for schema_id in fetch_schema_ids_for_database(database_name)
+        for table in fetch_tables_for_schema(schema_id)
     ]
 
 
@@ -134,7 +124,7 @@ def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="embed")
     parser.add_argument("--database", help="reconcile only this database")
     args = parser.parse_args(argv)
-    with pipeline_lease():
+    with pipeline("embed"):
         if args.database:
             try:
                 reconcile_database(args.database)

@@ -69,6 +69,7 @@ from auto_ontology.semantic.visit_enter import (
     execute_capped,
     probe_ascending_distinct_values,
 )
+from auto_ontology.store.context import carry
 from auto_ontology.utils.embedding import EmbedParams
 from auto_ontology.utils.llm_invoke import (
     get_llm_client,
@@ -276,7 +277,8 @@ def _resolve_semantic_fks(database_name: str) -> int:
 
     with ThreadPoolExecutor(max_workers=_WORKERS) as pool:
         futures = {
-            pool.submit(_resolve_one, index, col): col for index, col in llm_queue
+            pool.submit(carry(_resolve_one), index, col): col
+            for index, col in llm_queue
         }
         for future in as_completed(futures):
             if future.result():

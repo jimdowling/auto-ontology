@@ -7,7 +7,9 @@
 The only writer of the graph (:mod:`auto_ontology.graph.publish`). It holds the
 pipeline lease, so it never reads the store while another job writes it, and
 waits for the lease rather than failing: the app and the other jobs start it
-whenever the ontology changed, often while a job still runs.
+whenever the ontology changed, often while a job still runs. With the ontology
+on relate the jobs publish the graph themselves and the launcher does not run
+this one (:func:`auto_ontology.hopsworks.launch.job_modules`).
 """
 
 from __future__ import annotations

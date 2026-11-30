@@ -379,6 +379,7 @@ def test_the_job_resolves_under_the_lease_then_starts_the_graph_job(
     import contextlib
 
     from auto_ontology.hopsworks import jobs, launch
+    from auto_ontology.jobs.runtime import UNPUBLISHED, Run
 
     calls: list[object] = []
 
@@ -390,12 +391,12 @@ def test_the_job_resolves_under_the_lease_then_starts_the_graph_job(
             return [], 1
 
     @contextlib.contextmanager
-    def lease():
+    def lease(kind: str, wait_seconds: float = 0) -> Iterator[Run]:
         calls.append("lease")
-        yield
+        yield UNPUBLISHED
         calls.append("released")
 
-    monkeypatch.setattr(resolve, "pipeline_lease", lease)
+    monkeypatch.setattr(resolve, "pipeline", lease)
     monkeypatch.setattr(resolve, "configured_resolver", Stub)
     monkeypatch.setattr(jobs, "start_graph_job", lambda: calls.append("graph"))
 

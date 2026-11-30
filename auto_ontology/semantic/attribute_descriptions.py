@@ -29,6 +29,7 @@ from auto_ontology.dal.attributes import (
 from auto_ontology.semantic.cancellation import is_cancelled
 from auto_ontology.semantic.date_format import is_date_type
 from auto_ontology.semantic.deterministic import describe_columns
+from auto_ontology.store.context import carry
 from auto_ontology.utils.sample_values import stringify_sample_values
 
 logger = logging.getLogger(__name__)
@@ -99,7 +100,7 @@ def describe_column_attributes(database_name: str) -> int:
             return 0
 
     with ThreadPoolExecutor(max_workers=min(_MAX_WORKERS, len(batches))) as pool:
-        written = sum(pool.map(describe, batches))
+        written = sum(pool.map(carry(describe), batches))
     if is_cancelled():
         logger.info("describe_column_attributes: cancelled")
     return written

@@ -13,8 +13,14 @@ not stop the others. Afterwards the tagging rules are replayed and, with
 (:func:`auto_ontology.hopsworks.mounting.mount_sources`); a table that cannot
 be mounted is logged, fails nothing, and is tried again by the next run. Then,
 when semantic compilation is switched on, the compile job is started, so a new
-source reaches chat without waiting for the nightly compile; when it is off,
-the graph job is. The exit code is non-zero when any source failed.
+source reaches chat without waiting for the nightly compile. The exit code is
+non-zero when any source failed.
+
+With the ontology on relate the job publishes the graph (:mod:`.runtime`)
+after the seeding when it added a source, after each source that was
+ingested, and after the rules and the mounts; a source that fails is
+discarded, and the compile job starts only once the last publication was
+accepted. With it in RonDB the graph job is started when compilation is off.
 """
 
 from __future__ import annotations
@@ -22,13 +28,18 @@ from __future__ import annotations
 import argparse
 import logging
 
-from auto_ontology.jobs.runtime import pipeline_lease
+from auto_ontology.jobs.runtime import UNPUBLISHED, Run, pipeline
 
 logger = logging.getLogger(__name__)
 
 
-def ingest_sources(only: str | None = None) -> tuple[int, int]:
-    """Ingest every source, or only data source ``only``; returns (succeeded, failed)."""
+def ingest_sources(only: str | None = None, run: Run = UNPUBLISHED) -> tuple[int, int]:
+    """Ingest every source, or only data source ``only``; returns (succeeded, failed).
+
+    ``run`` publishes each source that is ingested and discards each one that
+    fails part-way. Raises ``ValueError`` when no source reads ``only``, and
+    what :meth:`Run.publish` and :meth:`Run.discard` raise.
+    """
     from auto_ontology.connectors.registry import get_connectors
     from auto_ontology.connectors.sources import list_sources
     from auto_ontology.ingestion_service.ingest import run_ingest
@@ -59,8 +70,10 @@ def ingest_sources(only: str | None = None) -> tuple[int, int]:
         except Exception:
             logger.exception("Ingest of %s failed", database_name)
             failed += 1
+            run.discard(f"the ingest of {database_name}")
             continue
         succeeded += 1
+        run.publish(f"the catalog of {database_name}")
     return succeeded, failed
 
 
@@ -75,24 +88,30 @@ def main(argv: list[str]) -> int:
     from auto_ontology.infra.feature_flags import seed_from_config
     from auto_ontology.ingestion_service.config import is_semantic_compilation_enabled
     from auto_ontology.ingestion_service.rules import replay_rules
+    from auto_ontology.store import provenance
+    from auto_ontology.store.provenance import Source
 
-    with pipeline_lease():
+    with pipeline("ingest") as run:
         config = load()
         seed_from_config(config)
-        seeded, rejected = seed_sources(config)
+        with provenance.source(Source.IMPORT, "ontology.yaml"):
+            seeded, rejected = seed_sources(config)
         if seeded:
             logger.info("Added the sources from ontology.yaml: %s", ", ".join(seeded))
-        succeeded, failed = ingest_sources(args.source)
+            run.publish("the sources of ontology.yaml")
+        succeeded, failed = ingest_sources(args.source, run)
         failed += len(rejected)
         if succeeded:
             replay_rules("ingest")
         # After the rules, which can tag a column as personal data.
         if config.mount_tables:
             mount_sources(args.source)
+        if succeeded:
+            run.publish("the tagging rules and the mounts")
     logger.info("Ingest finished: %d source(s) succeeded, %d failed", succeeded, failed)
 
-    # After the lease is released: the compile and graph jobs take it in their
-    # own pods. A compile run starts the graph job when it ends.
+    # After the lease is released, which the compile and graph jobs take in
+    # their own pods, and after the last publication was accepted.
     from auto_ontology.hopsworks.jobs import start_graph_job, start_pipeline_job
 
     if succeeded and is_semantic_compilation_enabled():
@@ -100,6 +119,6 @@ def main(argv: list[str]) -> int:
             start_pipeline_job("compile")
         except Exception:
             logger.exception("Could not start the compile job")
-    elif succeeded:
+    elif succeeded and not run.publishes:
         start_graph_job()
     return 1 if failed else 0

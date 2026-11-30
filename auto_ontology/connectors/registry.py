@@ -224,11 +224,16 @@ def get_connectors() -> list[SQLDatabase]:
     Each connector's ``database_name`` must therefore be unique across the
     returned list — use ``metadata_database`` on Snowflake URLs (or distinct
     physical databases) when wiring multiple connections.
+
+    A source that cannot be read or connected to is logged and left out.
+    Raises :class:`~auto_ontology.store.context.GraphContextError` when the
+    caller has no graph binding that may read the sources.
     """
     global _connectors
     if _connectors is None:
         from auto_ontology.connectors import hopsworks
         from auto_ontology.dal.connections import list_connections
+        from auto_ontology.store.context import GraphContextError
 
         # Each spec is (connection_string, schema_allowlist, table_filter). The
         # schema filter is honoured only during ingestion introspection
@@ -238,6 +243,10 @@ def get_connectors() -> list[SQLDatabase]:
         specs: list[tuple[str, list[str] | None, TableFilter]] = []
         try:
             sources = list_connections()
+        except GraphContextError:
+            # A caller without a graph binding is a programming error, not a
+            # store with no sources.
+            raise
         except Exception:
             logger.exception("Failed to load the ontology's sources from the store")
             sources = []

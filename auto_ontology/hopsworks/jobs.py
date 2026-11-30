@@ -5,7 +5,8 @@
 """Starting the ontology's Hopsworks jobs from the app.
 
 The ingest, compile, embed, reset, import, graph and resolve jobs are named
-in ``ontology.yaml``. A job the app starts runs as the app's starter, with that
+in ``ontology.yaml``; the graph job only while the ontology is in RonDB, since
+on relate every job publishes the graph itself. A job the app starts runs as the app's starter, with that
 member's credentials. Starting a job that already has an execution queued or
 running does nothing, so repeated edits collapse into one embed run and a
 second Compile click does not start a second compile.
@@ -102,8 +103,13 @@ def start_graph_job() -> bool:
     Never raises: a system built before the graph job existed has none in
     ``ontology.yaml``, and a run that cannot start leaves the graph to the next one.
     A run already waiting for the pipeline lease reads the store after the
-    current job, so a second start is not needed.
+    current job, so a second start is not needed. Starts nothing while the
+    ontology is on relate (:func:`auto_ontology.hopsworks.launch.job_modules`).
     """
+    from auto_ontology._dal_switch import graph_mode
+
+    if graph_mode():
+        return False
     try:
         return start_pipeline_job("graph")
     except UnknownJobError:

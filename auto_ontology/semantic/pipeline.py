@@ -25,6 +25,7 @@ from auto_ontology.semantic.domain import DomainSummary, load_domain_summary
 from auto_ontology.semantic.embed import SemanticEmbedder
 from auto_ontology.semantic.models import ProcessTableResult
 from auto_ontology.semantic.visit_enter import process_table, reset_sampling_breaker
+from auto_ontology.store.context import carry
 
 logger = logging.getLogger(__name__)
 
@@ -271,7 +272,7 @@ def compile_semantic_layer(
 
     with ThreadPoolExecutor(max_workers=_WORKERS) as pool:
         futures = {
-            pool.submit(_process, table, position, position + 1): table
+            pool.submit(carry(_process), table, position, position + 1): table
             for position, table in enumerate(tables)
         }
         for future in as_completed(futures):

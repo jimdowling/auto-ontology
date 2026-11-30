@@ -60,3 +60,29 @@ def test_the_systems_own_tables_are_its_app_tables_and_vector_tables() -> None:
         "customer_entity_alias_2",
     ):
         assert not own.search(table), table
+
+
+def test_the_graph_step_runs_only_while_the_ontology_is_in_rondb(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AUTO_ONTOLOGY_DAL", "sql")
+    assert launch.job_modules() == launch.JOB_MODULES
+
+    monkeypatch.setenv("AUTO_ONTOLOGY_DAL", "graph")
+    assert launch.job_modules() == {
+        step: module for step, module in launch.JOB_MODULES.items() if step != "graph"
+    }
+
+
+def test_a_step_the_launcher_does_not_run_exits_before_logging_in(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def bootstrap(argv: list[str], *, job: bool) -> list[str]:
+        raise AssertionError("logged in for a step that does not run")
+
+    monkeypatch.setenv("AUTO_ONTOLOGY_DAL", "graph")
+    monkeypatch.setattr(launch, "_in_spawned_child", lambda: False)
+    monkeypatch.setattr(launch, "bootstrap", bootstrap)
+
+    with pytest.raises(SystemExit, match="each step publishes the graph itself"):
+        launch.job("graph")

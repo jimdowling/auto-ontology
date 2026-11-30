@@ -18,10 +18,11 @@ the alias feature group carries the ``pii`` keyword. The model sees a value
 with up to three other text columns of one source row holding it, never a
 column tagged ``PII``.
 
-Runs at the end of the compile job, after the semantic publication, under
-compile's pipeline lease (:func:`run_after_compile`), and as the
-``<slug>-resolve`` job under its own; the job then starts the graph job. The
-exit code is non-zero when any type failed.
+Runs at the end of the compile job, after the semantic publication, in
+compile's run (:func:`run_after_compile`), and as the ``<slug>-resolve`` job
+in a run of its own (:mod:`.runtime`), which reads the graph and writes
+nothing to it, so it publishes nothing; with the ontology in RonDB the job
+then starts the graph job. The exit code is non-zero when any type failed.
 """
 
 from __future__ import annotations
@@ -51,7 +52,7 @@ from auto_ontology.entities.engine import (
     resolve_type,
 )
 from auto_ontology.entities.pairs import METHOD_PERSON
-from auto_ontology.jobs.runtime import pipeline_lease
+from auto_ontology.jobs.runtime import pipeline
 
 if TYPE_CHECKING:
     from auto_ontology.connectors.base import SQLDatabase
@@ -499,8 +500,8 @@ def configured_resolver() -> Resolver:
 
 
 def run_after_compile(resolver: Callable[[], Resolver] = configured_resolver) -> None:
-    """Resolve every type at the end of a compile run, which holds the
-    pipeline lease. Never raises."""
+    """Resolve every type at the end of a compile run, in its binding.
+    Never raises."""
     try:
         _, failed = resolver().run()
     except Exception:
@@ -523,9 +524,10 @@ def main(argv: list[str]) -> int:
 
     from auto_ontology.hopsworks.jobs import start_graph_job
 
-    with pipeline_lease():
+    with pipeline("resolve") as run:
         resolver = configured_resolver()
         resolver.max_values = args.max_values
         _, failed = resolver.run(args.entity_type)
-    start_graph_job()
+    if not run.publishes:
+        start_graph_job()
     return 1 if failed else 0

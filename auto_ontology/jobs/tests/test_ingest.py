@@ -6,11 +6,20 @@
 
 from __future__ import annotations
 
+import contextlib
 from types import SimpleNamespace
 
 import pytest
 
 from auto_ontology.jobs import ingest
+from auto_ontology.jobs.runtime import UNPUBLISHED, Run
+
+
+def _unpublished(
+    kind: str, wait_seconds: float = 0
+) -> contextlib.AbstractContextManager[Run]:
+    return contextlib.nullcontext(UNPUBLISHED)
+
 
 SOURCES = [
     {"name": "sales_mysql", "database_name": "sales"},
@@ -61,19 +70,17 @@ def test_an_unknown_source_is_an_error(ingested: list[str]) -> None:
 def test_a_source_ontology_yaml_names_but_cannot_add_fails_the_run(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import contextlib
-
     from auto_ontology.connectors import sources
     from auto_ontology.hopsworks import config
     from auto_ontology.infra import feature_flags
 
-    monkeypatch.setattr(ingest, "pipeline_lease", contextlib.nullcontext)
+    monkeypatch.setattr(ingest, "pipeline", _unpublished)
     monkeypatch.setattr(
         config, "load", lambda: SimpleNamespace(sources=(), mount_tables=False)
     )
     monkeypatch.setattr(feature_flags, "seed_from_config", lambda config: None)
     monkeypatch.setattr(sources, "seed_sources", lambda config: ([], ["sales_mysql"]))
-    monkeypatch.setattr(ingest, "ingest_sources", lambda only=None: (0, 0))
+    monkeypatch.setattr(ingest, "ingest_sources", lambda only, run: (0, 0))
     assert ingest.main([]) == 1
 
 
@@ -81,8 +88,6 @@ def test_a_source_ontology_yaml_names_but_cannot_add_fails_the_run(
 def test_the_tables_are_mounted_after_the_rules_when_ontology_yaml_says_so(
     monkeypatch: pytest.MonkeyPatch, switch: bool
 ) -> None:
-    import contextlib
-
     from auto_ontology.connectors import sources
     from auto_ontology.hopsworks import config, jobs, mounting
     from auto_ontology.infra import feature_flags
@@ -90,13 +95,13 @@ def test_the_tables_are_mounted_after_the_rules_when_ontology_yaml_says_so(
     from auto_ontology.ingestion_service import rules
 
     steps: list[tuple] = []
-    monkeypatch.setattr(ingest, "pipeline_lease", contextlib.nullcontext)
+    monkeypatch.setattr(ingest, "pipeline", _unpublished)
     monkeypatch.setattr(
         config, "load", lambda: SimpleNamespace(sources=(), mount_tables=switch)
     )
     monkeypatch.setattr(feature_flags, "seed_from_config", lambda config: None)
     monkeypatch.setattr(sources, "seed_sources", lambda config: ([], []))
-    monkeypatch.setattr(ingest, "ingest_sources", lambda only=None: (1, 0))
+    monkeypatch.setattr(ingest, "ingest_sources", lambda only, run: (1, 0))
     monkeypatch.setattr(rules, "replay_rules", lambda stage: steps.append(("rules",)))
     monkeypatch.setattr(
         mounting, "mount_sources", lambda only: steps.append(("mount", only))

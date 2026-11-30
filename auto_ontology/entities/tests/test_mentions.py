@@ -22,6 +22,7 @@ from auto_ontology.entities.tests.fakes import (
     CONTACT,
     CUSTOMER,
     RecordingEmbedder,
+    alias_row,
     sample_aliases,
 )
 
@@ -104,6 +105,37 @@ def test_the_longest_spelling_in_the_question_is_the_mention(store) -> None:
     assert [mention.text for mention in found.mentions] == [
         "international business machines corp"
     ]
+
+
+def test_a_store_named_with_its_branch_in_brackets_is_one_mention() -> None:
+    stores = MemoryAliasStore()
+    stores.write(
+        CUSTOMER,
+        [
+            alias_row(
+                "Tailspin Toys (Seattle 1)", "seattle-1", "Tailspin Toys (Seattle 1)"
+            ),
+            alias_row(
+                "TAILSPIN TOYS (SEATTLE 1)", "seattle-1", "Tailspin Toys (Seattle 1)"
+            ),
+            alias_row(
+                "Tailspin Toys (Austin 6)", "austin-6", "Tailspin Toys (Austin 6)"
+            ),
+        ],
+    )
+
+    found = find_mentions(
+        "How many orders did TAILSPIN TOYS (SEATTLE 1) place in 2025?",
+        [CUSTOMER],
+        stores,
+        embed=RecordingEmbedder(),
+    )
+
+    (mention,) = found.mentions
+    assert mention.text == "TAILSPIN TOYS (SEATTLE 1)"
+    (entity,) = mention.entities
+    assert (entity.canonical_id, entity.matched_by) == ("seattle-1", "normalised")
+    assert [span.text for span in name_spans("Orders of IBM (in 2025)?")] == ["IBM"]
 
 
 def test_a_name_no_spelling_matches_resolves_by_embedding(store) -> None:

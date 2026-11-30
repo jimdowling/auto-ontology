@@ -8,7 +8,9 @@ A mention is a span of the question that
 :func:`~auto_ontology.entities.lookup.resolve` resolves in an entity type.
 Every span of up to :data:`MAX_SPAN_WORDS` words is looked up by its
 normalised form, all spans in one read per type; of the spans found, the
-longest are kept, none overlapping another. Then the spans that read like a
+longest are kept, none overlapping another. A span may run into a qualifier
+in brackets, as the normalised form keeps it: ``Tailspin Toys (Seattle 1)``
+is one span, and a store of its own. Then the spans that read like a
 name (capitalised, an acronym, a number, or quoted) and overlap no mention
 found so far are embedded in one call, at most :data:`MAX_EMBEDDED_SPANS` of
 them, and looked up by the nearest stored name.
@@ -59,6 +61,8 @@ IGNORED = frozenset(
 #: ``and``, which joins two names more often than it is part of one.
 _CONNECTORS = frozenset({"&", "de", "for", "of", "the"})
 _OPENING = "\"'“‘«([{<"
+#: The brackets of a qualifier, which a span may run into.
+_QUALIFIER = "(["
 _CLOSING = "\"'”’»)]}>,;:!?"
 _BREAKS = frozenset(',;:!?"”’»)]}>')
 _POSSESSIVE = regex.compile(r"['’]s$", regex.IGNORECASE)
@@ -133,12 +137,33 @@ def _words(question: str) -> list[_Word]:
         if not text:
             continue
         start = match.start() + leading
+        qualifier = 0 < leading and all(char in _QUALIFIER for char in raw[:leading])
         words.append(
             _Word(
-                start, start + len(text), text, leading > 0, raw[-1] in _BREAKS, first
+                start,
+                start + len(text),
+                text,
+                leading > 0 and not qualifier,
+                raw[-1] in _BREAKS,
+                first,
             )
         )
     return words
+
+
+def _span(question: str, first: _Word, last: _Word) -> Span:
+    """The span from ``first`` to ``last``, with the closing brackets of a
+    qualifier it opened."""
+    end = last.end
+    while (
+        end < len(question)
+        and question[end] in ")]"
+        and sum(question[first.start : end].count(c) for c in _QUALIFIER)
+        > sum(question[first.start : end].count(c) for c in ")]")
+    ):
+        end += 1
+    text = question[first.start : end]
+    return Span(first.start, end, text, normalise(text))
 
 
 def _worth_looking_up(form: str) -> bool:
@@ -154,15 +179,12 @@ def spans(question: str) -> list[Span]:
     words = _words(question)
     found = []
     for first in range(len(words)):
-        texts: list[str] = []
-        for word in words[first : first + MAX_SPAN_WORDS]:
-            if texts and word.opens:
+        for index, word in enumerate(words[first : first + MAX_SPAN_WORDS]):
+            if index and word.opens:
                 break
-            texts.append(word.text)
-            text = " ".join(texts)
-            form = normalise(text)
-            if _worth_looking_up(form):
-                found.append(Span(words[first].start, word.end, text, form))
+            span = _span(question, words[first], word)
+            if _worth_looking_up(span.form):
+                found.append(span)
             if word.breaks:
                 break
     return found
@@ -199,9 +221,9 @@ def name_spans(question: str) -> list[Span]:
         while run and not _name_like(run[-1]):
             run.pop()
         if run:
-            text = " ".join(word.text for word in run)
-            if _worth_looking_up(normalise(text)):
-                found.append(Span(run[0].start, run[-1].end, text, normalise(text)))
+            span = _span(question, run[0], run[-1])
+            if _worth_looking_up(span.form):
+                found.append(span)
         run.clear()
 
     for index, word in enumerate(words):

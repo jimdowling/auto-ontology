@@ -6,6 +6,8 @@
 
   <system dir>/relate/graph/        the graph store's root: the accepted
                                     checkpoints, in the owner's home on HopsFS
+  <system dir>/relate/vectors/      the vectors store's root (plan D17), beside
+                                    it
   /workspace/.ontology/             the app's local directory: its accepted
                                     generations and its candidate
   $HOME/.ontology/<slug>/           a job's local directory: its candidate
@@ -27,9 +29,11 @@ from auto_ontology.hopsworks.config import OntologyConfig, graph_path
 from auto_ontology.store.files import FileStore, HopsworksFileStore, LocalFileStore
 from auto_ontology.store.graph_schema import GRAPH_MODEL
 from auto_ontology.store.lineage import Lineage
+from auto_ontology.vectors.schema import VECTORS_MODEL
 
 STORE_ROOT_VARIABLE = "ONTOLOGY_STORE_ROOT"
 GRAPH = "graph"
+VECTORS = "vectors"
 #: Under ``/workspace``, which outlives a restart of the app's container and
 #: not the pod.
 APP_BASE = Path("/workspace/.ontology")
@@ -62,6 +66,14 @@ def _project_relative(path: Path) -> str:
     return str(path.relative_to(_HOPSFS))
 
 
+def _files(store: str) -> FileStore:
+    local = _local_root()
+    if local is not None:
+        return LocalFileStore(local / store)
+    root = system_directory() / _RELATE / store
+    return HopsworksFileStore(root, _project_relative(root))
+
+
 def graph_files() -> FileStore:
     """The graph store's root: ``<system dir>/relate/graph`` on HopsFS, or
     ``graph`` under ``ONTOLOGY_STORE_ROOT``.
@@ -69,11 +81,7 @@ def graph_files() -> FileStore:
     Raises ``ValueError`` when the system directory is not on the HopsFS
     mount and ``ONTOLOGY_STORE_ROOT`` is not set.
     """
-    local = _local_root()
-    if local is not None:
-        return LocalFileStore(local / GRAPH)
-    root = system_directory() / _RELATE / GRAPH
-    return HopsworksFileStore(root, _project_relative(root))
+    return _files(GRAPH)
 
 
 def graph_lineage(config: OntologyConfig) -> Lineage:
@@ -83,6 +91,17 @@ def graph_lineage(config: OntologyConfig) -> Lineage:
     """
     return Lineage(
         system=config.name, store=GRAPH, files=graph_files(), model=GRAPH_MODEL
+    )
+
+
+def vectors_lineage(config: OntologyConfig) -> Lineage:
+    """The lineage of the system's vectors store, ``<system dir>/relate/vectors``
+    or ``vectors`` under ``ONTOLOGY_STORE_ROOT``, named by the system's slug.
+
+    Raises ``ValueError`` as :func:`graph_files` does.
+    """
+    return Lineage(
+        system=config.name, store=VECTORS, files=_files(VECTORS), model=VECTORS_MODEL
     )
 
 

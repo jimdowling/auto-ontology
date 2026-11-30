@@ -17,6 +17,7 @@ from auto_ontology.hopsworks import config, ontology_store
 from auto_ontology.hopsworks.tests.test_config import DOCUMENT
 from auto_ontology.store.files import LocalFileStore
 from auto_ontology.store.graph_schema import GRAPH_MODEL
+from auto_ontology.vectors.schema import VECTORS_MODEL
 
 SYSTEM = config.parse(copy.deepcopy(DOCUMENT))
 
@@ -93,3 +94,28 @@ def test_the_app_and_each_systems_jobs_have_local_directories_of_their_own(
     assert ontology_store.app_base() == Path("/workspace/.ontology")
     assert ontology_store.job_base(SYSTEM) == tmp_path / ".ontology" / "sales-ontology"
     assert ontology_store.job_base(other) == tmp_path / ".ontology" / "hr-ontology"
+
+
+def test_the_vectors_store_is_beside_the_graph_store(
+    mount: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    built: list[Any] = []
+    monkeypatch.setattr(
+        ontology_store,
+        "HopsworksFileStore",
+        lambda root, dataset_root: built.append((root, dataset_root)) or built,
+    )
+
+    lineage = ontology_store.vectors_lineage(SYSTEM)
+
+    root = mount.resolve() / "Users" / "meb10000" / "sales-ontology" / "relate"
+    assert built == [(root / "vectors", "Users/meb10000/sales-ontology/relate/vectors")]
+    assert (lineage.system, lineage.store, lineage.model) == (
+        "sales-ontology",
+        "vectors",
+        VECTORS_MODEL,
+    )
+    monkeypatch.setenv(ontology_store.STORE_ROOT_VARIABLE, str(tmp_path / "stores"))
+    files = ontology_store.vectors_lineage(SYSTEM).files
+    assert isinstance(files, LocalFileStore)
+    assert files.root == tmp_path / "stores" / "vectors"

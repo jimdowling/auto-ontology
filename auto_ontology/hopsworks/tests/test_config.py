@@ -48,6 +48,23 @@ def test_the_contract_example_parses() -> None:
     assert config.entity_resolution_pii is False
 
 
+def test_the_cheap_llm_role_is_optional() -> None:
+    assert parse(copy.deepcopy(DOCUMENT)).llm_fast is None
+
+    config = parse(
+        {
+            **copy.deepcopy(DOCUMENT),
+            "llm": {"mode": "external", "deployment": None, "model": None},
+            "llm_fast": {"mode": "local", "deployment": "nemotronllm", "model": None},
+        }
+    )
+    assert config.llm.mode == "external"
+    assert (config.llm_fast.mode, config.llm_fast.deployment) == (
+        "local",
+        "nemotronllm",
+    )
+
+
 def test_without_feature_groups_the_stem_is_the_slug() -> None:
     document = copy.deepcopy(DOCUMENT)
     del document["feature_groups"]
@@ -74,6 +91,8 @@ def test_tables_are_mounted_and_described_only_when_the_build_said_so() -> None:
     [
         (lambda d: d.update(schema_version=2), "schema_version"),
         (lambda d: d["llm"].update(mode="platform"), "llm.mode"),
+        (lambda d: d.update(llm_fast={"mode": "platform"}), "llm_fast.mode"),
+        (lambda d: d.update(llm_fast="gpt-5.4-mini"), "llm_fast must be a mapping"),
         (lambda d: d["embedding"].update(request="v3"), "embedding.request"),
         (lambda d: d.pop("embedding"), "embedding"),
         (lambda d: d.update(describe_tables=True), "describe_tables needs"),

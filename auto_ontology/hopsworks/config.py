@@ -48,7 +48,10 @@ class OntologyConfig:
     app: str
     feature_store: str | None
     embedding: EmbeddingConfig
+    #: The strong role (``REASONING``): SQL generation and compilation.
     llm: ModelConfig
+    #: The cheap role (``NON_REASONING``); ``None`` gives it ``llm``.
+    llm_fast: ModelConfig | None = None
     sources: tuple[Source, ...] = ()
     jobs: dict[str, str] = field(default_factory=dict)
     pii_detection: bool = False
@@ -129,6 +132,21 @@ def store_root() -> Path:
     return system_directory() / "relate" / "graph"
 
 
+def _model(document: dict[str, Any], key: str) -> ModelConfig:
+    block = document[key]
+    if not isinstance(block, dict):
+        raise ConfigError(f"{key} must be a mapping")
+    if block["mode"] not in ("local", "external"):
+        raise ConfigError(
+            f"{key}.mode must be local or external, not {block['mode']!r}"
+        )
+    return ModelConfig(
+        mode=block["mode"],
+        deployment=block.get("deployment"),
+        model=block.get("model"),
+    )
+
+
 def parse(document: dict[str, Any]) -> OntologyConfig:
     """Validate a loaded ``ontology.yaml``. Raises :class:`ConfigError` on any mismatch."""
     try:
@@ -141,15 +159,16 @@ def parse(document: dict[str, Any]) -> OntologyConfig:
         # after.
         groups = document.get("feature_groups") or {}
         embedding = document["embedding"]
-        llm = document["llm"]
         if embedding["mode"] not in ("local", "external"):
             raise ConfigError(
                 f"embedding.mode must be local or external, not {embedding['mode']!r}"
             )
-        if llm["mode"] not in ("local", "external"):
-            raise ConfigError(
-                f"llm.mode must be local or external, not {llm['mode']!r}"
-            )
+        llm = _model(document, "llm")
+        llm_fast = (
+            _model(document, "llm_fast")
+            if document.get("llm_fast") is not None
+            else None
+        )
         if embedding.get("request", "v1-prefix") not in ("v1-prefix", "v2-embed"):
             raise ConfigError(
                 f"embedding.request {embedding['request']!r} is not v1-prefix or v2-embed"
@@ -169,11 +188,8 @@ def parse(document: dict[str, Any]) -> OntologyConfig:
                 dimension=int(embedding.get("dimension", 2048)),
                 request=embedding.get("request", "v1-prefix"),
             ),
-            llm=ModelConfig(
-                mode=llm["mode"],
-                deployment=llm.get("deployment"),
-                model=llm.get("model"),
-            ),
+            llm=llm,
+            llm_fast=llm_fast,
             sources=tuple(
                 Source(
                     name=source["name"],

@@ -12,12 +12,12 @@ from pathlib import Path
 
 import pytest
 
-from auto_ontology.dal.types import new_id
 from auto_ontology.server import graph_lifecycle
-from auto_ontology.store import graph_schema, history
+from auto_ontology.store import graph_schema, history, legacy
 from auto_ontology.store.errors import LegacyStoreError
 from auto_ontology.store.files import LocalFileStore
 from auto_ontology.store.lineage import Lineage
+from auto_ontology.store.testing import earlier_rondb_ontology
 
 STORE = "graph-lifecycle-test"
 
@@ -48,82 +48,101 @@ def lineage(tmp_path: Path) -> Iterator[Lineage]:
     _forget()
 
 
-def _open(lineage: Lineage, tmp_path: Path, **kwargs: object) -> None:
+def _open(lineage: Lineage, tmp_path: Path) -> None:
     service = graph_lifecycle.open_service(
         lineage,
         tmp_path / "app",
         holder="app",
         lease_name=STORE,
+        legacy_store=tmp_path / "relate.db",
         wait_seconds=0.0,
-        **kwargs,  # type: ignore[arg-type]
     )
     service.stop()
 
 
 def test_a_new_system_starts_at_generation_one(
-    lineage: Lineage, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    lineage: Lineage, tmp_path: Path
 ) -> None:
-    monkeypatch.setattr(graph_lifecycle, "legacy_rondb_ontology", lambda: None)
-    _open(lineage, tmp_path, legacy_store=tmp_path / "relate.db")
+    _open(lineage, tmp_path)
     assert history.head(STORE).generation == 1
     # A restart serves what is there.
-    _open(lineage, tmp_path, legacy_store=tmp_path / "relate.db")
+    _open(lineage, tmp_path)
     assert history.head(STORE).generation == 1
 
 
 def test_the_earlier_layouts_graph_directory_refuses_the_start(
-    lineage: Lineage, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    lineage: Lineage, tmp_path: Path
 ) -> None:
-    monkeypatch.setattr(graph_lifecycle, "legacy_rondb_ontology", lambda: None)
     (tmp_path / "relate.db").mkdir()
     with pytest.raises(LegacyStoreError, match="build it again"):
-        _open(lineage, tmp_path, legacy_store=tmp_path / "relate.db")
-    assert history.head(STORE).generation == 0
-
-
-def test_an_ontology_in_rondb_refuses_the_start(
-    lineage: Lineage, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(
-        graph_lifecycle, "legacy_rondb_ontology", lambda: "RonDB holds one"
-    )
-    with pytest.raises(LegacyStoreError, match="RonDB holds one. Delete the system"):
         _open(lineage, tmp_path)
     assert history.head(STORE).generation == 0
 
 
-def test_rondb_holds_the_earlier_ontology_when_its_tables_hold_a_database(
-    lineage: Lineage, monkeypatch: pytest.MonkeyPatch
+def test_an_ontology_in_rondb_refuses_the_start(
+    lineage: Lineage, tmp_path: Path
 ) -> None:
-    from sqlalchemy import text
+    with earlier_rondb_ontology():
+        with pytest.raises(
+            LegacyStoreError, match="catalog_database and the tables after it. Delete"
+        ):
+            _open(lineage, tmp_path)
+    assert history.head(STORE).generation == 0
 
-    from auto_ontology.dal import migrations
-    from auto_ontology.dal import schema as s
-    from auto_ontology.dal.session import store
 
-    # The earlier layout's first table, as its create step made it; this
-    # build declares no such table.
-    table = f"{s.TABLE_PREFIX}catalog_database"
-    store().query_write(text(f"DROP TABLE IF EXISTS `{table}`"))
-    store().query_write(
-        text(
-            f"CREATE TABLE IF NOT EXISTS `{table}` (`id` VARCHAR(64) NOT NULL, "
-            "`name` VARCHAR(191) NOT NULL, PRIMARY KEY (`id`)) ENGINE=ndbcluster"
-        )
-    )
-    applied = migrations.applied_steps()
+def test_rondb_holds_the_earlier_ontology_when_its_tables_hold_a_database(
+    lineage: Lineage,
+) -> None:
+    assert legacy.legacy_rondb_ontology() is None
+    # A system built on the graph store before the move recorded the step and
+    # left the tables empty.
+    with earlier_rondb_ontology(holding_a_database=False):
+        assert legacy.legacy_rondb_ontology() is None
+    with earlier_rondb_ontology():
+        assert "catalog_database" in (legacy.legacy_rondb_ontology() or "")
+    assert legacy.legacy_rondb_ontology() is None
+
+
+def test_a_removal_whose_reset_start_was_lost_starts_it_at_the_next_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    from auto_ontology.connectors import sources
+    from auto_ontology.infra.mysql import store_configured
+    from auto_ontology.server.ingestion import proxy
+    from auto_ontology.store.serving import GraphService
+    from auto_ontology.store.testing import app_graph
+
+    if not store_configured():
+        pytest.skip("MYSQL_* not set: the history is in RonDB")
     monkeypatch.setattr(
-        migrations, "applied_steps", lambda: {*applied, graph_lifecycle.LEGACY_STEP}
+        sources.hopsworks, "connection_string", lambda source: source["data_source"]
     )
-    try:
-        assert graph_lifecycle.legacy_rondb_ontology() is None
-        database_id = new_id()
-        store().query_write(
-            text(f"INSERT INTO `{table}` (`id`, `name`) VALUES (:id, :name)"),
-            {"id": database_id, "name": f"legacy-{database_id}"},
+    monkeypatch.setattr(
+        sources,
+        "create_connector",
+        lambda name: SimpleNamespace(database_name="sales", close=lambda: None),
+    )
+    started: list[tuple[str, str | None]] = []
+    monkeypatch.setattr(
+        proxy, "_start", lambda step, args=None: started.append((step, args))
+    )
+
+    with app_graph(tmp_path) as app:
+        with app.seed():
+            sources.add_source("sales_mysql")
+        graph_lifecycle.sweep_pending_removals(app.service)
+        assert started == []
+        # The removal is accepted; its job start, deferred to after the
+        # commit, is lost with the process.
+        with app.seed():
+            sources.remove_source("sales_mysql")
+
+        restarted = GraphService(
+            app.lineage, tmp_path / "restarted", holder="app", lease_name=app.lease_name
         )
-        assert "catalog_database" in (graph_lifecycle.legacy_rondb_ontology() or "")
-        monkeypatch.setattr(migrations, "applied_steps", lambda: applied)
-        assert graph_lifecycle.legacy_rondb_ontology() is None
-    finally:
-        store().query_write(text(f"DROP TABLE IF EXISTS `{table}`"))
+        with restarted:
+            graph_lifecycle.sweep_pending_removals(restarted)
+
+    assert started == [("reset", "--all --database sales")]

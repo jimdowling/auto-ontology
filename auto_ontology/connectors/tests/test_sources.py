@@ -103,10 +103,23 @@ def test_a_source_removed_in_the_app_is_not_seeded_again() -> None:
         sources=(Source(name="sales_mysql", schemas=(), table_regex=None),)
     )
     assert sources.seed_sources(config) == (["sales_mysql"], [])
+    # What the ingest does once the publication that carries it is accepted.
+    sources.mark_sources_seeded()
     sources.remove_source("sales_mysql")
 
     assert sources.seed_sources(config) == ([], [])
     assert sources.list_sources() == []
+
+
+def test_a_seed_that_was_never_accepted_is_seeded_again() -> None:
+    from auto_ontology.connectors import sources
+    from auto_ontology.hopsworks.config import Source
+
+    config = SimpleNamespace(
+        sources=(Source(name="sales_mysql", schemas=(), table_regex=None),)
+    )
+    assert sources.seed_sources(config) == (["sales_mysql"], [])
+    assert sources.settings.get_configuration(sources.SOURCES_SEEDED) is None
 
 
 def test_a_seed_that_added_nothing_is_tried_again() -> None:

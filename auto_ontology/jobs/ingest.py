@@ -4,8 +4,10 @@
 
 """Read the sources into the catalog and embed what changed.
 
-Stores ``ontology.yaml``'s switches and sources first when the store has
-none (:func:`auto_ontology.infra.feature_flags.seed_from_config`,
+Removes the databases whose source was removed and that no reset job has
+removed yet (:func:`auto_ontology.jobs.reset.remove_pending`), then stores
+``ontology.yaml``'s switches and sources when the store has none
+(:func:`auto_ontology.infra.feature_flags.seed_from_config`,
 :func:`auto_ontology.connectors.sources.seed_sources`), then ingests every
 source, or only ``--source <data source name>``. A failure in one source does
 not stop the others. Afterwards the tagging rules are replayed and, with
@@ -16,9 +18,10 @@ when semantic compilation is switched on, the compile job is started, so a new
 source reaches chat without waiting for the nightly compile. The exit code is
 non-zero when any source failed.
 
-The job publishes the graph (:mod:`.runtime`) after the seeding when it
-added a source, after each source that was ingested, and after the rules and
-the mounts; a source that fails is discarded, and the compile job starts only
+The job publishes the graph (:mod:`.runtime`) after the removals when it
+removed a database; after the seeding when it added a source, and records
+the store as seeded only once that publication is accepted; after each
+source that was ingested; and after the rules and the mounts. A source that fails is discarded, and the compile job starts only
 once the last publication was accepted.
 """
 
@@ -76,12 +79,28 @@ def ingest_sources(only: str | None = None, run: Run = UNPUBLISHED) -> tuple[int
     return succeeded, failed
 
 
+def _remove_pending(run: Run) -> None:
+    """Do the removals of sources that no reset job has done yet
+    (:func:`auto_ontology.jobs.reset.remove_pending`). A failure is logged
+    and discarded: the ingest goes on, and the next run tries again."""
+    from auto_ontology.jobs.reset import remove_pending
+
+    try:
+        removed = remove_pending(run)
+    except Exception:
+        logger.exception("Could not remove the databases pending removal")
+        run.discard("the removal of the databases pending removal")
+        return
+    if removed:
+        logger.info("Removed the databases pending removal: %s", ", ".join(removed))
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="ingest")
     parser.add_argument("--source", help="ingest only this data source")
     args = parser.parse_args(argv)
 
-    from auto_ontology.connectors.sources import seed_sources
+    from auto_ontology.connectors.sources import mark_sources_seeded, seed_sources
     from auto_ontology.hopsworks.config import load
     from auto_ontology.hopsworks.mounting import mount_sources
     from auto_ontology.infra.feature_flags import seed_from_config
@@ -91,6 +110,7 @@ def main(argv: list[str]) -> int:
     from auto_ontology.store.provenance import Source
 
     with pipeline("ingest") as run:
+        _remove_pending(run)
         config = load()
         seed_from_config(config)
         with provenance.source(Source.IMPORT, "ontology.yaml"):
@@ -98,6 +118,7 @@ def main(argv: list[str]) -> int:
         if seeded:
             logger.info("Added the sources from ontology.yaml: %s", ", ".join(seeded))
             run.publish("the sources of ontology.yaml")
+            mark_sources_seeded()
         succeeded, failed = ingest_sources(args.source, run)
         failed += len(rejected)
         if succeeded:

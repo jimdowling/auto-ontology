@@ -248,6 +248,9 @@ _CATALOG_MODELS = (
             Property("pulled"),
         ),
         key=("name",),
+        # The operation that removed the database's source, while its catalog
+        # waits for the reset job (``connectors.sources.pending_removals``).
+        extra=(Property("removal"),),
     ),
     NodeModel(
         SCHEMA,

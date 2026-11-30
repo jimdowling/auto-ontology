@@ -217,3 +217,43 @@ def app_graph(root: Path) -> Iterator[AppGraph]:
     )
     with service:
         yield AppGraph(service, lineage, APP_STORE)
+
+
+@contextmanager
+def earlier_rondb_ontology(*, holding_a_database: bool = True) -> Iterator[None]:
+    """RonDB holds an ontology of the earlier layout for the block
+    (:func:`auto_ontology.store.legacy.legacy_rondb_ontology`): its first
+    table, with a database in it unless ``holding_a_database`` is false, and
+    the schema step that created it. This build declares no such table; the
+    block ends by dropping it."""
+    from unittest import mock
+
+    from sqlalchemy import text
+
+    from auto_ontology.dal import migrations
+    from auto_ontology.dal import schema as s
+    from auto_ontology.dal.session import store
+    from auto_ontology.store.legacy import LEGACY_STEP
+
+    table = f"{s.TABLE_PREFIX}catalog_database"
+    store().query_write(text(f"DROP TABLE IF EXISTS `{table}`"))
+    store().query_write(
+        text(
+            f"CREATE TABLE `{table}` (`id` VARCHAR(64) NOT NULL, "
+            "`name` VARCHAR(191) NOT NULL, PRIMARY KEY (`id`)) ENGINE=ndbcluster"
+        )
+    )
+    try:
+        if holding_a_database:
+            database_id = new_id()
+            store().query_write(
+                text(f"INSERT INTO `{table}` (`id`, `name`) VALUES (:id, :name)"),
+                {"id": database_id, "name": f"legacy-{database_id}"},
+            )
+        applied = migrations.applied_steps()
+        with mock.patch.object(
+            migrations, "applied_steps", lambda: {*applied, LEGACY_STEP}
+        ):
+            yield
+    finally:
+        store().query_write(text(f"DROP TABLE IF EXISTS `{table}`"))

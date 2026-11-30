@@ -10,16 +10,18 @@ routes: 12 labels, 79 properties and 9 relationship types, and no property of
 a relationship. They are the 80 properties traced route by route in
 ``HWORKS-3744_graph_schema.md`` section 4.6 less the four of Zone, which is
 withheld, and the three that suggested analyses added to ``CustomAnalysis``
-since, which ``GET /api/custom-analyses`` returns to a reader. Everything else the graph stores is withheld here by
-name, with the reason, so that a label, a property or a relationship type a
-group adds is neither copied nor left out silently: a test fails until it is
-listed in one or the other.
+since, which ``GET /api/custom-analyses`` returns to a reader. Everything else
+the graph stores is withheld here by name, with the reason, so that a label,
+a property or a relationship type a group adds is neither copied nor left out
+silently: a test fails until it is listed in one or the other. Of a label
+whose rows a reader sees only some of, the copy takes those (:data:`_ROWS`).
 """
 
 from __future__ import annotations
 
 from types import MappingProxyType
 
+from auto_ontology.dal.schema import ANALYSIS_STATE_CERTIFIED
 from auto_ontology.store.project_copy import Allowlist
 
 _AUDIT = ("created", "modified", "created_by", "modified_by")
@@ -87,8 +89,7 @@ _ALLOWED: dict[str, tuple[str, ...]] = {
         "owner_id",
         *_AUDIT,
     ),
-    # /api/custom-analyses, which leaves out rejected suggestions: the copy
-    # keeps them, with their state.
+    # /api/custom-analyses; certified ones only (_ROWS).
     "CustomAnalysis": (
         "id",
         "name",
@@ -118,11 +119,22 @@ _ALLOWED_RELATIONSHIPS = (
     "TAGGED",
 )
 
+#: Label to the property values a node needs to be copied. The analyses: a
+#: person's is certified when it is made, and a question the ontology
+#: suggested is a proposal until a member certifies it; a rejected one is
+#: kept only so that it is never suggested again.
+_ROWS: dict[str, dict[str, str]] = {
+    "CustomAnalysis": {"state": ANALYSIS_STATE_CERTIFIED},
+}
+
 ALLOWLIST = Allowlist(
     nodes=MappingProxyType(
         {label: frozenset(names) for label, names in _ALLOWED.items()}
     ),
     relationships=frozenset(_ALLOWED_RELATIONSHIPS),
+    where=MappingProxyType(
+        {label: MappingProxyType(values) for label, values in _ROWS.items()}
+    ),
 )
 
 _NO_ROUTE = "no route returns it to a reader"
@@ -134,6 +146,7 @@ WITHHELD_PROPERTIES: MappingProxyType[str, MappingProxyType[str, str]] = (
             label: MappingProxyType(reasons)
             for label, reasons in {
                 "Database": {
+                    "removal": "pending work of the jobs, not a fact of the catalog",
                     "dialect": _NO_ROUTE,
                     "description_certified": _NO_ROUTE,
                     "imported_id": _NO_ROUTE,

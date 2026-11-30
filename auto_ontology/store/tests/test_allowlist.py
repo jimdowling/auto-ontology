@@ -168,3 +168,30 @@ def test_a_project_copy_of_a_real_store_holds_nothing_withheld(tmp_path: Path) -
         "Table",
         "Tag",
     ]
+
+
+def test_a_project_copy_holds_the_certified_analyses_only(tmp_path: Path) -> None:
+    db = relate.connect(str(tmp_path / "store"))
+    try:
+        graph_schema.initialise(db)
+        for state, origin in (
+            ("certified", "person"),
+            ("certified", "suggested"),
+            ("suggested", "suggested"),
+            ("rejected", "suggested"),
+        ):
+            db.execute(
+                "CREATE (:CustomAnalysis {id: $id, name: $id, origin: $origin, "
+                "state: $state, structured_query: '{}'})",
+                {"id": f"{origin}-{state}", "origin": origin, "state": state},
+            )
+    finally:
+        db.close()
+
+    project_copy.filtered(tmp_path / "store", tmp_path / "copy", ALLOWLIST)
+
+    copied = _everything(tmp_path / "copy")
+    assert sorted(row["p"]["id"] for row in copied) == [
+        "person-certified",
+        "suggested-certified",
+    ]

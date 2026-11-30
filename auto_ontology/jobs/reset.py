@@ -5,12 +5,16 @@
 """Remove a layer of the ontology.
 
 ``--semantic`` deletes the semantic layer (of one database with ``--database``,
-otherwise of all) with its vectors, then compiles it again. ``--all`` deletes a
-database's catalog and semantic layer and their vectors, which is what removing
-a source does; it requires ``--database``.
+otherwise of all) with its vectors, then compiles it again. ``--all`` deletes
+the catalog and semantic layer and their vectors of every database whose
+source was removed and that no source reads again
+(:func:`auto_ontology.connectors.sources.pending_removals`), which is what
+removing a source asks for; it requires ``--database``, the database whose
+removal started it, and deletes nothing of it when its source was attached
+again in the meantime.
 
 The job publishes the graph once (:mod:`.runtime`). ``--all`` deletes the
-database's nodes, publishes, and only then deletes its vectors.
+databases' nodes, publishes, and only then deletes their vectors.
 ``--semantic`` deletes the semantic vectors first, since the compile embeds
 the new layer into the same store, then the semantic nodes, compiles, and
 publishes only when every database compiled and its vectors were brought up
@@ -31,14 +35,32 @@ from auto_ontology.jobs.runtime import Run, pipeline
 logger = logging.getLogger(__name__)
 
 
-def remove_database(run: Run, database_name: str) -> None:
-    """Delete every trace of ``database_name``. Raises what the deletes and
-    :meth:`Run.publish` raise; an error before the publication leaves the
-    graph as it was and the vectors untouched."""
-    dal_reset.delete_all_graph(database_name)
-    run.publish(f"the removal of {database_name}")
-    result = dal_reset.delete_all_vectors(database_name)
-    logger.info("Removed database %s: %s", database_name, result)
+def remove_pending(run: Run) -> list[str]:
+    """Delete every trace of each database pending removal, as the run's
+    candidate holds them; returns their names.
+
+    Publishes once when there is any, then deletes their vectors. Raises
+    what the deletes and :meth:`Run.publish` raise; an error before the
+    publication leaves the graph as it was and the vectors untouched.
+    """
+    from auto_ontology.connectors.sources import pending_removals
+
+    pending = pending_removals()
+    for database in pending:
+        logger.info(
+            "Removing database %s, whose source operation %s removed",
+            database["name"],
+            database["removal"],
+        )
+        dal_reset.delete_all_graph(database["name"])
+    names = [database["name"] for database in pending]
+    if not names:
+        return names
+    run.publish(f"the removal of {', '.join(names)}")
+    for name in names:
+        result = dal_reset.delete_all_vectors(name)
+        logger.info("Removed database %s: %s", name, result)
+    return names
 
 
 def reset_semantic(run: Run, database_name: str | None) -> bool:
@@ -74,7 +96,12 @@ def main(argv: list[str]) -> int:
         parser.error("--all requires --database")
     with pipeline("reset") as run:
         if args.all:
-            remove_database(run, args.database)
+            if args.database not in remove_pending(run):
+                logger.info(
+                    "Database %s is not pending removal: a source reads it "
+                    "again, or it is removed already",
+                    args.database,
+                )
             status = 0
         else:
             status = 0 if reset_semantic(run, args.database) else 1

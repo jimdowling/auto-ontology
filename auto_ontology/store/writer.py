@@ -39,7 +39,7 @@ from typing import Any, TypeVar
 import relate
 
 from auto_ontology.dal.types import new_id
-from auto_ontology.store import history, manifest
+from auto_ontology.store import history, legacy, manifest
 from auto_ontology.store import lease as leases
 from auto_ontology.store.checkout import CHECKOUT_SECONDS, checkout
 from auto_ontology.store.errors import CandidateDiscardedError, LegacyStoreError
@@ -463,24 +463,24 @@ def first_start(
     connection. The head is read again under the lease, so of two callers that
     both saw generation 0 the second publishes nothing. ``legacy_store`` is
     where the earlier layout published its graph, ``relate.db`` in the system
-    directory.
+    directory: a caller that names it is starting a system's graph, which the
+    earlier layout's ontology refuses (:mod:`auto_ontology.store.legacy`).
 
     Raises :class:`~auto_ontology.store.errors.HistoryMissingError` when the
     history has no row for the store, and
     :class:`~auto_ontology.store.errors.LegacyStoreError` at generation 0 when
-    ``legacy_store`` exists: neither is treated as an empty ontology. Also
+    ``legacy_store`` exists or RonDB holds the earlier layout's ontology:
+    neither is treated as an empty ontology. Also
     :class:`~auto_ontology.store.errors.LeaseHeldError`, and what
     :func:`auto_ontology.store.publish.publish` raises.
     """
     head = history.head(lineage.store)
     if head.initialised:
         return head
-    if legacy_store is not None and legacy_store.exists():
-        raise LegacyStoreError(
-            f"{legacy_store} exists: the system was built with the earlier "
-            "layout and keeps its ontology in RonDB tables. It is not started "
-            f"as an empty {lineage.store} store"
-        )
+    if legacy_store is not None:
+        reason = legacy.earlier_layout(legacy_store)
+        if reason is not None:
+            raise LegacyStoreError(f"{reason}. {legacy.REBUILD}")
     with leases.held(
         lease_name,
         holder,

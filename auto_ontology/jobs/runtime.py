@@ -211,16 +211,13 @@ def _copy_for_project(store: JobStore) -> None:
     from auto_ontology.store import history, project_copy
     from auto_ontology.store.allowlist import ALLOWLIST
     from auto_ontology.store.checkout import checkout
-    from auto_ontology.store.files import CHECKPOINT_PREFIX
 
     source = store.base / _COPY_SOURCE
+    accepted = project_copy.accepted_in(store.lineage.store)
     try:
         head = history.head(store.lineage.store)
-        newest = project_copy.latest(store.project_copies)
         # Checked before the check-out, which downloads the whole head.
-        if newest is not None and newest.name.removeprefix(
-            CHECKPOINT_PREFIX
-        ) >= project_copy.copy_name(head):
+        if project_copy.holds(store.project_copies, head, accepted):
             return
         shutil.rmtree(source, ignore_errors=True)
         found = checkout(store.lineage, source)
@@ -231,6 +228,7 @@ def _copy_for_project(store: JobStore) -> None:
             ALLOWLIST,
             system=store.lineage.system,
             model=store.lineage.model,
+            accepted=accepted,
             scratch=store.base,
         )
     except Exception:

@@ -10,6 +10,10 @@ graph schema, unless the system was built with the earlier layout, whose
 ontology is in RonDB tables: then it refuses to start
 (:class:`~auto_ontology.store.errors.LegacyStoreError`), and the system is
 deleted and built again. It never starts empty over an old ontology.
+
+While it serves, the app keeps the project's copy of the graph
+(:class:`~auto_ontology.store.project_copy.Follower`), and at its start it
+makes up the reset of a source removal whose job start was lost.
 """
 
 from __future__ import annotations
@@ -19,11 +23,9 @@ import socket
 from pathlib import Path
 
 from fastapi import FastAPI
-from sqlalchemy import text
 
-from auto_ontology.dal import schema as s
-from auto_ontology.store import graph_schema, history
-from auto_ontology.store.errors import LegacyStoreError
+from auto_ontology.store import context, graph_schema, history, project_copy
+from auto_ontology.store.allowlist import ALLOWLIST
 from auto_ontology.store.lease import PIPELINE_LEASE
 from auto_ontology.store.lineage import Lineage
 from auto_ontology.store.serving import GraphService
@@ -32,39 +34,13 @@ from auto_ontology.server import graph_binding
 
 logger = logging.getLogger(__name__)
 
-#: The schema step that created the RonDB ontology's first table.
-LEGACY_STEP = "create:catalog_database"
 #: Seconds the first start waits for a job's lease.
 FIRST_START_WAIT_SECONDS = 30.0
-_REBUILD = (
-    "Delete the system and build it again: this version keeps the ontology in "
-    "a relate store, and an optional model export taken before the upgrade "
-    "can be imported into the new system."
-)
 
 
 def app_holder() -> str:
     """The name the app holds the pipeline lease by, which a job's 423 names."""
     return f"ontology-app@{socket.gethostname()}"
-
-
-def legacy_rondb_ontology() -> str | None:
-    """Why RonDB holds an ontology of the earlier layout, or ``None``.
-
-    The ontology's tables were created (``schema_version`` records
-    :data:`LEGACY_STEP`) and hold a database. Both, because a system built on
-    the graph store before the move to it recorded the step and left the
-    tables empty; this build declares none of them and creates none.
-    """
-    from auto_ontology.dal.migrations import applied_steps
-    from auto_ontology.dal.session import store
-
-    if LEGACY_STEP not in applied_steps():
-        return None
-    table = f"{s.TABLE_PREFIX}catalog_database"
-    if not store().query_read(text(f"SELECT 1 AS found FROM `{table}` LIMIT 1")):
-        return None
-    return f"RonDB holds the ontology of the earlier layout in {table} and the tables after it"
 
 
 def open_service(
@@ -73,7 +49,7 @@ def open_service(
     *,
     holder: str,
     lease_name: str = PIPELINE_LEASE,
-    legacy_store: Path | None = None,
+    legacy_store: Path,
     wait_seconds: float = FIRST_START_WAIT_SECONDS,
 ) -> GraphService:
     """Start serving ``lineage`` from ``base``, publishing generation 1 first
@@ -82,27 +58,21 @@ def open_service(
     Raises :class:`~auto_ontology.store.errors.LegacyStoreError` at
     generation 0 when ``legacy_store``, the earlier layout's ``relate.db``,
     exists or RonDB holds the earlier layout's ontology
-    (:func:`legacy_rondb_ontology`), and what
+    (:func:`auto_ontology.store.legacy.earlier_layout`), and what
     :func:`~auto_ontology.store.writer.first_start` and
     :meth:`GraphService.start <auto_ontology.store.serving.GraphService.start>`
     raise.
     """
     if not history.head(lineage.store).initialised:
-        reason = legacy_rondb_ontology()
-        if reason is not None:
-            raise LegacyStoreError(f"{reason}. {_REBUILD}")
-        try:
-            first_start(
-                lineage,
-                base / "first-start",
-                graph_schema.initialise,
-                holder=holder,
-                lease_name=lease_name,
-                legacy_store=legacy_store,
-                wait_seconds=wait_seconds,
-            )
-        except LegacyStoreError as error:
-            raise LegacyStoreError(f"{error}. {_REBUILD}") from error
+        first_start(
+            lineage,
+            base / "first-start",
+            graph_schema.initialise,
+            holder=holder,
+            lease_name=lease_name,
+            legacy_store=legacy_store,
+            wait_seconds=wait_seconds,
+        )
     service = GraphService(lineage, base, holder=holder, lease_name=lease_name)
     head = service.start()
     logger.info("Serving generation %d of the %s store", head.generation, lineage.store)
@@ -117,20 +87,66 @@ def start(app: FastAPI) -> None:
     ``ontology.yaml``.
     """
     from auto_ontology.hopsworks.config import graph_path, load
-    from auto_ontology.hopsworks.ontology_store import app_base, graph_lineage
+    from auto_ontology.hopsworks.ontology_store import (
+        app_base,
+        graph_lineage,
+        project_copy_root,
+    )
 
     holder = app_holder()
+    config = load()
+    lineage = graph_lineage(config)
     service = open_service(
-        graph_lineage(load()),
+        lineage,
         app_base(),
         holder=holder,
         legacy_store=graph_path(),
     )
     graph_binding.install(app, service, lease_name=PIPELINE_LEASE, holder=holder)
+    follower = project_copy.Follower(
+        service,
+        project_copy_root(config),
+        ALLOWLIST,
+        system=lineage.system,
+        model=lineage.model,
+        accepted=project_copy.accepted_in(lineage.store),
+        scratch=app_base() / "project-copy",
+    )
+    follower.start()
+    app.state.project_copy = follower
+    sweep_pending_removals(service)
+
+
+def sweep_pending_removals(service: GraphService) -> None:
+    """Start the reset job when the generation ``service`` serves has a
+    database pending removal (:func:`auto_ontology.connectors.sources.pending_removals`):
+    a removal whose job start was lost with the process that accepted it, or
+    skipped because a reset was running. The job removes every pending one.
+    Never raises: a failure is logged, and the next ingest does the removal.
+    """
+    from auto_ontology.connectors.sources import pending_removals
+    from auto_ontology.server.ingestion import proxy
+
+    try:
+        with context.reading(service):
+            pending = pending_removals()
+    except Exception:
+        logger.exception("Could not read the databases pending removal")
+        return
+    if pending:
+        logger.info(
+            "Databases pending removal: %s; starting the reset job",
+            ", ".join(database["name"] for database in pending),
+        )
+        proxy.trigger_reset(pending[0]["name"])
 
 
 def stop(app: FastAPI) -> None:
-    """Stop ``app``'s graph service, if it has one."""
+    """Stop ``app``'s graph service, if it has one, once the project's copy
+    of what it serves is built."""
+    follower = getattr(app.state, "project_copy", None)
+    if follower is not None:
+        follower.stop()
     service = getattr(app.state, "graph", None)
     if service is not None:
         service.stop()

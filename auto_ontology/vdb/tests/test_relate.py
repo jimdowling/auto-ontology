@@ -294,6 +294,17 @@ def test_a_data_layer_collection_sees_none_of_the_semantic_one(
         ).retrieval([[1.0] * DIMENSION])
 
 
+@pytest.mark.parametrize("top_k", [0, -3])
+def test_a_search_for_no_hits_returns_none(
+    synthetic: tuple[RelateVDB, MemoryVDB], top_k: int
+) -> None:
+    relate, _ = synthetic
+
+    [hits] = relate.retrieval([[1.0] * DIMENSION], top_k=top_k)
+
+    assert hits == [] and not hits.cut_short and hits.dropped == 0
+
+
 def test_a_hit_whose_object_changed_under_the_same_id_is_dropped_and_the_search_widens(
     shop: dict[str, str], tmp_path: Path
 ) -> None:

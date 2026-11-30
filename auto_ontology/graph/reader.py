@@ -137,8 +137,9 @@ def project_copy(
     ``root``, by default the system's (:func:`project_copy_root`): what every
     member other than the owner reads.
 
-    A job builds the copy of the head when it ends, so the newest copy can be
-    of a generation before the head. Raises :class:`GraphNotPublishedError`
+    A job builds the copy of the head when it ends, and the app about 30 s
+    after it serves a generation of its own, so the newest copy can be of a
+    generation before the head. Raises :class:`GraphNotPublishedError`
     at generation 0 and when no accepted generation has a copy in ``root``,
     :class:`~auto_ontology.store.errors.HistoryMissingError` when the history
     names no head, a :class:`~auto_ontology.store.errors.CheckpointError`

@@ -224,7 +224,8 @@ class RelateVDB:
 
     def retrieval(self, queries: list, top_k: int = 10, **kwargs: Any) -> list[Hits]:
         """The ``top_k`` nearest hits of each query vector among those
-        ``kwargs["where"]`` admits, as :class:`Hits`.
+        ``kwargs["where"]`` admits, as :class:`Hits`: none for a ``top_k``
+        of 0 or less.
 
         Raises :class:`~auto_ontology.vectors.store.VectorsNotReadyError` when
         the store is not of this adapter's space, ``ValueError`` for a filter
@@ -243,6 +244,8 @@ class RelateVDB:
     def _search(
         self, query: Sequence[float], top_k: int, where: dict[str, Any] | None
     ) -> Hits:
+        if top_k <= 0:
+            return Hits(short=False)
         # Stale hits by distance, and the window, which doubles while the
         # nearest hits are stale, so a search after many changes takes a few
         # rounds and not one per stale hit.

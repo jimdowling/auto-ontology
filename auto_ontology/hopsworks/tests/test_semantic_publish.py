@@ -345,6 +345,21 @@ def test_a_catalog_made_from_another_data_source_is_not_taken_for_it(
     assert datasets.uploads == []
 
 
+def test_a_catalog_made_from_a_namesake_in_another_feature_store_is_not_taken(
+    target: Target, store: Store, datasets: FakeDatasets, catalogs: list
+) -> None:
+    _mount(store, *COLUMNS)
+    store.id = 67
+    catalogs[1].update(createdFromDataSource="retail_pg", createdFromFeaturestoreId=12)
+
+    assert _publish(target)[0].startswith(f"{SKIPPED}data source retail_pg")
+    assert datasets.uploads == []
+
+    catalogs[1].update(createdFromFeaturestoreId=67)
+
+    assert _publish(target)[-1] == f"published as semantic project {PROJECT}, build 7"
+
+
 def test_nothing_is_published_for_a_database_no_source_reads(
     target: Target, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -5,7 +5,9 @@
 """The ontology's sources: Hopsworks data sources with SHARED credentials.
 
 Adding a source connects to it once and starts the ingest job for it; removing
-one starts the reset job that deletes its catalog, semantic layer and vectors.
+one marks its database pending removal and starts the reset job, which deletes
+its catalog, semantic layer and vectors. A start that is lost is made up by
+the app's next start and by the next ingest, which read the mark.
 """
 
 from __future__ import annotations

@@ -13,7 +13,7 @@ which markers it holds.
 from __future__ import annotations
 
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -174,6 +174,78 @@ def test_an_ingest_whose_last_publication_fails_starts_no_compile(
         ingest.main([])
     assert generations(local_store) == []
     assert started == []
+
+
+@pytest.fixture
+def unseeded() -> Iterator[None]:
+    """No run has recorded the store as seeded, before the test and after."""
+    from auto_ontology.connectors.sources import SOURCES_SEEDED
+    from auto_ontology.dal import schema as s
+    from auto_ontology.dal.session import store
+
+    def forget() -> None:
+        store().query_write(
+            s.configurations.delete().where(s.configurations.c.key == SOURCES_SEEDED)
+        )
+
+    forget()
+    yield
+    forget()
+
+
+def test_sources_seeded_by_a_run_whose_publication_failed_are_seeded_again(
+    local_store: JobStore,
+    started: list[object],
+    unseeded: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from auto_ontology.connectors import sources
+    from auto_ontology.dal import settings
+    from auto_ontology.hopsworks import config
+    from auto_ontology.hopsworks.config import Source
+    from auto_ontology.infra import feature_flags
+    from auto_ontology.store.writer import Writer
+
+    yaml = SimpleNamespace(
+        sources=(Source(name="sales_mysql", schemas=(), table_regex=None),),
+        mount_tables=False,
+    )
+    monkeypatch.setattr(config, "load", lambda: yaml)
+    monkeypatch.setattr(feature_flags, "seed_from_config", lambda config: None)
+    monkeypatch.setattr(
+        sources.hopsworks, "connection_string", lambda source: source["data_source"]
+    )
+    monkeypatch.setattr(
+        sources,
+        "create_connector",
+        lambda name: SimpleNamespace(database_name="sales", close=lambda: None),
+    )
+    monkeypatch.setattr(ingest, "ingest_sources", lambda only, run: (0, 0))
+    publish = Writer.publish
+    failing = [True]
+
+    def fails_once(writer: Writer, operation_id: str | None = None) -> Any:
+        if failing.pop() if failing else False:
+            raise OSError("the store root is unreachable")
+        return publish(writer, operation_id)
+
+    monkeypatch.setattr(Writer, "publish", fails_once)
+
+    with pytest.raises(OSError, match="unreachable"):
+        ingest.main([])
+    assert settings.get_configuration(sources.SOURCES_SEEDED) is None
+
+    assert ingest.main([]) == 0
+
+    db = relate.connect(str(_head_checkpoint(local_store)), read_only=True)
+    try:
+        found = db.execute(
+            "MATCH (d:Database) WHERE d.connection IS NOT NULL RETURN d.name AS name"
+        )
+        assert [row["name"] for row in found] == ["sales"]
+    finally:
+        db.close()
+    assert settings.get_configuration(sources.SOURCES_SEEDED) == "true"
 
 
 # compile
@@ -359,32 +431,142 @@ def test_a_semantic_reset_whose_compile_fails_publishes_nothing(
     ]
 
 
-def test_removing_a_database_publishes_before_its_vectors_go(
-    local_store: JobStore, started: list[object], monkeypatch: pytest.MonkeyPatch
-) -> None:
+#: data source name -> the database its connector reports.
+DATABASES = {"sales_mysql": "sales", "crm_pg": "crm"}
+
+
+@pytest.fixture
+def attached(
+    local_store: JobStore, monkeypatch: pytest.MonkeyPatch
+) -> list[tuple[str, str, int]]:
+    """Sources ``sales_mysql`` and ``crm_pg`` in an accepted generation, with
+    the vectors deletes recorded, not done: returns ``(database, what,
+    head generation)`` of each."""
+    from auto_ontology.connectors import sources
     from auto_ontology.dal import reset as graph_reset
 
-    seed("sales", "crm")
-    seen: list[object] = []
+    monkeypatch.setattr(
+        sources.hopsworks, "connection_string", lambda source: source["data_source"]
+    )
+    monkeypatch.setattr(
+        sources,
+        "create_connector",
+        lambda name: SimpleNamespace(database_name=DATABASES[name], close=lambda: None),
+    )
+    seen: list[tuple[str, str, int]] = []
+    monkeypatch.setattr(
+        graph_reset,
+        "delete_all_vectors",
+        lambda name: seen.append((name, "vectors", head_generation(local_store))),
+    )
+    with runtime.pipeline("ingest") as run:
+        for name in DATABASES:
+            sources.add_source(name)
+        run.publish("the sources")
+    return seen
 
-    def delete_graph(database_name: str) -> None:
-        context.graph().write(
-            "MATCH (m:Marker {name: $name}) DELETE m", {"name": database_name}
+
+def _published(store: JobStore, *changes: Callable[[], object]) -> None:
+    """Each change published as a generation of its own, as the app's writes
+    are."""
+    with runtime.pipeline("ingest") as run:
+        for change in changes:
+            change()
+            run.publish("a change")
+
+
+def _databases(store: JobStore) -> dict[str, tuple[bool, bool]]:
+    """The head's databases: whether a source reads each, and whether it is
+    pending removal."""
+    db = relate.connect(str(_head_checkpoint(store)), read_only=True)
+    try:
+        found = db.execute(
+            "MATCH (d:Database) RETURN d.name AS name, "
+            "d.connection IS NOT NULL AS attached, d.removal IS NOT NULL AS pending"
         )
+        return {row["name"]: (row["attached"], row["pending"]) for row in found}
+    finally:
+        db.close()
 
-    def delete_vectors(database_name: str) -> object:
-        seen.append(("vectors", database_name, head_generation(local_store)))
-        return "removed"
 
-    monkeypatch.setattr(graph_reset, "delete_all_graph", delete_graph)
-    monkeypatch.setattr(graph_reset, "delete_all_vectors", delete_vectors)
-    seeded = head_generation(local_store)
+def test_removing_a_source_publishes_its_removal_before_its_vectors_go(
+    local_store: JobStore,
+    started: list[object],
+    attached: list[tuple[str, str, int]],
+) -> None:
+    from auto_ontology.connectors import sources
+
+    _published(local_store, lambda: sources.remove_source("sales_mysql"))
+    assert _databases(local_store) == {"sales": (False, True), "crm": (True, False)}
+    removed = head_generation(local_store)
 
     assert reset.main(["--all", "--database", "sales"]) == 0
 
-    assert generations(local_store)[-2:] == [["crm", "sales"], ["crm"]]
-    assert seen == [("vectors", "sales", seeded + 1)]
+    assert _databases(local_store) == {"crm": (True, False)}
+    assert attached == [("sales", "vectors", removed + 1)]
     assert started == []
+
+
+def test_a_reset_delayed_past_the_sources_return_deletes_nothing(
+    local_store: JobStore,
+    started: list[object],
+    attached: list[tuple[str, str, int]],
+) -> None:
+    from auto_ontology.connectors import sources
+
+    _published(
+        local_store,
+        lambda: sources.remove_source("sales_mysql"),
+        lambda: sources.add_source("sales_mysql"),
+    )
+    before = head_generation(local_store)
+
+    assert reset.main(["--all", "--database", "sales"]) == 0
+
+    assert _databases(local_store) == {"sales": (True, False), "crm": (True, False)}
+    assert head_generation(local_store) == before
+    assert attached == []
+
+
+def test_removals_no_reset_did_are_done_by_the_next_reset_or_ingest(
+    local_store: JobStore,
+    started: list[object],
+    attached: list[tuple[str, str, int]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from auto_ontology.connectors import sources
+    from auto_ontology.hopsworks import config
+    from auto_ontology.infra import feature_flags
+
+    # Accepted, and the job starts that would have followed were lost with
+    # the app.
+    _published(local_store, lambda: sources.remove_source("sales_mysql"))
+
+    # A reset started for another database removes it too.
+    _published(local_store, lambda: sources.add_source("sales_mysql"))
+    _published(
+        local_store,
+        lambda: sources.remove_source("sales_mysql"),
+        lambda: sources.remove_source("crm_pg"),
+    )
+    assert reset.main(["--all", "--database", "crm"]) == 0
+    assert _databases(local_store) == {}
+    assert [name for name, _, _ in attached] == ["crm", "sales"]
+
+    # The next ingest does what no reset did.
+    _published(local_store, lambda: sources.add_source("crm_pg"))
+    _published(local_store, lambda: sources.remove_source("crm_pg"))
+    monkeypatch.setattr(
+        config, "load", lambda: SimpleNamespace(sources=(), mount_tables=False)
+    )
+    monkeypatch.setattr(feature_flags, "seed_from_config", lambda config: None)
+    monkeypatch.setattr(sources, "seed_sources", lambda config: ([], []))
+    monkeypatch.setattr(ingest, "ingest_sources", lambda only, run: (0, 0))
+
+    assert ingest.main([]) == 0
+
+    assert _databases(local_store) == {}
+    assert [name for name, _, _ in attached] == ["crm", "sales", "crm"]
 
 
 # import
@@ -487,6 +669,20 @@ def test_a_job_refuses_a_system_built_with_the_earlier_layout(
             pass
 
 
+def test_a_job_started_before_the_app_refuses_an_ontology_in_rondb(
+    local_store: JobStore,
+) -> None:
+    from auto_ontology.store.errors import LegacyStoreError
+    from auto_ontology.store.testing import earlier_rondb_ontology
+
+    with earlier_rondb_ontology():
+        with pytest.raises(LegacyStoreError, match="catalog_database"):
+            with runtime.pipeline("ingest"):
+                pass
+    # Nothing was published that the app would take for a started system.
+    assert head_generation(local_store) == 0
+
+
 def test_a_job_ends_by_collecting_the_store_and_copying_it_for_the_project(
     local_store: JobStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -510,6 +706,25 @@ def test_a_job_ends_by_collecting_the_store_and_copying_it_for_the_project(
     copy = project_copy.latest(local_store.project_copies)
     assert copy is not None
     assert copy.name == f"{CHECKPOINT_PREFIX}{project_copy.copy_name(head)}"
+
+
+def test_a_job_replaces_the_copy_an_earlier_system_of_the_slug_left(
+    local_store: JobStore,
+) -> None:
+    from auto_ontology.store import project_copy
+
+    # The rebuilt system starts at generation 1, below what the earlier one
+    # had reached.
+    foreign = local_store.project_copies / f"checkpoint-000000000042-{'f' * 32}"
+    foreign.mkdir(parents=True)
+
+    seed("first")
+
+    head = history.head(local_store.lineage.store)
+    copy = project_copy.latest(local_store.project_copies)
+    assert copy is not None
+    assert copy.name == f"{CHECKPOINT_PREFIX}{project_copy.copy_name(head)}"
+    assert not foreign.exists()
 
 
 def test_the_threads_of_a_compile_write_through_carry(

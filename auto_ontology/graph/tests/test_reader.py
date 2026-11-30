@@ -105,6 +105,7 @@ def _copy(graph: AppGraph, root: Path, copies: Path, scratch: Path) -> Path:
         ALLOWLIST,
         system=graph.lineage.system,
         model=GRAPH_MODEL,
+        accepted=project_copy.accepted_in(graph.lineage.store),
         scratch=scratch,
     )
     assert built is not None

@@ -205,15 +205,21 @@ def _has_catalog(target: Target, data_source: str) -> bool:
     the one the semantic layer reads a mounted table through.
 
     A catalog the listing says was made from a data source
-    (``createdFromDataSource``) is matched on that; any other by the name such
-    a catalog gets by default, which is all an older backend gives, so there a
-    renamed catalog is not seen.
+    (``createdFromDataSource``) is matched on that, and on the feature store
+    the data source is in (``createdFromFeaturestoreId``, ``target``'s) when
+    the listing gives it, since two feature stores can each have a data
+    source of the name; any other by the name such a catalog gets by default,
+    which is all an older backend gives, so there a renamed catalog is not
+    seen.
     """
     wanted = catalog_name(target.project, data_source)
     for catalog in target.trino_catalogs.get_catalogs() or []:
         made_from = catalog.get("createdFromDataSource")
         if made_from is not None:
-            matches = made_from == data_source
+            store_id = catalog.get("createdFromFeaturestoreId")
+            matches = made_from == data_source and (
+                store_id is None or store_id == target.feature_store.id
+            )
         else:
             matches = catalog.get("name") == wanted
         if matches and _serves(catalog):

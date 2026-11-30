@@ -12,6 +12,12 @@ before anything is stored.
 ``ontology.yaml`` lists the sources a new system starts with. They are stored
 when the store has no source at all; after that the Sources page is the record,
 so a source removed there stays removed.
+
+Removing a source leaves its catalog for the reset job to delete, and marks
+the ``Database`` node pending removal in the same write, so the removal is
+recorded with the generation that accepts it and outlives the app's job
+start, which is only a hint (plan D15). Attaching a source to the database
+again clears the mark, and the reset job deletes only what is still marked.
 """
 
 from __future__ import annotations
@@ -26,8 +32,13 @@ from auto_ontology.connectors.registry import (
 )
 from auto_ontology.dal import connections, settings
 from auto_ontology.hopsworks.config import OntologyConfig
+from auto_ontology.store import cypher
 
 logger = logging.getLogger(__name__)
+
+#: On a ``Database`` node whose source was removed and whose catalog is still
+#: there: the operation that removed the source.
+REMOVAL = "removal"
 
 
 def as_api(source: dict[str, Any]) -> dict[str, Any]:
@@ -116,34 +127,66 @@ def store_source(
             f"source {clash['name']!r} already reads"
         )
     connections.insert_connection(connection=source, database_name=database_name)
+    cypher.write(
+        f"MATCH (d:Database {{name: $name}}) WHERE d.{REMOVAL} IS NOT NULL\n"
+        + cypher.changing("d", f"REMOVE d.{REMOVAL}"),
+        name=database_name,
+    )
     return as_api({**source, "database_name": database_name})
 
 
 def remove_source(name: str) -> str | None:
-    """Detach source ``name``; returns its database name, or ``None`` when no
-    source reads that data source. The catalog stays until a reset removes it."""
+    """Detach source ``name`` and mark its database pending removal; returns
+    the database name, or ``None`` when no source reads that data source. The
+    catalog stays until the reset job removes it (:func:`pending_removals`)."""
     source = find_source(name)
     if source is None:
         return None
     connections.clear_connection(database_name=source["database_name"])
+    cypher.write(
+        "MATCH (d:Database {name: $name})\n"
+        + cypher.changing("d", f"SET d.{REMOVAL} = $prov.gen"),
+        name=source["database_name"],
+    )
     invalidate_connectors_cache()
     return source["database_name"]
 
 
-#: Set once the store has had a source, so removing the last one in the app
-#: does not bring ``ontology.yaml``'s sources back at the next ingest.
+def pending_removals() -> list[dict[str, str]]:
+    """The databases whose catalog the reset job is to delete, as ``{name,
+    removal}`` by name: the source was removed, by the operation
+    ``removal``, and no source reads the database again. Read in the bound
+    graph, so a job sees what its candidate holds."""
+    return cypher.read(
+        f"MATCH (d:Database) WHERE d.{REMOVAL} IS NOT NULL AND d.connection IS NULL\n"
+        f"RETURN d.name AS name, d.{REMOVAL} AS removal\n"
+        "ORDER BY name"
+    )
+
+
+#: Set once an accepted generation has had a source, so removing the last
+#: one in the app does not bring ``ontology.yaml``'s sources back at the next
+#: ingest.
 SOURCES_SEEDED = "sources_seeded"
 
 
 def seed_sources(config: OntologyConfig) -> tuple[list[str], list[str]]:
     """Store ``ontology.yaml``'s sources in a store that has never had one;
     returns the names stored and the names that could not be added, each
-    logged. A run that adds none leaves the store unseeded, so a source that
-    did not exist yet is tried again by the next ingest."""
+    logged.
+
+    Call it before writing any source: the sources the bound graph holds
+    are taken for accepted ones. The store counts as seeded only once the
+    publication that carries what this added is accepted, and the caller
+    then calls :func:`mark_sources_seeded`; until then the next run seeds
+    again, which adds sources only to a store without any. A run that adds
+    none leaves the store unseeded, so a source that did not exist yet is
+    tried again by the next ingest.
+    """
     if settings.get_configuration(SOURCES_SEEDED) is not None:
         return [], []
     if connections.list_connections():
-        settings.set_configuration(SOURCES_SEEDED, "true")
+        mark_sources_seeded()
         return [], []
     added: list[str] = []
     rejected: list[str] = []
@@ -155,6 +198,9 @@ def seed_sources(config: OntologyConfig) -> tuple[list[str], list[str]]:
             rejected.append(source.name)
             continue
         added.append(source.name)
-    if added:
-        settings.set_configuration(SOURCES_SEEDED, "true")
     return added, rejected
+
+
+def mark_sources_seeded() -> None:
+    """Record in RonDB that an accepted generation has had a source."""
+    settings.set_configuration(SOURCES_SEEDED, "true")

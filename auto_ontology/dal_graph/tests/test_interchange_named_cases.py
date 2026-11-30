@@ -22,7 +22,7 @@ import pytest
 import relate
 
 from auto_ontology.dal import model_interchange as mi
-from auto_ontology.dal_graph.tests import layers, support
+from auto_ontology.dal_graph.tests import support
 from auto_ontology.server.model_interchange import schemas as m
 from auto_ontology.server.model_interchange.embed import ImportEmbedBuffer
 from auto_ontology.store import cypher, graph_schema, provenance
@@ -39,7 +39,7 @@ def job(tmp_path: Path) -> Iterator[Writer]:
 
     if not store_configured():
         pytest.skip("MYSQL_* not set: the history and the lease are in RonDB")
-    with support.graph_job(tmp_path) as writer, layers._routed_to_relate():
+    with support.graph_job(tmp_path) as writer:
         yield writer
 
 
@@ -603,11 +603,11 @@ def test_an_undetermined_nullability_exports_as_nullable(job: Writer) -> None:
 
 
 def test_an_export_round_trips_through_an_import(job: Writer) -> None:
-    from auto_ontology.dal_graph.tests.interchange_scenario import reid
-
     mi.apply_import_model(_document(), replace=False)
     exported = _export()
-    summary = mi.apply_import_model(reid(_export(), "copy", "copy"), replace=False)
+    summary = mi.apply_import_model(
+        support.reid(_export(), "copy", "copy"), replace=False
+    )
 
     assert summary["created"]["columns"] == 3
     copied = _export("copy")

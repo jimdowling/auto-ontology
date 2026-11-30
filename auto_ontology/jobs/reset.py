@@ -23,7 +23,7 @@ from __future__ import annotations
 import argparse
 import logging
 
-from auto_ontology.dal.reset import delete_all_data, delete_semantic_layer
+from auto_ontology.dal import reset as dal_reset
 from auto_ontology.jobs import embed
 from auto_ontology.jobs.compile import compile_pass, finish_pass
 from auto_ontology.jobs.runtime import Run, pipeline
@@ -33,16 +33,11 @@ logger = logging.getLogger(__name__)
 
 def remove_database(run: Run, database_name: str) -> None:
     """Delete every trace of ``database_name``. Raises what the deletes and
-    :meth:`Run.publish` raise; with the ontology on relate, an error before
-    the publication leaves the graph as it was and the vectors untouched."""
-    if run.publishes:
-        from auto_ontology.dal.reset import delete_all_graph, delete_all_vectors
-
-        delete_all_graph(database_name)
-        run.publish(f"the removal of {database_name}")
-        result = delete_all_vectors(database_name)
-    else:
-        result = delete_all_data(database_name)
+    :meth:`Run.publish` raise; an error before the publication leaves the
+    graph as it was and the vectors untouched."""
+    dal_reset.delete_all_graph(database_name)
+    run.publish(f"the removal of {database_name}")
+    result = dal_reset.delete_all_vectors(database_name)
     logger.info("Removed database %s: %s", database_name, result)
 
 
@@ -50,27 +45,18 @@ def reset_semantic(run: Run, database_name: str | None) -> bool:
     """Delete the semantic layer of ``database_name``, or of every database,
     and compile it again; returns whether the compile succeeded.
 
-    With the ontology on relate nothing is published unless it did: see the
-    module. Raises what the deletes, the compile and the run raise.
+    Nothing is published unless it did: see the module. Raises what the
+    deletes, the compile and the run raise.
     """
-    if run.publishes:
-        from auto_ontology.dal.reset import (
-            delete_semantic_graph,
-            delete_semantic_vectors,
-        )
-
-        vectors = delete_semantic_vectors(database_name)
-        nodes = delete_semantic_graph(database_name)
-        logger.info(
-            "Deleted %d semantic nodes and %d vectors; compiling again", nodes, vectors
-        )
-    else:
-        deleted = delete_semantic_layer(database_name)
-        logger.info("Deleted %d semantic rows; compiling again", deleted)
+    vectors = dal_reset.delete_semantic_vectors(database_name)
+    nodes = dal_reset.delete_semantic_graph(database_name)
+    logger.info(
+        "Deleted %d semantic nodes and %d vectors; compiling again", nodes, vectors
+    )
     result = compile_pass(run, publish_each=False)
     if result.succeeded:
         run.publish("the semantic layer compiled again")
-    elif run.publishes:
+    else:
         run.discard("the semantic reset")
         embed.reconcile_all()
     finish_pass(result, run)

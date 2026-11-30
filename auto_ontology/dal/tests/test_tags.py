@@ -54,7 +54,6 @@ from typing import Any
 
 import pytest
 
-from auto_ontology._dal_switch import graph_mode
 from auto_ontology.catalog.store.db import delete_columns_batch
 from auto_ontology.dal.attributes import find_unlinked_fk_columns
 from auto_ontology.dal.datasources import (
@@ -870,7 +869,7 @@ def test_the_map_chunks_id_lists_past_the_bind_batch(
     tagged, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A large ingest must not expand one ``IN`` past the batch size."""
-    _small_batches(monkeypatch, "auto_ontology.dal.tags")
+    _small_batches(monkeypatch)
     extras = [tagged.new_term(f"T{i}") for i in range(5)]
     for term_id in extras:
         tagged.label(term_id=term_id)
@@ -894,13 +893,9 @@ def test_an_unknown_kind_is_a_programming_error(tagged) -> None:
         fetch_tags_map("database", [tagged.database])
 
 
-def _small_batches(monkeypatch: pytest.MonkeyPatch, module: str) -> None:
-    """Batches of two in what *module* reads: RonDB's are its
-    ``IN_QUERY_BATCH``, relate's the store helpers' ``BATCH``."""
-    if graph_mode():
-        monkeypatch.setattr("auto_ontology.store.cypher.BATCH", 2)
-    else:
-        monkeypatch.setattr(f"{module}.IN_QUERY_BATCH", 2)
+def _small_batches(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Batches of two in what the store helpers read and write."""
+    monkeypatch.setattr("auto_ontology.store.cypher.BATCH", 2)
 
 
 def _profile(tagged: Tagged, column_id: str) -> dict[str, Any]:
@@ -926,7 +921,7 @@ def test_mark_columns_pii_processed_chunks_id_lists_past_the_bind_batch(
     tagged, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Same bind-parameter cap as ``fetch_tags_map``, on the write that stops a re-run."""
-    _small_batches(monkeypatch, "auto_ontology.dal.pii")
+    _small_batches(monkeypatch)
     extras = [tagged.new_column(f"col{i}") for i in range(5)]
 
     assert mark_columns_pii_processed(extras) == 5
@@ -945,7 +940,7 @@ def test_pii_tagged_column_ids_returns_only_labelled_columns(
     monkeypatch.setattr(
         "auto_ontology.dal.pii.get_tag_by_name", lambda _name: {"id": tagged.tag}
     )
-    _small_batches(monkeypatch, "auto_ontology.dal.pii")
+    _small_batches(monkeypatch)
     extras = [tagged.new_column(f"col{i}") for i in range(3)]
     tagged.label(column_id=tagged.column)
 
@@ -1827,7 +1822,7 @@ def test_a_rule_matching_more_than_a_batch_labels_all_of_it(
     the ids ran out, and no batch repeats what an earlier one wrote.
     """
     extras = {tagged.new_column(f"total_{i}") for i in range(4)}
-    _small_batches(monkeypatch, "auto_ontology.dal.tags")
+    _small_batches(monkeypatch)
 
     applied, _removed = _sync(
         rule_id=tagged.rule("batched"),

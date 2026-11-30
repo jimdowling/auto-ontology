@@ -14,7 +14,6 @@ from fastapi.responses import JSONResponse, Response
 from ossie_nvidia_auto_ontology import AutoOntologyConversionError
 from pydantic import ValidationError
 
-from auto_ontology._dal_switch import graph_mode
 from auto_ontology.dal.model_interchange import (
     ModelImportValidationError,
     UnknownDatabaseIdsError,
@@ -111,11 +110,10 @@ async def import_model(
 ) -> Any:
     """Import a native Auto Ontology or Apache Ossie model YAML file or raw YAML body.
 
-    On the graph store the import is all or nothing, and a document too
-    large to import within a request is handed to the import job instead,
-    which imports and embeds it: 202, with ``job``, ``file``, ``objects`` and
-    ``format`` in the summary; 409 when an import job is already queued or
-    running.
+    The import is all or nothing, and a document too large to import within
+    a request is handed to the import job instead, which imports and embeds
+    it: 202, with ``job``, ``file``, ``objects`` and ``format`` in the
+    summary; 409 when an import job is already queued or running.
     """
     if file is not None:
         raw = await file.read()
@@ -141,13 +139,12 @@ def _import(
 ) -> dict[str, Any] | JSONResponse:
     try:
         document, source_format = service.read_document(yaml_text)
-        if graph_mode():
-            objects = service.document_size(document)
-            weight = objects + (STATEMENT_WEIGHT - 1) * service.document_statements(
-                document
-            )
-            if weight > IMPORT_IN_REQUEST_LIMIT:
-                return _hand_to_job(yaml_text, replace, source_format, objects)
+        objects = service.document_size(document)
+        weight = objects + (STATEMENT_WEIGHT - 1) * service.document_statements(
+            document
+        )
+        if weight > IMPORT_IN_REQUEST_LIMIT:
+            return _hand_to_job(yaml_text, replace, source_format, objects)
         embed_buffer = ImportEmbedBuffer() if embed else None
         with graph_binding.writing(request):
             summary = service.apply_document(

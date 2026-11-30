@@ -39,10 +39,9 @@ of a page it is no longer showing anybody.
 from __future__ import annotations
 
 import logging
-from contextlib import AbstractContextManager, nullcontext
+from contextlib import AbstractContextManager
 from typing import Any, Callable
 
-from auto_ontology._dal_switch import graph_mode
 from auto_ontology.dal import rules as rules_dal
 from auto_ontology.dal import tags as tags_dal
 from auto_ontology.dal.tags import (
@@ -380,9 +379,8 @@ def _one_rule() -> AbstractContextManager[None]:
     """One rule's phase as a transaction of its own on the graph, so that a
     statement that fails rolls back that rule's phase alone, which then
     leaves the job's candidate good for the next: relate lets a transaction
-    whose statement failed do nothing but roll back. On RonDB each write
-    commits by itself, as before."""
-    return graph_transaction() if graph_mode() else nullcontext()
+    whose statement failed do nothing but roll back."""
+    return graph_transaction()
 
 
 def _run_phase(

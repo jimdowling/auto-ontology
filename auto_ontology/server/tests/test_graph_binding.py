@@ -3,11 +3,10 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """How a request reaches the graph (switch design 3.1): the route table, and
-a write through a running graph service, on either leg.
+a write through a running graph service.
 
-The write tests force graph mode on in :mod:`~auto_ontology.server.graph_binding`
-alone and serve probe routes of their own from a graph service of the test's
-(``app_graph``), so they hold on the SQL leg too.
+The write tests serve probe routes of their own from a graph service of the
+test's (``app_graph``).
 """
 
 from __future__ import annotations
@@ -227,7 +226,6 @@ def _router(probe: _Probe) -> APIRouter:
 def probe(
     app_graph: AppGraph, monkeypatch: pytest.MonkeyPatch
 ) -> Iterator[tuple[TestClient, _Probe]]:
-    monkeypatch.setattr(graph_binding, "graph_mode", lambda: True)
     monkeypatch.setattr(graph_binding, "route_graph", lambda: _TABLE)
     probe = _Probe(app_graph)
     app = FastAPI(dependencies=[Depends(graph_binding.bind_graph, scope="function")])
@@ -390,7 +388,6 @@ def test_a_caller_the_route_permissions_refuse_never_enters_a_write(
     monkeypatch.setattr(
         authz, "route_permissions", lambda: {"POST /api/probe/{}": {"catalog:edit"}}
     )
-    monkeypatch.setattr(graph_binding, "graph_mode", lambda: True)
     monkeypatch.setattr(graph_binding, "route_graph", lambda: _TABLE)
 
     def entered(*args: Any, **kwargs: Any) -> None:

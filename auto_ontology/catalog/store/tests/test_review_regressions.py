@@ -29,10 +29,8 @@ from auto_ontology.dal.tests.builders import Ontology
 
 @pytest.fixture
 def db_name(ontology: Ontology) -> str:
-    """A database name of this test's, deleted with its ontology."""
-    name = f"rg-{uuid.uuid4().hex[:8]}"
-    ontology.adopt_database(name)
-    return name
+    """A database name of this test's."""
+    return f"rg-{uuid.uuid4().hex[:8]}"
 
 
 def test_a_conflicting_upsert_does_not_rewrite_the_primary_key(db_name) -> None:

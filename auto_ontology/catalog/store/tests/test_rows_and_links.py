@@ -39,10 +39,8 @@ from auto_ontology.dal.tests.builders import Ontology
 
 
 def _db_name(ontology: Ontology) -> str:
-    """A database name of this test's, deleted with its ontology."""
-    name = f"t-{uuid.uuid4().hex[:10]}"
-    ontology.adopt_database(name)
-    return name
+    """A database name of this test's."""
+    return f"t-{uuid.uuid4().hex[:10]}"
 
 
 def _node(label, props, match):

@@ -13,7 +13,6 @@ import logging
 
 from fastapi import APIRouter, HTTPException, Query
 
-from auto_ontology._dal_switch import graph_mode
 from auto_ontology.dal.terms import semantic_layer_calculated
 from auto_ontology.ingestion_service.history import (
     get_last_failure_if_most_recent,
@@ -23,7 +22,6 @@ from auto_ontology.server.ingestion.proxy import (
     is_semantic_compilation_running,
     start_semantic_reset,
     trigger_semantic_compile,
-    trigger_semantic_reset,
 )
 from auto_ontology.server.responses import SemanticStatusResponse, StatusResponse
 
@@ -57,13 +55,9 @@ def reset(
     The job deletes the semantic rows and vectors and compiles them again, so
     the layer is rebuilt without waiting for the next scheduled run. With
     ``database_name`` only that database's layer is deleted; without it, every
-    database's. On the graph store, 409 when a reset run is already queued or
-    running, which would not start this one, and 502 when the job cannot be
-    started.
+    database's. 409 when a reset run is already queued or running, which
+    would not start this one, and 502 when the job cannot be started.
     """
-    if not graph_mode():
-        trigger_semantic_reset(database_name)
-        return {"status": "accepted"}
     try:
         started = start_semantic_reset(database_name)
     except Exception as exc:

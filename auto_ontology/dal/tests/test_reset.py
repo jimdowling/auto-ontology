@@ -11,34 +11,29 @@ much passes any "is it gone?" assertion.
 Two behaviour changes get their own tests, because both are the kind that would
 otherwise be discovered by a user:
 
-* **Deletes never cross a database.** Foreign keys point downward within one
+* **Deletes never cross a database.** Ownership points downward within one
   database, so a reset cannot reach another's data -- including through a Term
   the two share.
 * **A scoped reset misses ``PqlAnalysis``.** Nothing connects one to a
   database, so there is no scope to match it by -- and a scoped reset silently
   wiping every predictive analysis in the deployment would be worse.
 
-The batching the RonDB reset needs is in ``test_reset_sql_only.py``.
-
 The vector side is stubbed. These tests are about which rows the store keeps,
 and a real embedding round trip would only add a way for them to fail for an
 unrelated reason.
 
-**The unscoped variants run inside a rolled-back transaction.** They are not
-scoped to a test fixture by construction — ``delete_all_data(None)`` means every
-database in the store — so run directly they delete the shared Pagila/Chinook
-catalog every other test suite depends on. That is not hypothetical: the first
-version of this file did exactly that. :func:`_rolled_back` contains them.
+**The unscoped variants delete every database in the store.** They are not
+scoped to a test fixture by construction — ``delete_all_data(None)`` means
+every database — which the store of a test can afford: it is the test's own
+candidate, discarded when the test ends.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from collections.abc import Callable
 
 import pytest
 
-from auto_ontology._dal_switch import graph_mode
 from auto_ontology.dal import reset as r
 from auto_ontology.dal.attributes import fetch_attr_column_contexts
 from auto_ontology.dal.custom_analyses import get_custom_analysis_by_id
@@ -48,33 +43,6 @@ from auto_ontology.dal.sql_attributes import get_sql_attribute_by_id
 from auto_ontology.dal.term_families import fetch_table_families, replace_term_families
 from auto_ontology.dal.terms import fetch_terms_by_ids
 from auto_ontology.dal.tests.builders import Ontology
-
-
-class _Rollback(Exception):
-    """Sentinel: unwinds :func:`write_transaction` without reporting a failure."""
-
-
-@contextmanager
-def _rolled_back() -> Iterator[None]:
-    """Run a destructive block and undo it, on the SQL leg.
-
-    ``write_transaction`` commits on a clean exit and rolls back on any
-    exception, so raising at the end of the block is what makes this work. The
-    assertions inside still see the deletion: they are in the same transaction.
-    On the graph leg the store is the test's own candidate, discarded when it
-    ends, and a reset refuses to run inside a transaction block.
-    """
-    if graph_mode():
-        yield
-        return
-    from auto_ontology.dal.session import write_transaction
-
-    try:
-        with write_transaction():
-            yield
-            raise _Rollback
-    except _Rollback:
-        pass
 
 
 class _StubVdb:
@@ -321,13 +289,8 @@ def test_an_unscoped_reset_does_remove_them(world, ontology) -> None:
     make("shop")
     analysis = ontology.pql_analysis(f"{prefix}-churn", pql="PREDICT x")
 
-    with _rolled_back():
-        r.delete_semantic_layer(None)
-        assert not _exists("PqlAnalysis", analysis)
-
-    # And on the SQL leg the rollback really did put it back: otherwise this
-    # file would be quietly wiping the shared fixture again.
-    assert _exists("PqlAnalysis", analysis) is not graph_mode()
+    r.delete_semantic_layer(None)
+    assert not _exists("PqlAnalysis", analysis)
 
 
 # --------------------------------------------------------------------------
@@ -392,9 +355,8 @@ def test_an_unscoped_reset_clears_both_collections(world, stub_vdbs) -> None:
     _, make = world
     make("shop")
 
-    with _rolled_back():
-        result = r.delete_all_data(None)
-        assert result.data_rows == 7 * 4
+    result = r.delete_all_data(None)
+    assert result.data_rows == 7 * 4
 
     assert stub_vdbs["data"].deleted_all == 1
     assert stub_vdbs["semantic"].deleted_all == 1

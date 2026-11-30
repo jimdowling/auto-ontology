@@ -17,10 +17,11 @@ stable token derived from what the node *is* — ``<table:pagila.public.film>``,
 Postgres implementation is free to generate different uuids as long as the
 graph shape matches.
 
-Usage::
-
-    uv run --no-sync python -m dev_tools.fixtures.seed_graph_fixture --reset
-    uv run --no-sync python -m dev_tools.fixtures.capture_dal_golden
+The recording in ``auto_ontology/dal/tests/golden/dal_reads.json`` is the
+specification the relate store replays (``test_golden.py``). It has no
+recorder since the ontology left RonDB: a deliberate change of what a read
+answers edits the recording in the change's own commit, beside the named case
+that pins it.
 """
 
 from __future__ import annotations
@@ -30,8 +31,6 @@ import logging
 import re
 from pathlib import Path
 from typing import Any, Callable
-
-from auto_ontology._dal_switch import graph_mode
 
 logger = logging.getLogger("dev_tools.fixtures.capture_dal_golden")
 
@@ -714,11 +713,8 @@ def capture_arg_reads(cap: Capture, ids: dict[str, Any]) -> None:
 
 
 def capture_all() -> Capture:
-    """Run every capture against the live graph. Used by the replay test too.
-
-    With ``AUTO_ONTOLOGY_DAL=graph`` the caller binds the graph
-    (:func:`dev_tools.fixtures.binding.bound`).
-    """
+    """Run every capture against the bound graph, which the caller binds
+    (:func:`dev_tools.fixtures.binding.bound`)."""
     import importlib
 
     id_map = build_id_map()
@@ -750,39 +746,3 @@ def load_golden() -> dict[str, Any]:
     if not path.is_file():
         return {"results": {}, "errors": {}}
     return json.loads(path.read_text())
-
-
-def main() -> None:
-    logging.basicConfig(
-        level=logging.INFO, format="%(levelname)s %(name)s: %(message)s"
-    )
-
-    if graph_mode():
-        raise SystemExit(
-            "AUTO_ONTOLOGY_DAL=graph: the read golden is RonDB's recording, which "
-            "the graph leg replays (test_golden.py); capture with the variable unset"
-        )
-    logger.info("capturing...")
-    cap = capture_all()
-
-    GOLDEN_DIR.mkdir(parents=True, exist_ok=True)
-    out = GOLDEN_DIR / "dal_reads.json"
-    out.write_text(
-        json.dumps(
-            {"results": cap.results, "errors": cap.errors},
-            indent=2,
-            sort_keys=True,
-            default=str,
-        )
-        + "\n"
-    )
-
-    logger.info("wrote %s", out)
-    logger.info("  captured: %d", len(cap.results))
-    logger.info("  raised:   %d", len(cap.errors))
-    for name, err in sorted(cap.errors.items()):
-        logger.info("    %s -> %s", name, err)
-
-
-if __name__ == "__main__":
-    main()

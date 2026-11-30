@@ -34,8 +34,8 @@ def local_store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Job
     """The jobs' :class:`~auto_ontology.jobs.runtime.JobStore`: a lineage at
     generation 0 on local disk under ``tmp_path``, with its history in the
     test store, and :func:`~auto_ontology.jobs.runtime.pipeline` running jobs
-    as its writers whatever ``AUTO_ONTOLOGY_DAL`` says. Skips without the
-    migrated RonDB store, which holds the history."""
+    as its writers. Skips without the migrated RonDB store, which holds the
+    history."""
     from auto_ontology.infra.mysql import store_configured
 
     if not store_configured():
@@ -61,7 +61,6 @@ def local_store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Job
         lease_name=JOBS_STORE,
     )
     monkeypatch.setattr(runtime, "job_store", lambda: store)
-    monkeypatch.setattr(runtime, "graph_mode", lambda: True)
     monkeypatch.setattr(runtime, "WAIT_POLL_SECONDS", 0.05)
     yield store
     _forget(JOBS_STORE)

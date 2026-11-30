@@ -6,9 +6,8 @@
 (plan D18, part 4).
 
 Every builder writes through a public function of ``auto_ontology.dal`` or
-``auto_ontology.catalog.store``, so the same fixture lands on RonDB and, with
-``AUTO_ONTOLOGY_DAL=graph``, on relate (:mod:`auto_ontology._dal_switch`).
-The ids it returns are what the store made.
+``auto_ontology.catalog.store``, into the graph the test is bound to. The ids
+it returns are what the store made.
 
 A state no single public function makes is reached the way the product
 reaches it, with the function that makes it named at the builder:
@@ -28,10 +27,8 @@ reaches it, with the function that makes it named at the builder:
                   default (``attributes.set_semantic_fk_join_default``) and
                   then deleted
 
-:class:`Ontology` records what it built. On the SQL leg, whose database
-outlives the test, :meth:`Ontology.close` deletes it again through the
-public deletes; on the graph leg the test's candidate is discarded unread
-(root ``conftest.py``), so there is nothing to delete.
+:class:`Ontology` records what it built, which goes with the test's
+candidate, discarded unread when the test ends (root ``conftest.py``).
 """
 
 from __future__ import annotations
@@ -43,7 +40,6 @@ from typing import Any
 
 import pandas as pd
 
-from auto_ontology._dal_switch import graph_mode
 from auto_ontology.catalog.constants import Labels, Props
 from auto_ontology.catalog.model.node import CatalogNode
 from auto_ontology.dal.types import new_id
@@ -89,8 +85,6 @@ class Ontology:
     _paths: dict[str, CatalogPath] = field(default_factory=dict)
     _columns: dict[tuple[str, str], str] = field(default_factory=dict)
     _term_names: dict[str, str] = field(default_factory=dict)
-    _databases: list[str] = field(default_factory=list)
-    _made: dict[str, list[str]] = field(default_factory=dict)
 
     # ------------------------------------------------------------------
     # The catalog: catalog.store.rows.upsert_row, as ingestion writes it
@@ -105,7 +99,6 @@ class Ontology:
             Labels.DB, {"name": name}, {"id": new_id(), "name": name, **properties}
         )
         self._paths[database_id] = CatalogPath(Labels.DB, name, None, name)
-        self._databases.append(name)
         return database_id
 
     def schema(self, database_id: str, name: str = "public", **properties: Any) -> str:
@@ -179,11 +172,6 @@ class Ontology:
     def path(self, node_id: str) -> CatalogPath:
         """Where a catalog node this ontology built sits."""
         return self._paths[node_id]
-
-    def adopt_database(self, name: str) -> None:
-        """Delete the database *name*, which the code under test made, with
-        what this ontology built (:meth:`close`)."""
-        self._databases.append(name)
 
     def foreign_key(self, source_column_id: str, target_column_id: str) -> None:
         """A declared foreign key, as ingestion records one
@@ -751,7 +739,6 @@ class Ontology:
         attribute_id = found["id"]
         if term_id is not None:
             link_to_term(attribute_id, term_id)
-        self._made.setdefault("sql_attributes", []).append(attribute_id)
         return attribute_id
 
     def custom_analysis(
@@ -782,7 +769,6 @@ class Ontology:
         self.statement(sql, tables=tables, columns=columns, owner=node)
         found = find_analysis_by_name(name, exclude_id=None)
         assert found is not None, name
-        self._made.setdefault("custom_analyses", []).append(found["id"])
         return found["id"]
 
     def pql_analysis(self, name: str, *, pql: str, description: str = "") -> str:
@@ -790,7 +776,6 @@ class Ontology:
 
         analysis_id = new_id()
         upsert_pql_analysis_node(analysis_id, name, description, pql)
-        self._made.setdefault("pql_analyses", []).append(analysis_id)
         return analysis_id
 
     # ------------------------------------------------------------------
@@ -801,7 +786,6 @@ class Ontology:
         from auto_ontology.dal.tags import create_tag
 
         tag_id = create_tag(name=name, created_by=created_by)["id"]
-        self._made.setdefault("tags", []).append(tag_id)
         return tag_id
 
     def label(
@@ -832,7 +816,6 @@ class Ontology:
             tags=tags,
             created_by=created_by,
         )
-        self._made.setdefault("rules", []).append(rule_id)
         return rule_id
 
     def zone(
@@ -851,7 +834,6 @@ class Ontology:
         )["id"]
         if not enabled:
             set_zone_enabled(zone_id, False)
-        self._made.setdefault("zones", []).append(zone_id)
         return zone_id
 
     def group(
@@ -868,84 +850,15 @@ class Ontology:
         group_id = create_group(
             name=name, description=description, color=color, role=role, user_ids=users
         )["id"]
-        self._made.setdefault("groups", []).append(group_id)
         return group_id
 
     def acronym(self, name: str, description: str = "") -> str:
         from auto_ontology.dal.settings import create_acronym
 
         acronym_id = create_acronym(name, description)["id"]
-        self._made.setdefault("acronyms", []).append(acronym_id)
         return acronym_id
-
-    # ------------------------------------------------------------------
-    # Clean-up
-    # ------------------------------------------------------------------
-
-    def close(self) -> None:
-        """Delete what this ontology built, on the SQL leg: what lives outside
-        a database, then every database with both its layers
-        (``reset.delete_all_data``), then the Terms it made that no table
-        represents any longer (:meth:`_sweep_terms`)."""
-        if graph_mode():
-            return
-        from auto_ontology.dal import (
-            custom_analyses,
-            groups,
-            pql_analyses,
-            reset,
-            rules,
-            settings,
-            sql_attributes,
-            tags,
-            zones,
-        )
-
-        deletes = {
-            "rules": rules.delete_rule,
-            "tags": tags.delete_tag,
-            "zones": zones.delete_zone,
-            "groups": groups.delete_group,
-            "acronyms": settings.delete_acronym,
-            "sql_attributes": sql_attributes.delete_sql_attribute_node,
-            "custom_analyses": custom_analyses.delete_custom_analysis_node,
-            "pql_analyses": pql_analyses.delete_pql_analysis_node,
-        }
-        for kind, delete in deletes.items():
-            for made_id in self._made.get(kind, ()):
-                delete(made_id)
-        for name in dict.fromkeys(self._databases):
-            reset.delete_all_data(name)
-        self._sweep_terms()
-
-    def _sweep_terms(self) -> None:
-        """Delete the Terms this ontology made that are still there.
-
-        A reset deletes a Term with the database whose tables represent it,
-        and nothing deletes one that no table represents: one made so, or
-        whose tables a test deleted. Such Terms are made to represent a table
-        of a database of their own by a model import, and go with that
-        database. Left behind, any of them answers
-        ``terms.semantic_layer_calculated`` for every later test.
-        """
-        from auto_ontology.dal.reset import delete_all_data
-        from auto_ontology.dal.terms import get_slim_term_by_id
-
-        left = [term for term in self._term_names if get_slim_term_by_id(term)]
-        if not left:
-            return
-        name = f"{self.prefix}-sweep"
-        table = self.table(self.schema(self.database(name)), "sweep")
-        for term_id in left:
-            self.represent(term_id, [table])
-        delete_all_data(name)
 
 
 def built(prefix: str | None = None) -> Iterator[Ontology]:
-    """An :class:`Ontology`, closed when the generator ends: the body of a
-    fixture (``yield from built()``)."""
-    ontology = Ontology(prefix or unique_prefix())
-    try:
-        yield ontology
-    finally:
-        ontology.close()
+    """An :class:`Ontology`: the body of a fixture (``yield from built()``)."""
+    yield Ontology(prefix or unique_prefix())

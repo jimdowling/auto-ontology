@@ -16,17 +16,13 @@ The first step that differs is reported with a diff of its record. A record
 is a delta, so the diff shows what the step did differently, not the whole
 store.
 
-**Re-recording is a last resort**, for the reason given on the read golden: a
-record that changes because the code changed is the test working. When a
-change to what a write does is intended, re-record with
-``uv run python -m dev_tools.fixtures.capture_dal_write_golden`` and read the
-diff of the oracle before committing it.
-
-**On relate** (``AUTO_ONTOLOGY_DAL=graph``) the oracle recorded on RonDB is
-replayed as it is, except for the steps in
-``golden/dal_writes_graph_accepted.json``: each is a difference the port makes
-on purpose, with the named case in ``auto_ontology/dal_graph/tests`` that pins
-it. Any other difference is a bug of the port. Do not add an entry to make a
+**The oracle is the specification**, for the reason given on the read
+golden: a record that changes because the code changed is the test working.
+It was recorded on RonDB before the ontology moved to the relate store, and
+the relate store replays it as it is, except for the steps in
+``golden/dal_writes_graph_accepted.json``: each is a difference the relate
+store makes on purpose, with the named case in ``auto_ontology/dal/tests``
+that pins it. Any other difference is a bug. Do not add an entry to make a
 step pass without a named case that shows the store behaves that way by
 design.
 """
@@ -39,7 +35,6 @@ from pathlib import Path
 
 import pytest
 
-from auto_ontology._dal_switch import graph_mode
 from dev_tools.fixtures import binding, capture_dal_write_golden
 from dev_tools.fixtures.write_golden import runner, scenario
 
@@ -56,9 +51,9 @@ def replayed(request: pytest.FixtureRequest) -> runner.Replay:
     store, a missing fixture source is a failure: a write golden that quietly
     did not run is the one outcome this suite exists to rule out.
 
-    With ``AUTO_ONTOLOGY_DAL=graph`` the scenario runs on a candidate of the
-    session's graph, bound as a job for this fixture only
-    (:mod:`dev_tools.fixtures.binding`) and discarded with what it holds.
+    The scenario runs on a candidate of the session's graph, bound as a job
+    for this fixture only (:mod:`dev_tools.fixtures.binding`) and discarded
+    with what it holds.
     """
     if not os.environ.get("MYSQL_USER"):
         if os.environ.get("CI"):
@@ -68,28 +63,22 @@ def replayed(request: pytest.FixtureRequest) -> runner.Replay:
         "CONNECTION_STRINGS is not set, so the fixture sources cannot be read "
         "and the write golden cannot run; see the Makefile's TEST_ENV"
     )
-    session = request.getfixturevalue("_graph_session") if graph_mode() else None
-    accepted = (
-        {name: entry["record"] for name, entry in GRAPH_ACCEPTED.items()}
-        if graph_mode()
-        else None
-    )
-    with binding.bound(session, "golden-writes"):
+    accepted = {name: entry["record"] for name, entry in GRAPH_ACCEPTED.items()}
+    with binding.bound(request.getfixturevalue("_graph_session"), "golden-writes"):
         return runner.replay(ORACLE, accepted)
 
 
 def test_oracle_is_recorded() -> None:
     """A missing oracle must fail loudly, not compare nothing with nothing."""
     assert ORACLE["steps"] and ORACLE["initial"], (
-        "no recorded write golden. Record it with: "
-        "uv run python -m dev_tools.fixtures.capture_dal_write_golden"
+        "no recorded write golden in golden/dal_writes.json"
     )
 
 
 def test_oracle_was_recorded_from_this_scenario() -> None:
     """The oracle's steps are the scenario's, name for name and in order.
 
-    Needs no store, so a scenario edited without a re-record fails everywhere.
+    Needs no store, so a scenario edited away from its oracle fails everywhere.
     """
     assert [step["name"] for step in ORACLE["steps"]] == [
         step.name for step in scenario.STEPS
@@ -104,7 +93,7 @@ def test_every_step_matches_the_oracle(replayed: runner.Replay) -> None:
 
 def test_every_step_and_error_case_ran(replayed: runner.Replay) -> None:
     """The counts are the oracle's, so a replay cut short cannot pass: 194
-    steps, of which 35 deliberate failures, on both legs."""
+    steps, of which 35 deliberate failures."""
     assert (ORACLE["meta"]["steps"], ORACLE["meta"]["error_cases"]) == (194, 35)
     assert (replayed.steps_run, replayed.errors_run) == (
         ORACLE["meta"]["steps"],
@@ -112,7 +101,6 @@ def test_every_step_and_error_case_ran(replayed: runner.Replay) -> None:
     )
 
 
-@pytest.mark.skipif(not graph_mode(), reason="RonDB is the oracle, with no exception")
 def test_every_accepted_difference_was_met(replayed: runner.Replay) -> None:
     """An entry whose step no longer differs is stale, and goes."""
     assert replayed.accepted_used == [
@@ -143,7 +131,6 @@ def test_an_accepted_difference_is_a_pinned_change_of_a_step(step: str) -> None:
     assert _defines(_ROOT / path, case), f"{entry['pinned_by']} does not exist"
 
 
-@pytest.mark.skipif(not graph_mode(), reason="RonDB keeps the suggestion on the row")
 def test_the_observer_shows_the_suggestion_the_app_serves_from_the_cache() -> None:
     """On relate the suggestion cache is RonDB's ``sql_attribute_suggestion``,
     and the observer merges into the attribute what the app would serve from

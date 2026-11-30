@@ -24,8 +24,8 @@ conversations simply pay a cold start (``acquire()`` spawns a fresh
 subprocess on demand) — there is no cap on how many can run at once, just
 no more than one pre-warmed spare at a time.
 
-With the ontology in the graph store (``AUTO_ONTOLOGY_DAL=graph``) a worker
-reads one accepted generation for its whole life. The subprocess opens that
+A worker reads one accepted generation of the graph store for its whole
+life. The subprocess opens that
 generation's directory read-only itself, so its open, and every read of
 every question, cost the app nothing; the app keeps the directory, and only
 the directory, while the worker lives (:meth:`GraphService.lend
@@ -51,7 +51,6 @@ from pathlib import Path
 from queue import Empty
 from typing import TYPE_CHECKING, Any, Generator
 
-from auto_ontology._dal_switch import graph_mode
 from auto_ontology.store.errors import ServiceStoppedError
 
 if TYPE_CHECKING:
@@ -95,18 +94,11 @@ class Pinned:
     generation: str
 
 
-def _no_check() -> None:
-    pass
-
-
 def _refusals_since() -> Callable[[], None]:
     """A check that raises :class:`~auto_ontology.store.context.GraphContextError`
     when the graph refused a call since this was called, in any thread of the
     process, so that a refusal the code which met it turned into an empty
-    result (no acronyms, no connectors) never becomes an answer. Outside
-    graph mode the check does nothing."""
-    if not graph_mode():
-        return _no_check
+    result (no acronyms, no connectors) never becomes an answer."""
     from auto_ontology.store import context
 
     before = context.refusals()
@@ -127,12 +119,11 @@ def _refusals_since() -> Callable[[], None]:
 
 @contextmanager
 def _graph_of(pinned: Pinned | None) -> Iterator[None]:
-    """In graph mode, bind the generation ``pinned`` names for the block,
-    opened read-only by this process on a reader thread of its own. Without
-    ``pinned``, and outside graph mode, nothing is bound: in graph mode the
-    worker's first read of the graph is then refused. Raises what opening the
-    directory raises."""
-    if not graph_mode() or pinned is None:
+    """Bind the generation ``pinned`` names for the block, opened read-only by
+    this process on a reader thread of its own. Without ``pinned`` nothing is
+    bound, and the worker's first read of the graph is refused. Raises what
+    opening the directory raises."""
+    if pinned is None:
         yield
         return
     from auto_ontology.store import context
@@ -151,8 +142,8 @@ def _worker_loop(
 ) -> None:
     """Subprocess entry: import once, then process ``ask`` messages forever.
 
-    In graph mode every graph read of the process, at init and for every
-    question, reads ``pinned``; a call the graph refused fails the init or
+    Every graph read of the process, at init and for every question, reads
+    ``pinned``; a call the graph refused fails the init or
     the question it happened in, even where the code that met it carried on.
     """
 
@@ -343,8 +334,7 @@ class PrewarmedWorker:
     def __init__(self, service: GraphService | None = None) -> None:
         """Spawn the subprocess and return at once.
 
-        With ``service``, the app's graph service (graph mode), the
-        subprocess opens the generation the service serves now and reads it
+        With ``service``, the app's graph service, the subprocess opens the generation the service serves now and reads it
         for its whole life; the service keeps its directory until
         :meth:`kill`. Raises
         :class:`~auto_ontology.store.errors.ServiceStoppedError` unless the
@@ -527,7 +517,7 @@ class WarmPool:
     All spawn work happens off the request thread so we never block a POST
     on subprocess startup unless the standby genuinely isn't there yet.
 
-    With ``service``, the app's graph service (graph mode), each worker reads
+    With ``service``, the app's graph service, each worker reads
     the generation the service served when it was spawned, and the pool deals
     only in workers of the generation it serves now: ``acquire()`` kills a
     standby of an older one and cold-starts, ``return_alive`` kills a worker
@@ -538,8 +528,8 @@ class WarmPool:
 
     def __init__(self, service: GraphService | None = None) -> None:
         self._lock = threading.Lock()
-        #: The app's graph service the workers read; ``None`` with the RonDB
-        #: store.
+        #: The app's graph service the workers read; ``None`` only in the
+        #: pool's own tests, whose workers read no graph.
         self.service = service
         self._standby: PrewarmedWorker | None = None
         self._stop_listening: Callable[[], None] | None = None
@@ -655,21 +645,15 @@ _pool: WarmPool | None = None
 _pool_lock = threading.Lock()
 
 
-def start_pool(service: GraphService | None = None) -> WarmPool:
+def start_pool(service: GraphService) -> WarmPool:
     """Start the app's pool, for the app's lifespan, and its first standby.
 
-    In graph mode ``service`` is the app's running graph service, whose
-    generations the workers read (:class:`WarmPool`); the lifespan calls
-    :func:`shutdown_pool` before it stops the service. Raises ``ValueError``
-    in graph mode without a service, and ``RuntimeError`` when the pool is
-    running already.
+    ``service`` is the app's running graph service, whose generations the
+    workers read (:class:`WarmPool`); the lifespan calls
+    :func:`shutdown_pool` before it stops the service. Raises
+    ``RuntimeError`` when the pool is running already.
     """
     global _pool
-    if service is None and graph_mode():
-        raise ValueError(
-            "in graph mode the chat workers read generations of the app's "
-            "graph service: start the pool with start_pool(app.state.graph)"
-        )
     with _pool_lock:
         if _pool is not None:
             raise RuntimeError("the chat worker pool is running already")
@@ -678,19 +662,14 @@ def start_pool(service: GraphService | None = None) -> WarmPool:
 
 
 def get_pool() -> WarmPool:
-    """The app's pool. With the RonDB store it is started on first use; in
-    graph mode only :func:`start_pool` starts it, and this raises
+    """The app's pool, which :func:`start_pool` starts. Raises
     ``RuntimeError`` until then."""
-
-    global _pool
     with _pool_lock:
         if _pool is None:
-            if graph_mode():
-                raise RuntimeError(
-                    "the chat worker pool is not running: in graph mode the "
-                    "app's lifespan starts it with start_pool(app.state.graph)"
-                )
-            _pool = WarmPool()
+            raise RuntimeError(
+                "the chat worker pool is not running: the app's lifespan starts "
+                "it with start_pool(app.state.graph)"
+            )
         return _pool
 
 

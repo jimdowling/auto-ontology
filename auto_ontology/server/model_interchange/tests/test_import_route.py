@@ -96,7 +96,6 @@ def test_a_document_too_large_for_a_request_goes_to_the_import_job(
         handed.append(replace)
         return {"job": "started", "file": "Resources/ontology/imports/x.yaml"}
 
-    monkeypatch.setattr(module, "graph_mode", lambda: True)
     monkeypatch.setattr(module, "IMPORT_IN_REQUEST_LIMIT", 3)
     monkeypatch.setattr(service, "start_import_job", start)
     response = _post(client)
@@ -118,7 +117,6 @@ def test_a_large_document_while_an_import_job_runs_is_refused(
     def active(yaml_text: str, *, replace: bool) -> dict:
         raise service.ImportJobActive("An import job is already queued or running")
 
-    monkeypatch.setattr(module, "graph_mode", lambda: True)
     monkeypatch.setattr(module, "IMPORT_IN_REQUEST_LIMIT", 3)
     monkeypatch.setattr(service, "start_import_job", active)
     assert _post(client).status_code == 409

@@ -4,11 +4,11 @@
 
 """The catalog group's writes stamp their provenance (plan D29).
 
-What the differential test's gate cannot tell from the graph alone: which
-source a write path claims, and that a re-ingest of what did not change
-leaves the stamps as they were. Each test runs in an ingest job's binding on
-a new store of its own; a new operation is started by naming it on the
-writer, as a publish would.
+What the provenance gate (:class:`.support.ProvenanceGate`) cannot tell
+from the graph alone: which source a write path claims, and that a re-ingest
+of what did not change leaves the stamps as they were. Each test runs in an
+ingest job's binding on a new store of its own; a new operation is started by
+naming it on the writer, as a publish would.
 """
 
 from __future__ import annotations

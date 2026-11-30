@@ -6,7 +6,7 @@
 where the port differs from it, and the provenance its writes stamp.
 
 Each test runs in an ingest job's binding on a new store holding the
-scenario's seed (:mod:`.governance_scenario`): ``gov_shop`` with its terms,
+scenario's seed (:mod:`.governance_seed`): ``gov_shop`` with its terms,
 attributes and statements.
 """
 
@@ -20,7 +20,7 @@ import pytest
 import relate
 
 from auto_ontology.dal import pii, rules, tags
-from auto_ontology.dal_graph.tests import governance_scenario as scenario
+from auto_ontology.dal_graph.tests import governance_seed as scenario
 from auto_ontology.dal_graph.tests import support
 from auto_ontology.store import cypher, graph_schema, provenance
 from auto_ontology.store.context import graph, graph_transaction
@@ -44,7 +44,7 @@ def job(tmp_path: Path) -> Iterator[Writer]:
 @pytest.fixture
 def ids(job: Writer) -> Ids:
     found: Ids = {}
-    scenario._seed(scenario.RelateGovernanceOverlay(), found)
+    scenario.seed(scenario.RelateGovernanceOverlay(), found)
     return found
 
 

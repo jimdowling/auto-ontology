@@ -9,7 +9,6 @@ from typing import cast
 
 import pytest
 
-from auto_ontology import _dal_switch
 from auto_ontology.retrieval.text_to_sql.state import TextToSQLPayload
 
 
@@ -195,18 +194,9 @@ def test_build_state_propagates_information(
     assert _state_with(main_module, **extra)["information"] is expected
 
 
-@pytest.fixture
-def transcripts_offered(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Conversation search as the RonDB store offers it, on either leg: the
-    graph store refuses it (plan D30)."""
-    monkeypatch.setenv(_dal_switch.VARIABLE, _dal_switch.SQL)
-
-
 @pytest.mark.parametrize(
-    ("extra", "expected"),
-    [({}, False), ({"conversation": True}, True), ({"conversation": False}, False)],
+    ("extra", "expected"), [({}, False), ({"conversation": False}, False)]
 )
-@pytest.mark.usefixtures("transcripts_offered")
 def test_build_state_propagates_conversation(
     main_module: ModuleType, extra: dict, expected: bool
 ) -> None:
@@ -223,18 +213,14 @@ def test_build_state_propagates_calculation(
     assert _state_with(main_module, **extra)["calculation"] is expected
 
 
-@pytest.mark.usefixtures("transcripts_offered")
 def test_connectors_are_required_only_when_there_is_querying_to_do(
     main_module: ModuleType,
 ) -> None:
-    # A database that holds transcripts and no tables has no connector, and
-    # refusing it would be refusing the case conversation search exists for.
+    # An answer in words from the ontology alone reads no warehouse.
     with pytest.raises(ValueError, match="missing required 'connectors'"):
         _state_with(main_module, connectors=[])
 
-    state = _state_with(
-        main_module, connectors=[], calculation=False, conversation=True
-    )
+    state = _state_with(main_module, connectors=[], calculation=False)
 
     assert state["calculation"] is False
 
@@ -246,7 +232,6 @@ def test_an_episode_allowed_to_do_nothing_is_refused(main_module: ModuleType) ->
         )
 
 
-@pytest.mark.usefixtures("transcripts_offered")
 def test_no_calculation_without_the_submit_tool_is_refused(
     main_module: ModuleType, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -254,16 +239,14 @@ def test_no_calculation_without_the_submit_tool_is_refused(
     monkeypatch.setenv("TEXT_TO_SQL_REACT_SUBMIT_TOOL", "false")
 
     with pytest.raises(ValueError, match="needs the submit tool"):
-        _state_with(main_module, connectors=[], calculation=False, conversation=True)
+        _state_with(main_module, connectors=[], calculation=False)
 
     assert _state_with(main_module)["calculation"] is True
 
 
-@pytest.mark.parametrize("dal", [_dal_switch.SQL, _dal_switch.GRAPH])
-def test_build_state_refuses_conversation_search_with_the_graph_store(
-    main_module: ModuleType, monkeypatch: pytest.MonkeyPatch, dal: str
+def test_build_state_refuses_conversation_search(
+    main_module: ModuleType,
 ) -> None:
-    monkeypatch.setenv(_dal_switch.VARIABLE, dal)
     payload = {
         "question": "What did we agree on the rate limit?",
         "data_retriever": object(),
@@ -271,8 +254,5 @@ def test_build_state_refuses_conversation_search_with_the_graph_store(
         "conversation": True,
     }
 
-    if dal == _dal_switch.SQL:
-        assert main_module._build_state(cast(TextToSQLPayload, payload))["conversation"]
-        return
     with pytest.raises(ValueError, match="conversation transcripts were not moved"):
         main_module._build_state(cast(TextToSQLPayload, payload))

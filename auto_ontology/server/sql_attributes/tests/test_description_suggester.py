@@ -2,8 +2,8 @@
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""A description suggestion on the graph store is cached in RonDB by the
-fingerprint of its input, so reading one writes no graph (plan D14)."""
+"""A description suggestion is cached in RonDB by the fingerprint of its
+input, so reading one writes no graph (plan D14)."""
 
 from __future__ import annotations
 
@@ -25,13 +25,7 @@ def attribute(monkeypatch: pytest.MonkeyPatch) -> Iterator[dict[str, Any]]:
     if not store_configured():
         pytest.skip("MYSQL_* not set: the cache is in RonDB")
     row: dict[str, Any] = {"id": new_id(), "name": "Revenue", "term_name": "Order"}
-    monkeypatch.setattr(suggester, "graph_mode", lambda: True)
     monkeypatch.setattr(suggester, "get_full_sql_attribute_by_id", lambda _id: row)
-
-    def never(*args: Any, **kwargs: Any) -> None:
-        raise AssertionError("the graph was written")
-
-    monkeypatch.setattr(suggester, "set_sql_attribute_description_suggestion", never)
     monkeypatch.setattr(suggester, "get_llm_client", lambda **kwargs: None)
     yield row
     from auto_ontology.dal import schema as s

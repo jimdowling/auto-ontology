@@ -17,8 +17,7 @@ It prints, in MB of resident memory:
   open only     a process that opens the generation read-only as a worker
                 does, before the open, after it, and after reading every
                 node, relationship and column property once
-  worker        a chat worker ready to ask, pinned to the generation, and
-                one with no graph (``AUTO_ONTOLOGY_DAL=sql``)
+  worker        a chat worker ready to ask, pinned to the generation
 """
 
 from __future__ import annotations
@@ -31,7 +30,6 @@ from pathlib import Path
 
 import pytest
 
-from auto_ontology import _dal_switch
 from auto_ontology.server.chat import worker as worker_module
 from auto_ontology.store import context, history
 from auto_ontology.store.testing import AppGraph
@@ -75,7 +73,7 @@ def _rss(pid: int) -> float:
     raise LookupError(f"no VmRSS for process {pid}")
 
 
-def _ready_worker_rss(service: object | None) -> float:
+def _ready_worker_rss(service: object) -> float:
     worker = worker_module.PrewarmedWorker(service)  # type: ignore[arg-type]
     try:
         assert worker.drain_until_ready(timeout=300), worker.startup_error
@@ -116,15 +114,12 @@ def test_print_the_memory_of_a_workers_graph_at_the_reference_size(
             ).stdout
         )
 
-    monkeypatch.setenv(_dal_switch.VARIABLE, _dal_switch.GRAPH)
     pinned = _ready_worker_rss(app_graph.service)
-    monkeypatch.setenv(_dal_switch.VARIABLE, _dal_switch.SQL)
-    bare = _ready_worker_rss(None)
 
     print(
         f"\n{row['node_count']} nodes, {row['relationship_count']} relationships"
         "\nresident MB"
         f"\n  open only: before {opened['before']:.0f}, opened {opened['opened']:.0f}, "
         f"after reading all {opened['read']:.0f}"
-        f"\n  worker ready: pinned {pinned:.0f}, no graph {bare:.0f}"
+        f"\n  worker ready: pinned {pinned:.0f}"
     )

@@ -24,6 +24,7 @@ from types import SimpleNamespace
 from typing import Any
 from unittest import mock
 
+from dev_tools.fixtures import binding
 from dev_tools.fixtures.write_golden import scenario
 from dev_tools.fixtures.write_golden.normalise import (
     Binder,
@@ -111,24 +112,6 @@ def _seams(clock: Clock) -> Iterator[None]:
         yield
 
 
-@contextlib.contextmanager
-def _observing() -> Iterator[None]:
-    """What an observation reads under: one RonDB transaction, or in graph
-    mode the bound candidate read only (:func:`dev_tools.fixtures.binding.reading`)."""
-    from auto_ontology._dal_switch import graph_mode
-
-    if graph_mode():
-        from dev_tools.fixtures import binding
-
-        with binding.reading():
-            yield
-        return
-    from auto_ontology.dal.session import write_transaction
-
-    with write_transaction():
-        yield
-
-
 def _delta(before: dict[str, dict[str, Any]], after: dict[str, dict[str, Any]]) -> Any:
     """What separates two ``{kind: {key: properties}}`` maps, by kind."""
     out: dict[str, Any] = {}
@@ -203,7 +186,7 @@ def _plain(value: Any) -> Any:
 
 
 class Run:
-    """One pass over the scenario against whatever store the DAL is using."""
+    """One pass over the scenario against the bound graph."""
 
     def __init__(self) -> None:
         self.clock = Clock()
@@ -223,9 +206,8 @@ class Run:
         self._raw_graph: dict[str, Any] = {}
 
     def _observe(self) -> tuple[dict[str, Any], dict[str, str], Graph]:
-        # One connection for some hundreds of reads on RonDB, a binding that
-        # refuses writes on relate.
-        with _observing():
+        # The bound candidate, read only: an observation that writes raises.
+        with binding.reading():
             graph = read_graph()
             bound = self.binder.bind_new(graph.identities)
             state = {"graph": _plain(normalise_graph(graph, self.normaliser))}
@@ -510,31 +492,3 @@ def replay(
         except OracleError as exc:
             found = str(exc)
         return Replay(run.steps_run, run.errors_run, found, used)
-
-
-def record() -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """Run the whole scenario; returns the oracle payload and the raw capture.
-
-    Raises :class:`OracleError` when a step raises without being declared a
-    deliberate failure, or the other way round: what the scenario says it
-    exercises has to be what happened on the reference implementation.
-    """
-    with scenario_run() as run:
-        initial = run.seed()
-        steps = list(run.play())
-        for declared, taken in zip(scenario.STEPS, steps):
-            if ("raised" in taken["outcome"]) != declared.fails:
-                raise OracleError(
-                    f"step {taken['step']} {taken['name']} is declared "
-                    f"fails={declared.fails} and gave {taken['outcome']}"
-                )
-        oracle = {
-            "meta": {
-                "steps": run.steps_run,
-                "error_cases": run.errors_run,
-                "functions_called": sorted(run.context.called),
-            },
-            "initial": initial,
-            "steps": steps,
-        }
-        return oracle, run.raw

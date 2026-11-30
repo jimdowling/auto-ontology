@@ -381,9 +381,8 @@ def test_every_write_stamps_and_a_repeat_restamps_only_what_changed(
     from unittest import mock
 
     from auto_ontology.dal import types as dal_types
-    from auto_ontology.dal_graph.tests.differential import ProvenanceGate
 
-    gate = ProvenanceGate()
+    gate = support.ProvenanceGate()
     fixed = datetime(2100, 1, 1, tzinfo=UTC)
     name, customer = catalog["accounts.name"], catalog["Customer"]
     steps = [

@@ -8,23 +8,20 @@ Every read the DAL exposes, captured against the fixture and compared byte for
 byte after normalisation. This is what catches a read that still returns *a*
 plausible answer after a change, rather than the right one.
 
-**Re-recording is a last resort, not a fix.** A golden that changes because the
-code changed is the test doing its job. The goldens were recorded on upstream's
-Postgres store; the RonDB port replays them unchanged, which is the parity
-check between the two. Re-record only when a change to DAL output is
-*intended*, against a store seeded with the fixture::
+**The recording is the specification, not a snapshot to refresh.** A golden
+that changes because the code changed is the test doing its job. The goldens
+were recorded on upstream's Postgres store; the RonDB port replayed them
+unchanged, and the relate store replays them unchanged too, with no accepted
+difference: every read compares as recorded. There is no recorder since the
+ontology left RonDB: a change to DAL output that is *intended* edits
+``golden/dal_reads.json`` in its own commit, beside the named case that pins
+it.
 
-    uv run --no-sync python -m dev_tools.fixtures.seed_fixtures   # pagila needs POSTGRES_*
-    uv run --no-sync python -m dev_tools.fixtures.seed_graph_fixture --reset
-    uv run --no-sync python -m dev_tools.fixtures.capture_dal_golden
-
-The replay seeds that fixture itself, from the sources named in
+The replay seeds the fixture itself, from the sources named in
 ``CONNECTION_STRINGS`` (the pagila Postgres database and the chinook SQLite
-file), and empties the store again afterwards so later tests start clean.
-
-With ``AUTO_ONTOLOGY_DAL=graph`` the relate port replays the same recording,
-seeded and read on a candidate of the graph that is discarded afterwards. It
-has no accepted difference: every read compares as recorded.
+file), on a candidate of the session's graph that is discarded afterwards
+(``uv run --no-sync python -m dev_tools.fixtures.seed_fixtures`` builds the
+sources; pagila needs ``POSTGRES_*``).
 
 Results are normalised before comparison — ids become stable tokens, timestamps
 are redacted, and undirected edges are oriented consistently. See
@@ -41,7 +38,6 @@ from typing import Any
 
 import pytest
 
-from auto_ontology._dal_switch import graph_mode
 from dev_tools.fixtures import capture_dal_golden
 
 GOLDEN = capture_dal_golden.load_golden()
@@ -71,10 +67,9 @@ def live(request: pytest.FixtureRequest) -> capture_dal_golden.Capture:
     store, missing fixture sources are a failure, and in CI so is a missing
     store.
 
-    With ``AUTO_ONTOLOGY_DAL=graph`` the fixture is seeded and read on a
-    candidate of the session's graph, bound as a job for this fixture only
-    (:mod:`dev_tools.fixtures.binding`) and discarded with what it holds; on
-    RonDB the store is emptied again afterwards.
+    The fixture is seeded and read on a candidate of the session's graph,
+    bound as a job for this fixture only (:mod:`dev_tools.fixtures.binding`)
+    and discarded with what it holds.
     """
     if not os.environ.get("MYSQL_USER"):
         if os.environ.get("CI"):
@@ -84,30 +79,22 @@ def live(request: pytest.FixtureRequest) -> capture_dal_golden.Capture:
         "CONNECTION_STRINGS is not set, so the fixture sources cannot be read "
         "and the read golden cannot run; see the Makefile's TEST_ENV"
     )
-    from dev_tools.fixtures import binding, seed_graph_fixture
+    from dev_tools.fixtures import binding
 
-    session = request.getfixturevalue("_graph_session") if graph_mode() else None
-    with binding.bound(session, "golden-reads"):
+    with binding.bound(request.getfixturevalue("_graph_session"), "golden-reads"):
         _seed()
-        try:
-            return capture_dal_golden.capture_all()
-        finally:
-            if not graph_mode():
-                seed_graph_fixture.reset_graph()
+        return capture_dal_golden.capture_all()
 
 
 def test_golden_file_exists() -> None:
     """A missing golden must fail loudly, not make every comparison vacuous."""
-    assert GOLDEN["results"], (
-        "no recorded goldens. Capture them with: "
-        "uv run --no-sync python -m dev_tools.fixtures.capture_dal_golden"
-    )
+    assert GOLDEN["results"], "no recorded goldens in golden/dal_reads.json"
 
 
 def test_golden_covers_every_dal_module() -> None:
     """Each module with recorded reads is represented.
 
-    Guards against a re-record that silently drops a whole domain.
+    Guards against an edit of the recording that drops a whole domain.
     """
     covered = {name.split(".", 1)[0] for name in GOLDEN["results"]}
     expected = {
@@ -180,7 +167,7 @@ def test_read_matches_golden(name: str, live) -> None:
     """Every recorded read still returns exactly what it returned."""
     assert name in live.results, (
         f"{name} is in the golden but was not captured — the read was removed "
-        f"or renamed. If intended, re-record."
+        f"or renamed. If intended, take it out of golden/dal_reads.json."
     )
     expected = GOLDEN["results"][name]
     actual = json.loads(json.dumps(live.results[name], default=str))
@@ -190,7 +177,7 @@ def test_read_matches_golden(name: str, live) -> None:
     assert actual == expected, f"{name} diverged from its recorded output"
 
 
-#: The reads recorded on RonDB, each replayed and compared on both legs.
+#: The reads recorded, each replayed and compared.
 RECORDED_READS = 122
 
 
@@ -205,7 +192,7 @@ def test_every_recorded_read_ran(live: capture_dal_golden.Capture) -> None:
 def test_no_uncaptured_reads(live) -> None:
     """A read added to the capture list but never recorded fails here."""
     extra = set(live.results) - set(GOLDEN["results"])
-    assert not extra, f"captured but not in the golden, re-record: {sorted(extra)}"
+    assert not extra, f"captured but not in golden/dal_reads.json: {sorted(extra)}"
 
 
 def test_zone_scoping_actually_narrows(live) -> None:

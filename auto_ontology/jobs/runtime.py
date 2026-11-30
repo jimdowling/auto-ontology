@@ -10,15 +10,12 @@ taken with a token of its own, renewed from a background thread, expired by the
 database's clock. A job killed with its pod stops renewing, so its lease
 expires after :data:`LEASE_SECONDS` and the next run proceeds.
 
-A job runs inside :func:`pipeline`, which yields its :class:`Run`. With the
-ontology in RonDB the run holds the lease and nothing more: every write
-commits as it is made, and the publication points do nothing. With the
-ontology on relate (:func:`~auto_ontology._dal_switch.graph_mode`) the job is
-a writer (:func:`pipeline_writer`, plan D15): it reads and writes a candidate
-of the graph that nobody else sees, :meth:`Run.publish` makes what it holds
-the next accepted generation, and :meth:`Run.discard` drops what was written
-since the last publication, so the part a failed source or database wrote
-never rides along with the next one.
+A job runs inside :func:`pipeline`, which yields its :class:`Run`. The job
+is a writer (:func:`pipeline_writer`, plan D15): it reads and writes a
+candidate of the graph that nobody else sees, :meth:`Run.publish` makes what
+it holds the next accepted generation, and :meth:`Run.discard` drops what was
+written since the last publication, so the part a failed source or database
+wrote never rides along with the next one.
 """
 
 from __future__ import annotations
@@ -31,7 +28,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
-from auto_ontology._dal_switch import graph_mode
 from auto_ontology.dal.schema_version import require_current_schema
 from auto_ontology.store import lease as leases
 from auto_ontology.store.errors import LeaseHeldError
@@ -65,7 +61,6 @@ __all__ = [
     "acquire",
     "job_store",
     "pipeline",
-    "pipeline_lease",
     "pipeline_writer",
     "release",
     "renew",
@@ -96,23 +91,6 @@ def release(name: str, holder: str) -> None:
     lease = _acquired.pop((name, holder), None)
     if lease is not None:
         lease.release()
-
-
-@contextmanager
-def pipeline_lease(wait_seconds: float = 0) -> Iterator[None]:
-    """Hold the pipeline lease for the block. Raises :class:`LeaseHeldError`
-    when another holder still has it after ``wait_seconds``, and the schema
-    error when the schema is behind."""
-    require_current_schema()
-    with leases.held(
-        PIPELINE_LEASE,
-        default_holder(),
-        wait_seconds=wait_seconds,
-        ttl_seconds=LEASE_SECONDS,
-        renew_seconds=RENEW_SECONDS,
-        poll_seconds=WAIT_POLL_SECONDS,
-    ):
-        yield
 
 
 @dataclass(frozen=True)
@@ -267,12 +245,10 @@ def _copy_for_project(store: JobStore) -> None:
 class Run(Protocol):
     """A job's publication points (plan D15)."""
 
-    #: Whether the job's writes reach readers only when it publishes: the
-    #: ontology on relate. With it in RonDB every write is visible as it is
-    #: made, and the graph job rebuilds the graph after the job.
+    #: Whether :meth:`publish` publishes: false only for :data:`UNPUBLISHED`.
     publishes: bool
     #: The generation this run last published; ``None`` before its first
-    #: publication, and always with the ontology in RonDB.
+    #: publication, and always for :data:`UNPUBLISHED`.
     generation: int | None
 
     def publish(self, what: str) -> None:
@@ -301,7 +277,8 @@ class _Unpublished:
         pass
 
 
-#: The run of a job on RonDB, and the default where a run is optional.
+#: A run whose publication points do nothing, the default where a run is
+#: optional: a pass run inside a job that publishes it as a whole.
 UNPUBLISHED: Run = _Unpublished()
 
 
@@ -327,12 +304,7 @@ class _Publishing:
 
 @contextmanager
 def pipeline(kind: str, wait_seconds: float = 0) -> Iterator[Run]:
-    """Run a job of ``kind`` for the block: as a writer
-    (:func:`pipeline_writer`) with the ontology on relate, under
-    :func:`pipeline_lease` with it in RonDB. Raises what they raise."""
-    if graph_mode():
-        with pipeline_writer(kind, wait_seconds) as job_writer:
-            yield _Publishing(job_writer)
-    else:
-        with pipeline_lease(wait_seconds):
-            yield UNPUBLISHED
+    """Run a job of ``kind`` for the block as a writer
+    (:func:`pipeline_writer`). Raises what it raises."""
+    with pipeline_writer(kind, wait_seconds) as job_writer:
+        yield _Publishing(job_writer)

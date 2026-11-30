@@ -49,11 +49,6 @@ def _reset_arguments(database_name: str | None) -> str:
     return args
 
 
-def trigger_semantic_reset(database_name: str | None = None) -> None:
-    """Rebuild the semantic layer of one database, or of all of them."""
-    _start("reset", _reset_arguments(database_name))
-
-
 def start_semantic_reset(database_name: str | None = None) -> bool:
     """Rebuild the semantic layer of one database, or of all of them; returns
     whether a run started, False when a reset run is queued or running.

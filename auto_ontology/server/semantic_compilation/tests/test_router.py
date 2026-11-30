@@ -29,7 +29,6 @@ def resets(monkeypatch: pytest.MonkeyPatch) -> list[str | None]:
         calls.append(database_name)
         return True
 
-    monkeypatch.setattr(module, "trigger_semantic_reset", started)
     monkeypatch.setattr(module, "start_semantic_reset", started)
     return calls
 
@@ -72,7 +71,6 @@ def test_reset_proxy_runs_outside_the_event_loop(
         worker_calls.append(database_name)
         return True
 
-    monkeypatch.setattr(module, "trigger_semantic_reset", blocking_reset)
     monkeypatch.setattr(module, "start_semantic_reset", blocking_reset)
     resp = client.post(
         "/api/semantic-compilation/reset", params={"database_name": "sales"}
@@ -82,12 +80,11 @@ def test_reset_proxy_runs_outside_the_event_loop(
     assert worker_calls == ["sales"]
 
 
-def test_a_reset_that_would_not_run_is_refused_on_the_graph(
+def test_a_reset_that_would_not_run_is_refused(
     client: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A reset run already queued or running makes the start a no-op: the
     request is answered 409, never 202 for a reset that does not happen."""
-    monkeypatch.setattr(module, "graph_mode", lambda: True)
     monkeypatch.setattr(module, "start_semantic_reset", lambda database_name: False)
     resp = client.post(
         "/api/semantic-compilation/reset", params={"database_name": "sales"}

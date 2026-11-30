@@ -19,11 +19,9 @@ with what :func:`bind_graph` gives it:
           :func:`reading`, around the part of its work that needs the graph
   none    nothing: the route touches RonDB only, or no store
 
-All of it only with ``AUTO_ONTOLOGY_DAL=graph`` and an app that has a graph
-service (:func:`install`). Otherwise :func:`bind_graph`, :func:`writing` and
-:func:`reading` bind nothing, :func:`after_commit` runs the effect at once and
-:func:`transaction` is RonDB's ``write_transaction()``, so the SQL leg and a
-test that binds its own graph behave as before.
+All of it only in an app that has a graph service (:func:`install`).
+Otherwise :func:`bind_graph`, :func:`writing` and :func:`reading` bind
+nothing, so a test that binds its own graph keeps its binding.
 
 A write waits for the service's other writes under an async lock, so writers
 waiting their turn hold no threadpool thread, and is refused at once when a
@@ -49,7 +47,6 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from sqlalchemy import func, literal_column, select
 
-from auto_ontology._dal_switch import graph_mode
 from auto_ontology.dal.types import new_id
 from auto_ontology.server.authz import route_key
 from auto_ontology.server.owners import enforce_edit_of
@@ -114,8 +111,6 @@ def install(
 
 
 def _service(request: Request) -> GraphService | None:
-    if not graph_mode():
-        return None
     return getattr(request.app.state, "graph", None)
 
 
@@ -400,7 +395,7 @@ def writing(request: Request) -> Iterator[None]:
 
 def reading(request: Request) -> AbstractContextManager[Any]:
     """Pin the accepted generation for the block, for a ``manual`` route.
-    In SQL mode, and in an app without a graph service, binds nothing."""
+    In an app without a graph service, binds nothing."""
     service = _service(request)
     return nullcontext() if service is None else context.reading(service)
 
@@ -408,23 +403,14 @@ def reading(request: Request) -> AbstractContextManager[Any]:
 def after_commit(effect: Callable[[], object]) -> None:
     """Run ``effect`` once what the calling context writes is accepted
     (:func:`auto_ontology.store.context.after_commit`): an embedding, a job
-    start, a cache to drop. In SQL mode it runs at once, raising what it
-    raises, as it did inline before."""
-    if graph_mode():
-        context.after_commit(effect)
-    else:
-        effect()
+    start, a cache to drop."""
+    context.after_commit(effect)
 
 
 def transaction() -> AbstractContextManager[None]:
     """The block as one transaction of the ontology store: the graph's
-    ``graph_transaction()``, which a writing request's transaction absorbs, or
-    RonDB's ``write_transaction()`` in SQL mode."""
-    if graph_mode():
-        return context.graph_transaction()
-    from auto_ontology.dal.session import write_transaction
-
-    return write_transaction()
+    ``graph_transaction()``, which a writing request's transaction absorbs."""
+    return context.graph_transaction()
 
 
 # ---------------------------------------------------------------------------

@@ -36,13 +36,7 @@ from typing import Any
 
 import pytest
 
-from auto_ontology.dal_graph.tests import (
-    analyses_timing,
-    catalog_timing,
-    layers,
-    support,
-)
-from auto_ontology.dal_graph.tests.interchange_scenario import reid
+from auto_ontology.dal_graph.tests import analyses_timing, catalog_timing, support
 
 Catalog = dict[str, list[dict[str, Any]]]
 WAL_CAP = 256 * 1024 * 1024
@@ -92,7 +86,7 @@ def _document(catalog: Catalog, seed: str) -> Any:
     names = [
         database.schemas[0].database_name for database in document.data_layer.databases
     ]
-    copied = reid(document, seed, "")
+    copied = support.reid(document, seed, "")
     for database, name in zip(copied.data_layer.databases, names, strict=True):
         for schema in database.schemas:
             schema.database_name = f"{seed} {name}"
@@ -145,7 +139,7 @@ def test_print_interchange_timings(
     sql_reset._delete_data_rows(database)
     rondb_data = time.perf_counter() - started
 
-    with support.graph_job(tmp_path / "reads"), layers._routed_to_relate():
+    with support.graph_job(tmp_path / "reads"):
         catalog_timing._load_relate(built)
         analyses_timing._load_relate(built, extra)
         counts = support.graph_counts()
@@ -158,13 +152,13 @@ def test_print_interchange_timings(
         reset.delete_data_graph(database)
         relate_data = time.perf_counter() - started
 
-    with support.graph_job(tmp_path / "one") as job, layers._routed_to_relate():
+    with support.graph_job(tmp_path / "one") as job:
         before = _wal_bytes(job)
         one, one_seconds = _import(documents[0], one_transaction=True)
         wal = _wal_bytes(job) - before
         imported = support.graph_counts()
 
-    with support.graph_job(tmp_path / "many"), layers._routed_to_relate():
+    with support.graph_job(tmp_path / "many"):
         many, many_seconds = _import(documents[1], one_transaction=False)
 
     print(f"\nrelate store: {counts[0]} nodes, {counts[1]} relationships")

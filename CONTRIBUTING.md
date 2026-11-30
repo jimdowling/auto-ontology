@@ -67,8 +67,7 @@ export POSTGRES_HOST=localhost POSTGRES_PORT=5433 POSTGRES_USER=auto_ontology \
 uv run python -m dev_tools.fixtures.seed_fixtures &&
 uv run alembic upgrade head &&
 CONNECTION_STRINGS="postgresql://auto_ontology:auto_ontology@localhost:5433/pagila,sqlite:///$PWD/dev_tools/fixtures/sql/chinook.sqlite" \
-  uv run python -m dev_tools.fixtures.seed_graph_fixture --reset &&
-uv run pytest auto_ontology dev_tools -q
+  uv run pytest auto_ontology dev_tools -q
 ```
 
 **MCP server:** `uv run ruff check mcp && uv run ruff format --check mcp && (cd mcp && uv run pytest -q)`

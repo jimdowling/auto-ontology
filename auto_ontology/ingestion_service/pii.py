@@ -58,17 +58,11 @@ def withhold_pii_in_request(label: str, column_ids: list[str]) -> None:
     """Withhold the values of the PII-tagged columns among *column_ids*, for
     a request that may just have tagged them.
 
-    On the graph (``AUTO_ONTOLOGY_DAL=graph``) the catalog is cleared in the
-    request's write, where a failure has to end the request: a statement that
-    fails leaves the write's transaction good only for rollback. The vectors
-    follow once the write is accepted, their failure logged. On RonDB, as
-    :func:`run_pii_withholding`.
+    The catalog is cleared in the request's write, where a failure has to end
+    the request: a statement that fails leaves the write's transaction good
+    only for rollback. The vectors follow once the write is accepted, their
+    failure logged.
     """
-    from auto_ontology._dal_switch import graph_mode
-
-    if not graph_mode():
-        run_pii_withholding(label, column_ids)
-        return
     from auto_ontology.dal.pii import clear_values_of_pii_columns
     from auto_ontology.semantic.pii_values import withhold_pii_vectors
     from auto_ontology.store import context

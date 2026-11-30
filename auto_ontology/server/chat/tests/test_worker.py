@@ -12,7 +12,6 @@ from typing import Any
 import pytest
 from pytest import MonkeyPatch
 
-from auto_ontology import _dal_switch
 from auto_ontology.server.chat import settings_dal
 from auto_ontology.server.chat import worker as worker_module
 from auto_ontology.server.chat.entity_phase import Outcome
@@ -211,8 +210,7 @@ def test_a_question_naming_no_entity_gets_no_anchors(monkeypatch: MonkeyPatch) -
 
 
 # --------------------------------------------------------------------------
-# The graph store (AUTO_ONTOLOGY_DAL=graph): run on either leg, since the
-# worker's binding does not depend on which modules the leg aliases.
+# The worker's binding to the graph store
 # --------------------------------------------------------------------------
 
 
@@ -221,9 +219,6 @@ def test_a_pinned_worker_reads_its_generation_after_a_newer_one_is_served(
 ) -> None:
     from auto_ontology.dal import settings as acronyms
 
-    monkeypatch.setenv(_dal_switch.VARIABLE, _dal_switch.GRAPH)
-    # The graph's acronyms on the SQL leg too.
-    monkeypatch.setattr(settings_dal, "settings", acronyms)
     with app_graph.seed("first"):
         acronyms.create_acronym("ARR", "annual recurring revenue")
     with app_graph.service.reading() as first:
@@ -260,7 +255,6 @@ class _Refusing:
 def test_a_refusal_swallowed_at_init_fails_the_worker_instead_of_starting_it(
     monkeypatch: MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv(_dal_switch.VARIABLE, _dal_switch.GRAPH)
     refusing = _Refusing()
     monkeypatch.setattr(context, "refusals", refusing.refusals)
     out_q = _FakeQueue()
@@ -285,7 +279,6 @@ def test_a_refusal_swallowed_at_init_fails_the_worker_instead_of_starting_it(
 def test_a_refusal_swallowed_in_a_question_fails_it_instead_of_answering(
     monkeypatch: MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv(_dal_switch.VARIABLE, _dal_switch.GRAPH)
     refusing = _Refusing()
     monkeypatch.setattr(context, "refusals", refusing.refusals)
     out_q = _FakeQueue()

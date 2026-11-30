@@ -27,7 +27,6 @@ def served(
     app_graph: AppGraph, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> Iterator[TestClient]:
     """The app's dependencies and route table, serving ``app_graph``."""
-    monkeypatch.setattr(graph_binding, "graph_mode", lambda: True)
     monkeypatch.setattr(reader, "store_root", lambda: tmp_path / "relate" / "graph")
     monkeypatch.setattr(reader, "project_copy_root", lambda: tmp_path / "copies")
     app = FastAPI(dependencies=[Depends(graph_binding.bind_graph, scope="function")])

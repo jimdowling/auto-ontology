@@ -254,8 +254,8 @@ class _Slot:
     started_at: datetime = field(default_factory=utcnow)
     # The answer sources' fields the worker's first phase filled.
     entity_resolution: dict[str, Any] = field(default_factory=dict)
-    # The app's graph service in graph mode: what ``_pump``, a thread of its
-    # own, binds to read the graph.
+    # The app's graph service: what ``_pump``, a thread of its own, binds to
+    # read the graph.
     graph: GraphService | None = None
 
 
@@ -402,8 +402,8 @@ def _build_charts_event(slot: _Slot, answer: dict[str, Any]) -> dict[str, Any] |
 
 
 def _data_sources(slot: _Slot) -> dict[str, str]:
-    """The data source each database is read through, in graph mode as the
-    generation the app serves now records it."""
+    """The data source each database is read through, as the generation the
+    app serves now records it."""
     graph = slot.graph
     with context.reading(graph) if graph is not None else nullcontext():
         return sources.data_sources_by_database()

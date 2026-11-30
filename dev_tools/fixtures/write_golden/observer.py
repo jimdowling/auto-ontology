@@ -7,14 +7,11 @@
 Two independent views, captured together and compared separately:
 
 * **The graph** (:func:`read_graph`): every object by kind with its properties,
-  and every relationship by kind. On RonDB this is a **direct table read**, the
-  only one in the write golden, and it is confined to :func:`_rows`. It exists
-  because joins hide exactly what a broken write leaves behind: an attribute
-  with no term, a statement nothing links to, a label on an object no list
-  shows. With ``AUTO_ONTOLOGY_DAL=graph`` it reads every node and relationship
-  of the bound graph instead (:func:`_relate_graph`) and returns the same
-  :class:`Graph`: the kinds and property names are the contract, the tables
-  are not.
+  and every relationship by kind, read from every node and relationship of
+  the bound graph. It exists because joins hide exactly what a broken write
+  leaves behind: an attribute with no term, a statement nothing links to, a
+  label on an object no list shows. The kinds and property names are those
+  of the RonDB tables the oracle was recorded on, which are the contract.
 * **The public reads** (:func:`read_public`): what the application's own read
   functions answer afterwards, each under the order it promises.
 
@@ -29,7 +26,7 @@ from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from sqlalchemy import Table, select
+from sqlalchemy import select
 
 from dev_tools.fixtures.write_golden.normalise import (
     Binder,
@@ -57,25 +54,16 @@ class Graph:
 
 
 # ---------------------------------------------------------------------------
-# The graph, read directly from the tables
+# The graph
 # ---------------------------------------------------------------------------
 
 
 @dataclass(frozen=True)
-class _NodeTable:
+class _NodeKind:
     kind: str
-    attribute: str
-    #: ``(foreign key column, parent kind)`` for a contained object.
+    #: ``(parent id property, parent kind)`` for a contained object.
     parent: tuple[str, str] | None = None
     key: Callable[[Row], str] = lambda row: str(row["name"])
-
-
-@dataclass(frozen=True)
-class _LinkTable:
-    kind: str
-    attribute: str
-    source: str
-    target: str
 
 
 def _statement_key(row: Row) -> str:
@@ -83,148 +71,33 @@ def _statement_key(row: Row) -> str:
     return f"{text[:48]}~{hashlib.md5(text.encode()).hexdigest()[:6]}"
 
 
-_NODE_TABLES = (
-    _NodeTable("Database", "catalog_database"),
-    _NodeTable("Schema", "catalog_schema", ("database_id", "Database")),
-    _NodeTable("Table", "catalog_table", ("schema_id", "Schema")),
-    _NodeTable("Column", "catalog_column", ("table_id", "Table")),
-    _NodeTable("Sql", "sql_query", key=_statement_key),
-    _NodeTable("Term", "term"),
-    _NodeTable(
+#: The oracle's kinds of object, parents before children. TextAttribute and
+#: Analysis were RonDB tables nothing wrote and have no label: they stay empty.
+_NODE_KINDS = (
+    _NodeKind("Database"),
+    _NodeKind("Schema", ("database_id", "Database")),
+    _NodeKind("Table", ("schema_id", "Schema")),
+    _NodeKind("Column", ("table_id", "Table")),
+    _NodeKind("Sql", key=_statement_key),
+    _NodeKind("Term"),
+    _NodeKind(
         "ColumnAttribute",
-        "column_attribute",
         key=lambda row: f"{row['term_name']}/{row['name']}@{row['source_column']}",
     ),
-    _NodeTable("SqlAttribute", "sql_attribute"),
-    _NodeTable("CustomAnalysis", "custom_analysis"),
-    _NodeTable("PqlAnalysis", "pql_analysis"),
-    _NodeTable("TextAttribute", "text_attribute"),
-    _NodeTable("Analysis", "analysis"),
-    _NodeTable("Zone", "zone"),
-    _NodeTable("Tag", "tag"),
-    _NodeTable("Rule", "rule"),
-    _NodeTable("Group", "user_group"),
-    _NodeTable("Acronym", "acronyms"),
+    _NodeKind("SqlAttribute"),
+    _NodeKind("CustomAnalysis"),
+    _NodeKind("PqlAnalysis"),
+    _NodeKind("TextAttribute"),
+    _NodeKind("Analysis"),
+    _NodeKind("Zone"),
+    _NodeKind("Tag"),
+    _NodeKind("Rule"),
+    _NodeKind("Group"),
+    _NodeKind("Acronym"),
 )
-
-_LINK_TABLES = (
-    _LinkTable(
-        "FOREIGN_KEY", "column__foreign_key", "source_column_id", "target_column_id"
-    ),
-    _LinkTable("COLUMN_JOIN", "column__join", "source_column_id", "target_column_id"),
-    _LinkTable("COLUMN_UNION", "column__union", "source_column_id", "target_column_id"),
-    _LinkTable("TABLE_JOIN", "table__join", "source_table_id", "target_table_id"),
-    _LinkTable("SQL_READS_TABLE", "sql_query__table", "sql_query_id", "table_id"),
-    _LinkTable("SQL_READS_COLUMN", "sql_query__column", "sql_query_id", "column_id"),
-    _LinkTable("REPRESENTS", "table__term", "table_id", "term_id"),
-    _LinkTable("PROPERTY_OF", "column_attribute__term", "attribute_id", "term_id"),
-    _LinkTable("HAS_ATTRIBUTE", "column__has_attribute", "column_id", "attribute_id"),
-    _LinkTable("SEMANTIC_FK", "column__semantic_fk", "column_id", "attribute_id"),
-    _LinkTable("SQL_PROPERTY_OF", "sql_attribute__term", "attribute_id", "term_id"),
-    _LinkTable(
-        "ATTRIBUTE_HAS_SQL", "sql_attribute__sql", "attribute_id", "sql_query_id"
-    ),
-    _LinkTable(
-        "ANALYSIS_HAS_SQL", "custom_analysis__sql", "analysis_id", "sql_query_id"
-    ),
-    _LinkTable("APPLIES", "rule__tag", "rule_id", "tag_id"),
-    _LinkTable("MEMBER", "user_group__member", "group_id", "user_id"),
-)
-
-#: The two polymorphic tables: one source, and whichever target column is set.
-_TARGET_TABLES = (
-    (
-        "TAGGED",
-        "tag_target",
-        "tag_id",
-        (
-            "term_id",
-            "table_id",
-            "column_id",
-            "column_attribute_id",
-            "sql_attribute_id",
-        ),
-    ),
-    ("ZONE_OF", "zone_target", "zone_id", ("database_id", "schema_id", "table_id")),
-)
-
-#: Columns the store derives from another column, which a property graph would
-#: compute on write and which therefore say nothing a second time.
-_DERIVED_COLUMNS = frozenset({"sql_hash", "name_key"})
-
-
-def _rows(attribute: str) -> list[Row]:
-    """DIRECT TABLE READ: every row of one ontology table, types decoded."""
-    from auto_ontology.dal import schema as s
-    from auto_ontology.dal.session import store
-
-    table: Table = getattr(s, attribute)
-    return [dict(row) for row in store().query_read(select(table))]
-
-
-def read_graph() -> Graph:
-    """The whole ontology as a :class:`Graph`: from the tables themselves, or
-    with ``AUTO_ONTOLOGY_DAL=graph`` from the bound graph.
-
-    A containment foreign key becomes a ``CONTAINS`` link and leaves the
-    child's properties, so the shape is the one a property graph has. Soft
-    references that are plain columns today (``column_attribute.table_id``,
-    ``imported_id``) stay properties.
-    """
-    from auto_ontology._dal_switch import graph_mode
-
-    return _relate_graph() if graph_mode() else _rondb_graph()
-
-
-def _rondb_graph() -> Graph:
-    graph = Graph()
-    keys: dict[str, dict[str, str]] = {}
-    contains: list[tuple[str, str, Row]] = []
-    for spec in _NODE_TABLES:
-        nodes: dict[str, Row] = {}
-        keys[spec.kind] = {}
-        for row in _rows(spec.attribute):
-            node_id = row.pop("id")
-            key = spec.key(row)
-            if spec.parent is not None:
-                parent_id = row.pop(spec.parent[0])
-                contains.append((parent_id, node_id, {}))
-                key = f"{keys[spec.parent[1]].get(parent_id, '?')}.{key}"
-            keys[spec.kind][node_id] = key
-            nodes[node_id] = {
-                name: value
-                for name, value in row.items()
-                if name not in _DERIVED_COLUMNS
-            }
-            graph.identities.append((spec.kind, key, node_id))
-        graph.nodes[spec.kind] = nodes
-    graph.links["CONTAINS"] = contains
-
-    for link in _LINK_TABLES:
-        graph.links[link.kind] = [
-            (row.pop(link.source), row.pop(link.target), row)
-            for row in _rows(link.attribute)
-        ]
-    for kind, attribute, source, targets in _TARGET_TABLES:
-        links = []
-        for row in _rows(attribute):
-            row.pop("id")
-            source_id = row.pop(source)
-            aimed = [row.pop(column) for column in targets]
-            # Exactly one is set by every write in the DAL; anything else is
-            # kept visible in the key rather than normalised away.
-            target = "+".join(value for value in aimed if value) or "nothing"
-            links.append((source_id, target, row))
-        graph.links[kind] = links
-    return graph
-
-
-# ---------------------------------------------------------------------------
-# The graph, read from relate
-# ---------------------------------------------------------------------------
 
 #: Labels with no kind of their own: the store's root node, and the ends of
-#: ``MEMBER``, which RonDB holds as the user id of a membership row.
+#: ``MEMBER``, which the oracle holds as the user id of a membership row.
 _UNVIEWED_LABELS = frozenset({"Ontology", "Account"})
 
 #: ``(relationship type, source label, target label)`` to the link kind, and
@@ -260,7 +133,8 @@ _LINK_KINDS: dict[tuple[str, str, str], tuple[str, bool]] = {
 }
 
 #: A link kind's properties: its table's columns other than the ends and the
-#: id, every one present as on RonDB, ``None`` when the relationship lacks it.
+#: id, every one present as in the oracle, ``None`` when the relationship
+#: lacks it.
 _LINK_PROPERTIES: dict[str, tuple[str, ...]] = {
     "FOREIGN_KEY": ("last_seen",),
     "COLUMN_JOIN": ("refs",),
@@ -272,23 +146,23 @@ _LINK_PROPERTIES: dict[str, tuple[str, ...]] = {
 }
 
 
-def _relate_graph() -> Graph:
-    """The bound graph as :func:`_rondb_graph` reads RonDB.
+def read_graph() -> Graph:
+    """The whole bound graph as a :class:`Graph`, as the oracle's tables held
+    it.
 
     A node's properties are its model's row (``graph_schema.node(label).row``)
     without its id and its parent's id, which ``CONTAINS`` carries; the
-    provenance properties, which RonDB does not have, are left out. A SQL
-    attribute's description suggestion is merged in from RonDB's cache
+    provenance properties are left out. A SQL attribute's description
+    suggestion is merged in from RonDB's cache
     (:func:`_with_cached_suggestions`). A relationship property the view does
     not name is kept, so it differs from the oracle.
 
     Raises :class:`OracleError` for a node or a relationship the view has no
-    kind for, which RonDB's tables could not have held.
+    kind for, which the oracle's tables could not have held.
     """
     from auto_ontology.store import cypher, graph_schema, provenance
 
-    # TextAttribute and Analysis have no label: their kinds stay empty.
-    viewed = {spec.kind for spec in _NODE_TABLES} & set(graph_schema.MODELS)
+    viewed = {spec.kind for spec in _NODE_KINDS} & set(graph_schema.MODELS)
     by_label: dict[str, list[Row]] = {}
     unexpected: list[str] = []
     for found in cypher.read(
@@ -302,7 +176,7 @@ def _relate_graph() -> Graph:
 
     graph = Graph()
     keys: dict[str, dict[str, str]] = {}
-    for spec in _NODE_TABLES:
+    for spec in _NODE_KINDS:
         nodes: dict[str, Row] = {}
         keys[spec.kind] = {}
         for props in by_label.get(spec.kind, []):

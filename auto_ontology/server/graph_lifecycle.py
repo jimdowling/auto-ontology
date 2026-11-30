@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """The app's graph service, from its first start to its stop (plan D14,
-switch design 5), with ``AUTO_ONTOLOGY_DAL=graph`` only.
+switch design 5).
 
 At generation 0 the app publishes generation 1, the empty store with the
 graph schema, unless the system was built with the earlier layout, whose

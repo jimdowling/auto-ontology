@@ -7,7 +7,7 @@
 Each test names one guarantee: a column default, a NOT NULL column, a CHECK
 vocabulary, a unique key and its collation, a one-to-one link, a cascade, a
 transaction, a provenance stamp, an index. They run in a job's binding on a
-new store of their own; the one about the collation also runs on RonDB.
+new store of their own.
 """
 
 from __future__ import annotations
@@ -219,46 +219,13 @@ def test_names_are_exact_and_case_sensitive_as_utf8mb4_bin_made_them(
     assert pql_analyses.find_pql_analysis_by_name("churn", None)["id"] == "p1"
 
 
-def test_trailing_spaces_matched_on_rondb_and_do_not_on_relate(job: Writer) -> None:
-    """utf8mb4_bin is a PAD SPACE collation: RonDB's comparisons and unique
-    keys ignored trailing spaces. The port compares exactly. Both pinned."""
-    from sqlalchemy import delete
-
-    from auto_ontology.dal import custom_analyses as sql_analyses
-    from auto_ontology.dal import schema as s
-    from auto_ontology.dal import settings
-    from auto_ontology.dal.ops import insert_returning
-    from auto_ontology.dal.session import store
-
+def test_trailing_spaces_are_compared_exactly(job: Writer) -> None:
+    """A statement or an acronym name with a trailing space is another one.
+    utf8mb4_bin is a PAD SPACE collation, so RonDB's comparisons and unique
+    keys ignored trailing spaces; the graph compares exactly."""
     marker = uuid.uuid4().hex[:8]
     text = f"SELECT 1 AS pad_{marker}"
     name = f"PAD{marker}"
-    [analysis] = insert_returning(
-        s.custom_analysis, {"name": f"pad {marker}"}, [s.custom_analysis.c.id]
-    )
-    [statement] = insert_returning(
-        s.sql_query, {"sql_full_query": text}, [s.sql_query.c.id]
-    )
-    store().query_write(
-        s.custom_analysis__sql.insert().values(
-            analysis_id=analysis["id"], sql_query_id=statement["id"]
-        )
-    )
-    settings.create_acronym(name)
-    try:
-        assert sql_analyses.find_analysis_by_sql(f"{text}  ", None) is not None
-        assert settings.find_acronym(f"{name} ") is not None
-        with pytest.raises(Exception, match="Duplicate"):
-            settings.create_acronym(f"{name} ")
-    finally:
-        store().query_write(
-            delete(s.custom_analysis).where(s.custom_analysis.c.id == analysis["id"])
-        )
-        store().query_write(
-            delete(s.sql_query).where(s.sql_query.c.id == statement["id"])
-        )
-        store().query_write(delete(s.acronyms).where(s.acronyms.c.name == name))
-
     ids = _shop()
     _analysis(ids, "pad", text, ["orders"])
     assert custom_analyses.find_analysis_by_sql(text, None) is not None

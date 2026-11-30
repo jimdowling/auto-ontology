@@ -25,11 +25,9 @@ import uuid
 
 import pytest
 
-from auto_ontology._dal_switch import graph_mode
 from auto_ontology.catalog.store.rows import resolve_id
 from auto_ontology.catalog.store.schemas import get_schema_tables
 from auto_ontology.dal import model_interchange as mi
-from auto_ontology.dal import session
 from auto_ontology.dal.attributes import fetch_semantic_fk_join_groups
 from auto_ontology.dal.datasources import fetch_node_properties_by_id
 from auto_ontology.dal.terms import (
@@ -99,11 +97,8 @@ class World:
         ontology.semantic_fk(self.customer_ref, self.attribute)
 
     def copy(self) -> str:
-        """The name an import copies this catalog to, deleted with the test's
-        ontology."""
-        target = f"{self.prefix}-copy"
-        self.ontology.adopt_database(target)
-        return target
+        """The name an import copies this catalog to."""
+        return f"{self.prefix}-copy"
 
     def other_table(self, name: str = "elsewhere") -> str:
         """A table of another database of the test's."""
@@ -613,14 +608,10 @@ def test_an_import_spanning_many_batches_lands_whole(
     world, ontology, monkeypatch
 ) -> None:
     """Every phase crosses a batch boundary, and the import is the same import."""
-    # The batch each store writes and deletes in.
-    if graph_mode():
-        from auto_ontology.store import cypher
+    # The batch the store writes and deletes in.
+    from auto_ontology.store import cypher
 
-        monkeypatch.setattr(cypher, "BATCH", 2)
-    else:
-        monkeypatch.setattr(session, "IN_QUERY_BATCH", 2)
-        monkeypatch.setattr(mi, "_DELETE_BATCH", 1)
+    monkeypatch.setattr(cypher, "BATCH", 2)
     target, document = _copy(world)
 
     first = mi.apply_import_model(document, replace=True)

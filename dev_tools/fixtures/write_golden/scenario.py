@@ -63,34 +63,19 @@ class ScenarioAbort(RuntimeError):
 
 
 def transaction() -> Callable[[], AbstractContextManager[None]]:
-    """The explicit transaction block of the store the DAL is on: RonDB's
-    ``write_transaction``, or ``graph_transaction`` with
-    ``AUTO_ONTOLOGY_DAL=graph``, where the RonDB one would bracket nothing the
-    graph writes."""
-    from auto_ontology._dal_switch import graph_mode
+    """The explicit transaction block of the store: ``graph_transaction``,
+    where the oracle's steps used RonDB's ``write_transaction``."""
+    from auto_ontology.store.context import graph_transaction
 
-    if graph_mode():
-        from auto_ontology.store.context import graph_transaction
-
-        return graph_transaction
-    from auto_ontology.dal.session import write_transaction
-
-    return write_transaction
+    return graph_transaction
 
 
 def integrity_error() -> type[Exception]:
     """What the store raises for a duplicate key, which a route that tries a
-    write and goes on catches: SQLAlchemy's ``IntegrityError``, or relate's
-    with ``AUTO_ONTOLOGY_DAL=graph``."""
-    from auto_ontology._dal_switch import graph_mode
+    write and goes on catches: relate's ``IntegrityError``."""
+    import relate
 
-    if graph_mode():
-        import relate
-
-        return relate.IntegrityError
-    from sqlalchemy.exc import IntegrityError
-
-    return IntegrityError
+    return relate.IntegrityError
 
 
 class Context:

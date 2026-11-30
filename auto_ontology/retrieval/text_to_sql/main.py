@@ -8,7 +8,6 @@ from typing import Generator
 
 from langchain_core.messages import HumanMessage
 
-from auto_ontology._dal_switch import graph_mode
 from auto_ontology.retrieval.text_to_sql.chat_sql import recording_runs
 from auto_ontology.retrieval.text_to_sql.pipeline import create_steps, run_steps
 from auto_ontology.retrieval.text_to_sql.connector_routing import (
@@ -66,9 +65,9 @@ steps = create_steps()
 
 def _build_state(payload: AgentRequest) -> AgentState:
     sources = resolve_sources(payload)
-    # The transcripts join the catalog's RonDB tables, which the graph store
-    # leaves empty: searched there they would find nothing (plan D30).
-    if sources["conversation"] and graph_mode():
+    # The transcripts stayed in RonDB tables that join a catalog which moved to
+    # the graph store: searched there they would find nothing (plan D30).
+    if sources["conversation"]:
         raise ValueError(
             "AgentRequest asks for conversation search, which this deployment "
             "does not offer: the conversation transcripts were not moved to "
@@ -90,9 +89,8 @@ def _build_state(payload: AgentRequest) -> AgentState:
         )
 
     connectors = payload.get("connectors", [])
-    # Only querying needs a warehouse. Without that exemption a database that
-    # holds transcripts and no tables could not be asked anything, which is the
-    # case conversation search exists for.
+    # Only querying needs a warehouse: an answer in words from the ontology
+    # alone reads none.
     if not connectors and sources["calculation"]:
         raise ValueError(
             "AgentRequest is missing required 'connectors'. "

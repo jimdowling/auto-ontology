@@ -15,26 +15,22 @@ Two deliberate choices:
   different every run. Neither is acceptable for a fidelity oracle. Writing the
   same artifacts directly through ``auto_ontology.dal`` is reproducible and exercises the
   same write paths the DAL port has to preserve.
-* **Embedding is stubbed out.** The service-layer creates embed into pgvector
-  after writing the graph. Goldens capture graph reads, so the embed call is
-  replaced with a no-op rather than requiring an embedding endpoint to build a
-  fixture.
+* **Embedding is stubbed out.** The service-layer creates embed into the
+  vector store after writing the graph. Goldens capture graph reads, so the
+  replay replaces the embed calls with no-ops rather than requiring an
+  embedding endpoint to build a fixture.
 
-Usage::
-
-    export POSTGRES_HOST=... POSTGRES_PORT=... POSTGRES_USER=... POSTGRES_PASSWORD=...
-    export CONNECTION_STRINGS="postgresql://.../pagila,sqlite:////abs/path/chinook.sqlite"
-    uv run --no-sync python -m dev_tools.fixtures.seed_graph_fixture --reset
+The replay builds it on a candidate of the test session's graph, bound for
+the read golden alone and discarded afterwards (``test_golden.py``); with
+``CONNECTION_STRINGS`` naming the pagila and chinook sources.
 """
 
 from __future__ import annotations
 
-import argparse
 import logging
 import os
 from typing import Any
 
-from auto_ontology._dal_switch import graph_mode
 
 logger = logging.getLogger("dev_tools.fixtures.seed_graph_fixture")
 
@@ -439,23 +435,8 @@ def _schema_id(database: str, schema: str) -> str:
 # ---------------------------------------------------------------------------
 
 
-def _stub_embedding() -> None:
-    """Replace embed calls with no-ops.
-
-    Building the fixture must not require an embedding endpoint: the goldens
-    capture graph reads, and pgvector contents are not part of any DAL read
-    result.
-    """
-    from auto_ontology.server.custom_analyses import service as ca_service
-    from auto_ontology.server.sql_attributes import service as sa_service
-
-    sa_service._embed_sql_attribute = lambda *a, **k: None  # type: ignore[assignment]
-    sa_service._reembed_sql_attribute = lambda *a, **k: None  # type: ignore[assignment]
-    ca_service.embed_custom_analyses = lambda *a, **k: None  # type: ignore[assignment]
-
-
 def reset_graph() -> None:
-    """Empty the store, whichever one is selected.
+    """Empty the bound graph.
 
     ``delete_all_data(None)`` is the DAL's own definition of a full wipe, so the
     fixture is built from the same empty state a reset produces — **plus the
@@ -465,8 +446,7 @@ def reset_graph() -> None:
     ``MATCH (n) DETACH DELETE n`` swept them up incidentally, and a fixture
     built on top of leftover zones is not reproducible.
 
-    With ``AUTO_ONTOLOGY_DAL=graph`` the caller binds the graph
-    (:func:`dev_tools.fixtures.binding.bound`).
+    The caller binds the graph (:func:`dev_tools.fixtures.binding.bound`).
     """
     from auto_ontology.dal.reset import delete_all_data
     from auto_ontology.dal.zones import delete_zone, list_zones
@@ -479,35 +459,10 @@ def reset_graph() -> None:
     logger.info("store cleared")
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--reset",
-        action="store_true",
-        help="delete every node first (the fixture must be built from empty)",
-    )
-    args = parser.parse_args()
-    if graph_mode():
-        raise SystemExit(
-            "AUTO_ONTOLOGY_DAL=graph: the fixture is seeded on a test's candidate "
-            "of the graph, which nothing outlives (test_golden.py); seed RonDB "
-            "with the variable unset"
-        )
-
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-    )
-
-    _stub_embedding()
-    build(reset=args.reset)
-
-
 def build(*, reset: bool) -> None:
-    """Write the fixture into the selected store; ``reset`` empties it first.
+    """Write the fixture into the bound graph; ``reset`` empties it first.
 
-    The caller stubs the embed calls (see :func:`_stub_embedding`), and with
-    ``AUTO_ONTOLOGY_DAL=graph`` binds the graph
+    The caller stubs the embed calls and binds the graph
     (:func:`dev_tools.fixtures.binding.bound`).
     """
     if reset:
@@ -567,7 +522,3 @@ def _log_summary(zones: list[dict[str, Any]]) -> None:
     for name, total in counts.items():
         logger.info("  %-16s %s", name, total)
     logger.info("  %-16s %s", "zones", [z["name"] for z in zones])
-
-
-if __name__ == "__main__":
-    main()

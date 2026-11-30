@@ -6,7 +6,7 @@
 the port differs from it, and the provenance the rule replay stamps.
 
 Each test runs in an ingest job's binding on a new store holding the search
-scenario's seed (:mod:`.search_scenario`): ``qk_shop`` and ``qk_archive`` with
+scenario's seed (:mod:`.search_seed`): ``qk_shop`` and ``qk_archive`` with
 their Terms, attributes, analyses and statements.
 """
 
@@ -20,7 +20,7 @@ from typing import Any
 import pytest
 
 from auto_ontology.dal import search, tags
-from auto_ontology.dal_graph.tests import search_scenario as scenario
+from auto_ontology.dal_graph.tests import search_seed as scenario
 from auto_ontology.dal_graph.tests import support
 from auto_ontology.store import cypher, graph_schema, provenance
 from auto_ontology.store.context import graph
@@ -45,7 +45,7 @@ def job(tmp_path: Path) -> Iterator[Writer]:
 @pytest.fixture
 def ids(job: Writer) -> Ids:
     found: Ids = {}
-    scenario._seed(scenario.RelateSearchOverlay(), found)
+    scenario.seed(scenario.RelateSearchOverlay(), found)
     found["finance"] = tags.create_tag(name="qk Finance")["id"]
     found["pii"] = tags.get_or_create_tag(name=tags.PII_TAG_NAME)["id"]
     return found
@@ -239,27 +239,26 @@ def test_the_data_filter_takes_database_and_schema_ids_and_nothing_else(
     )
 
 
-def test_lowering_is_unicodes_and_differs_from_rondb_for_two_letters(
-    job: Writer,
-) -> None:
-    """MySQL's ``LOWER`` under utf8mb4 agrees with Python and relate on most
-    letters and not on two: it lowers a final ``Σ`` to ``σ`` where Unicode
-    has ``ς``, and ``İ`` to ``i`` where Unicode has ``i`` and a combining
-    dot. The query is lowered by Python on both stores, so on RonDB a name
-    typed as stored was not found; on relate it is. Both pinned."""
-    from sqlalchemy import delete
-
-    from auto_ontology.dal import schema as s
-    from auto_ontology.dal import search as sql_search
-    from auto_ontology.dal.session import store
-
+def test_lowering_is_unicodes(job: Writer) -> None:
+    """Names are lowered as Unicode lowers them, as Python lowers the query,
+    so a name typed as stored is found. MySQL's ``LOWER`` under utf8mb4 did
+    not on two letters: it lowered a final ``Σ`` to ``σ`` where Unicode has
+    ``ς``, and ``İ`` to ``i`` where Unicode has ``i`` and a combining dot, so
+    RonDB found ``ΟΔΟΣ`` typed ``οδοσ`` and ``İSTANBUL`` typed ``istanbul``,
+    and neither as stored."""
     marker = f"qkuni{uuid.uuid4().hex[:6]}"
     names = [f"{marker} {n}" for n in ("Größe", "ÉCOLE", "straße", "ΟΔΟΣ", "İSTANBUL")]
     for name in names:
-        store().query_write(s.catalog_database.insert().values(name=name))
         cypher.merge_node(graph_schema.node("Database"), {"name": name})
-    found: dict[str, tuple[list[str], list[str]]] = {}
-    try:
+    found = {
+        typed: [
+            row["name"][len(marker) + 1 :]
+            for row in search.fetch_global_search(
+                search.search_tokens(f"{marker} {typed}"),
+                {"Database"},
+                include_description=False,
+            )
+        ]
         for typed in (
             "größe",
             "école",
@@ -268,34 +267,16 @@ def test_lowering_is_unicodes_and_differs_from_rondb_for_two_letters(
             "οδοσ",
             "İstanbul",
             "istanbul",
-        ):
-            tokens = search.search_tokens(f"{marker} {typed}")
-            found[typed] = (
-                [
-                    row["name"][len(marker) + 1 :]
-                    for row in sql_search.fetch_global_search(
-                        tokens, {"Database"}, include_description=False
-                    )
-                ],
-                [
-                    row["name"][len(marker) + 1 :]
-                    for row in search.fetch_global_search(
-                        tokens, {"Database"}, include_description=False
-                    )
-                ],
-            )
-    finally:
-        store().query_write(
-            delete(s.catalog_database).where(s.catalog_database.c.name.in_(names))
         )
+    }
     assert found == {
-        "größe": (["Größe"], ["Größe"]),
-        "école": (["ÉCOLE"], ["ÉCOLE"]),
-        "STRASSE": ([], []),
-        "ΟΔΟΣ": ([], ["ΟΔΟΣ"]),
-        "οδοσ": (["ΟΔΟΣ"], []),
-        "İstanbul": ([], ["İSTANBUL"]),
-        "istanbul": (["İSTANBUL"], []),
+        "größe": ["Größe"],
+        "école": ["ÉCOLE"],
+        "STRASSE": [],
+        "ΟΔΟΣ": ["ΟΔΟΣ"],
+        "οδοσ": [],
+        "İstanbul": ["İSTANBUL"],
+        "istanbul": [],
     }
 
 

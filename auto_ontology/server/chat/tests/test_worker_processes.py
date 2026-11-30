@@ -2,13 +2,11 @@
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Chat workers as the processes they are, with the ontology in the graph
-store: which generation each one opens, and what a chat in flight answers
-from while the app serves a newer one.
+"""Chat workers as the processes they are: which generation each one opens,
+and what a chat in flight answers from while the app serves a newer one.
 
 Each worker is a spawned process that imports the agent, a few seconds
-apiece. The workers run graph mode on either leg of the suite: what they
-read does not depend on which modules the test process aliases.
+apiece.
 """
 
 from __future__ import annotations
@@ -21,7 +19,6 @@ from pathlib import Path
 
 import pytest
 
-from auto_ontology import _dal_switch
 from auto_ontology.server import capacity
 from auto_ontology.server.chat import router
 from auto_ontology.server.chat import worker as worker_module
@@ -35,11 +32,6 @@ pytestmark = pytest.mark.skipif(
 
 #: Seconds a worker may take to import the agent and open its generation.
 START_SECONDS = 120.0
-
-
-@pytest.fixture(autouse=True)
-def _workers_in_graph_mode(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv(_dal_switch.VARIABLE, _dal_switch.GRAPH)
 
 
 def _open_in(worker: worker_module.PrewarmedWorker, directory: Path) -> bool:

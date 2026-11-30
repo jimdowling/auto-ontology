@@ -92,18 +92,14 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--merge", action="store_true")
     args = parser.parse_args(argv)
     from auto_ontology.server.model_interchange.embed import flush_import_embeddings
-    from auto_ontology.server.model_interchange.service import import_model
     from auto_ontology.store import provenance
     from auto_ontology.store.provenance import Source
 
     yaml_text = _read(args.file)
     with pipeline("import_model") as run:
-        if run.publishes:
-            with provenance.source(Source.IMPORT, args.file):
-                summary, buffer = apply_model(yaml_text, replace=not args.merge)
-            run.publish(f"the import of {args.file}")
-            summary["embeddings"] = flush_import_embeddings(buffer)
-        else:
-            summary = import_model(yaml_text, replace=not args.merge, embed=True)
+        with provenance.source(Source.IMPORT, args.file):
+            summary, buffer = apply_model(yaml_text, replace=not args.merge)
+        run.publish(f"the import of {args.file}")
+        summary["embeddings"] = flush_import_embeddings(buffer)
     logger.info("Imported %s: %s", args.file, summary)
     return 0

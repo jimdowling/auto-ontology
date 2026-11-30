@@ -18,9 +18,7 @@ Regenerate after an *intentional* signature change::
 
     uv run python -m auto_ontology.dal.tests.test_dal_surface
 
-**On relate** (``AUTO_ONTOLOGY_DAL=graph``) the modules are the graph ports
-``auto_ontology._dal_switch`` puts in their place, and the snapshot, which
-stays RonDB's until the switch, is compared with the changes listed in
+The snapshot is still RonDB's surface, compared with the changes listed in
 :data:`EXPECTED_CHANGES` applied (plan D18, part 1). Nothing else may differ.
 """
 
@@ -37,7 +35,6 @@ from typing import Any
 import pytest
 
 import auto_ontology.dal
-from auto_ontology._dal_switch import SPLIT, graph_mode
 
 SNAPSHOT = Path(__file__).with_name("dal_surface.json")
 
@@ -83,9 +80,8 @@ def _stable(signature: str) -> str:
     return _ADDRESS.sub("", signature)
 
 
-#: How the surface on relate departs from the snapshot, by module and
-#: function: the signature the graph port has, or ``None`` for a function it
-#: does not have.
+#: How the surface departs from the snapshot, by module and function: the
+#: signature it has now, or ``None`` for a function it no longer has.
 EXPECTED_CHANGES: dict[str, dict[str, str | None]] = {
     # Functions whose arguments or results are SQL, deleted at the switch
     # (plan D18). matching_id_selects is replaced for its callers by
@@ -109,21 +105,6 @@ EXPECTED_CHANGES: dict[str, dict[str, str | None]] = {
 }
 
 
-def _own_modules(module: Any) -> set[str]:
-    """The modules a callable of ``module``'s own surface is defined in: the
-    module, and on relate the graph module whose functions are put over a
-    module that stays on RonDB in part (``_dal_switch.SPLIT``: the acronyms
-    of ``settings``)."""
-    found = {module.__name__}
-    if graph_mode():
-        found |= {
-            f"auto_ontology.dal_graph.{ported}"
-            for ported, counterpart in SPLIT.items()
-            if counterpart == module.__name__
-        }
-    return found
-
-
 def _public_surface(module: Any) -> dict[str, str]:
     """Public callables *defined in* ``module``, mapped to their shape.
 
@@ -131,14 +112,13 @@ def _public_surface(module: Any) -> dict[str, str]:
     are not part of that module's own contract.
     """
     exported = set(getattr(module, "__all__", ()) or ())
-    own = _own_modules(module)
     return {
         name: _describe(obj)
         for name, obj in vars(module).items()
         if not name.startswith("_")
         and callable(obj)
         and (
-            getattr(obj, "__module__", None) in own
+            getattr(obj, "__module__", None) == module.__name__
             # A module may deliberately re-export something defined elsewhere
             # (``exploration.fetch_table_zones_map`` lives in ``zones``). Those
             # are part of its contract, and __module__ points at the definition,
@@ -157,15 +137,14 @@ def capture() -> dict[str, dict[str, str]]:
 
 
 def _load_snapshot() -> dict[str, dict[str, str]]:
-    """The snapshot, with :data:`EXPECTED_CHANGES` applied on relate."""
+    """The snapshot, with :data:`EXPECTED_CHANGES` applied."""
     snapshot = json.loads(SNAPSHOT.read_text())
-    if graph_mode():
-        for module_name, changes in EXPECTED_CHANGES.items():
-            for name, signature in changes.items():
-                if signature is None:
-                    snapshot[module_name].pop(name, None)
-                else:
-                    snapshot[module_name][name] = signature
+    for module_name, changes in EXPECTED_CHANGES.items():
+        for name, signature in changes.items():
+            if signature is None:
+                snapshot[module_name].pop(name, None)
+            else:
+                snapshot[module_name][name] = signature
     return snapshot
 
 
@@ -224,11 +203,6 @@ def test_snapshot_is_not_empty() -> None:
 
 
 if __name__ == "__main__":
-    if graph_mode():
-        raise SystemExit(
-            "AUTO_ONTOLOGY_DAL=graph: the snapshot is RonDB's surface until the "
-            "switch; list a graph port's change in EXPECTED_CHANGES instead"
-        )
     SNAPSHOT.write_text(json.dumps(capture(), indent=2, sort_keys=True) + "\n")
     surface = capture()
     print(

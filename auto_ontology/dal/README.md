@@ -4,23 +4,28 @@ All rights reserved.
 SPDX-License-Identifier: Apache-2.0
 -->
 
-# Porting a group of `dal/` to the graph
+# Writing the data-access layer on the graph
 
-`dal_graph/` holds the data-access layer on relate, with the signatures of
-`auto_ontology/dal/`. The catalog group is ported. Port the next group in this
-order; each step names the file that holds the precedent.
+`auto_ontology/dal/` and `auto_ontology/catalog/store/` reach the ontology,
+a relate store, through `store/context.py` and `store/cypher.py` only;
+`session`, `ops`, `migrations`, `schema`, `schema_version` and the
+configurations, prompts and analytics of `settings` are RonDB's operational
+tables. Each module was ported from a SQL body, which stays the specification
+of what SQL did without being asked: it is in the history at the parent of the
+move, and the named cases (`tests/test_*_named_cases.py`) pin each of those
+guarantees. When you add or change a function:
 
-1. **Read the SQL body and its tests as the spec.** What a function returns,
-   raises, orders and defaults is what the SQL did, including what SQL did
-   without being asked (`tests/test_catalog_named_cases.py` lists those).
-2. **Declare the schema in `store/graph_schema.py`.** Add your `NodeModel`s,
-   your `OWNED` entries and one `Step` to `STEPS`. Index everything your group
-   looks up by id or by key. Never declare `src`, `src_ref`, `at`, `by` or
-   `gen`: the module fails to import.
-3. **Write only through `store/cypher.py`.** `merge_node`, `move_node`,
+1. **Declare the schema in `store/graph_schema.py`.** Add your `NodeModel`s,
+   your `OWNED` entries and one `Step` appended to `STEPS`, never an edit of
+   an applied one; a renamed or removed label, type or property bumps
+   `GRAPH_MODEL`. Index everything your group looks up by id or by key. Never
+   declare `src`, `src_ref`, `at`, `by` or `gen`: the module fails to import.
+   List a new label, property or relationship type in `store/allowlist.py`
+   as allowed or withheld for the project's copy.
+2. **Write only through `store/cypher.py`.** `merge_node`, `move_node`,
    `write`, `write_rows`, `delete_nodes`. Reads use `cypher.read` and never
    open a transaction.
-4. **Stamp every node and relationship you create or change** (plan D29).
+3. **Stamp every node and relationship you create or change** (plan D29).
    `merge_node` and `move_node` do it for you. In your own statement:
    - `SET n += $prov` on what it creates; on a `MERGE`,
      `ON CREATE SET r += $prov`.
@@ -37,40 +42,41 @@ order; each step names the file that holds the precedent.
    - A reset followed by a set restamps what did not change. Write the final
      value once per node instead (`_replace_pks` in
      `catalog/store/schemas.py`).
-5. **One `MATCH` clause per hop.** Never a pattern comprehension that changes
+4. **One `MATCH` clause per hop.** Never a pattern comprehension that changes
    direction twice: relate 1.4.0 walks it from the far end (9.8 s against
    7 ms). Resolve the far side in a second statement, by id.
-6. **Make ids, timestamps, hashes and name keys in Python.**
-7. **Maps are not properties.** Store them as JSON text.
-8. **End every order in a unique key.** MySQL put NULLs first; use
+5. **Make ids, timestamps, hashes and name keys in Python.**
+6. **Maps are not properties.** Store them as JSON text.
+7. **End every order in a unique key.** MySQL put NULLs first; use
    `cypher.nulls_first`.
-9. **Keep MySQL's string rules.** `TRIM` strips spaces only. A binary
+8. **Keep MySQL's string rules.** `TRIM` strips spaces only. A binary
    collation means exact, case-sensitive keys. One rule is not kept:
    `utf8mb4_bin` pads, so RonDB's `=` and unique keys ignored trailing
-   spaces, and the port compares exactly
-   (`tests/test_analyses_named_cases.py` pins both).
-10. **Replace try-insert-catch-duplicate** by `merge_node` or a lookup.
-11. **Add the module to `PORTED`** in `auto_ontology/_dal_switch.py`: the
-    surface test checks it, and `AUTO_ONTOLOGY_DAL=graph` puts it in its
-    counterpart's place (`make test-graph`).
-12. **Extend the differential harness** (`tests/differential.py`,
-    `tests/catalog_scenario.py`): add steps, an `Implementation` and a reader
-    of your labels and relationship types, and drop
-    `provenance.PROPERTIES` from what the reader compares. Keep
-    `gate=ProvenanceGate()` on the relate side and start an operation per
-    step (`job.operation_id = ...`), as `test_catalog_differential.py` does.
-    Seed three mutations (a write that drops the stamp on create, one that
-    drops it on change, one that drops it on a relationship) and extend the
-    scenario until each is caught. Revert them.
-13. **Time your reads.** Add them to `tests/catalog_timing.py` and the plan
-    test (`test_a_read_by_id_name_or_key_scans_no_label`).
-14. **List the switch.** Every caller of the group, and every thread pool it
-    hands store work to: a pool needs `context.carry()`, which carries the
-    binding and the `provenance.source` block.
+   spaces, and the graph compares exactly
+   (`tests/test_analyses_named_cases.py`).
+9. **Replace try-insert-catch-duplicate** by `merge_node` or a lookup.
+10. **Pin what the graph does without being asked** in a named case, and the
+    provenance of each kind of write with `tests/support.ProvenanceGate`, as
+    `tests/test_entity_columns_named_cases.py` does: start an operation per
+    step (`job.operation_id = ...`) and check the whole graph after it.
+11. **Time your reads.** Add them to the group's `tests/*_timing.py` with a
+    threshold of about twice their median at the reference size, and to the
+    plan test (`test_a_read_by_id_name_or_key_scans_no_label` in
+    `tests/test_catalog_named_cases.py`).
+12. **Keep the surface.** A change of a public signature regenerates
+    `tests/dal_surface.json`
+    (`uv run python -m auto_ontology.dal.tests.test_dal_surface`), and a
+    change of what a read or a write does shows in the goldens
+    (`tests/test_golden.py`, `tests/test_golden_writes.py`), whose
+    recordings are the specification.
+13. **Carry the binding.** A thread pool that runs store work submits it
+    through `context.carry()`, which carries the binding and the
+    `provenance.source` block; a call with no binding raises
+    `GraphNotBoundError`, which nothing may take for an empty result.
 
 ## What relate 1.4.0 does that you would not expect
 
-Found while porting the catalog, governance and access groups.
+Found while porting the catalog, governance and access groups from RonDB.
 
 - `MATCH (z:Zone {id: id})` with `id` bound by `UNWIND` plans a label
   scan; `MATCH (z:Zone) WHERE z.id = id` uses the index.

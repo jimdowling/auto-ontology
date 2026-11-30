@@ -9,7 +9,7 @@ schema or table it grants. Deleting a catalog node takes its ``ZONE_OF``
 relationships with it, as the cascade on ``zone_target`` did, and leaves the
 zone.
 
-Two rules of ``auto_ontology.dal.zones`` hold here:
+Two rules of the RonDB module this replaced hold here:
 
 * **Targets are polymorphic.** Callers pass a flat list of ids; each is looked
   up under the three labels, and an id that names none of them is dropped.
@@ -18,9 +18,9 @@ Two rules of ``auto_ontology.dal.zones`` hold here:
   any database, among all zones. No constraint can state it, so the DAL checks
   it, inside the write's transaction.
 
-``zone_covers_table`` of ``auto_ontology.dal.zones`` is a SQL predicate for
-another module's query and has no counterpart here: a caller that needs the
-zones covering some tables passes them to :func:`fetch_table_zones_map`.
+A caller that needs the zones covering some tables passes them to
+:func:`fetch_table_zones_map`, which replaced the RonDB module's
+``zone_covers_table``, a SQL predicate for another module's query (plan D18).
 """
 
 from __future__ import annotations

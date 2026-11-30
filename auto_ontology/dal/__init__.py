@@ -4,7 +4,11 @@
 
 """Auto Ontology data access layer, organised by topic.
 
-Each module is the single source of truth for a domain:
+The ontology is a relate graph store (:mod:`auto_ontology.store`), which the
+domain modules below reach through :mod:`auto_ontology.store.context` and
+:mod:`auto_ontology.store.cypher` only (``README.md`` says how to write one);
+RonDB keeps the operational tables. Each module is the single source of truth
+for a domain:
   datasources       — Database / Schema / Table / Column catalog
   terms             — Term CRUD and synonym reads (semantic compilation)
   attributes        — ColumnAttribute, SEMANTIC_FK, join path traversal
@@ -23,10 +27,19 @@ Each module is the single source of truth for a domain:
   groups            — User groups and their membership; a membership stores a
                       Hopsworks username with no foreign key.
 
-``schema`` holds the SQLAlchemy Core table metadata, ``session`` the pooled
-engine, ``ops`` the write idioms MySQL lacks (``RETURNING``, targeted upserts)
-and ``migrations`` the recorded schema steps; everything else queries through
-them.
+  entity_columns    — Which columns name entities of which Term (``NAMES``)
+  owners            — Which node an edit is about, and its owner id
+  pii               — The ``PII`` tag carried onto attributes, values withheld
+  rules             — Saved searches and the tags they apply
+  tags              — Tags and the objects they label
+  term_families     — Families of Terms, one per schema version
+  zones             — Named grants of databases, schemas and tables
+
+The operational tables are RonDB's: ``schema`` holds their SQLAlchemy Core
+metadata, ``session`` the pooled engine, ``ops`` the write idioms MySQL lacks
+(``RETURNING``, targeted upserts), ``migrations`` the recorded schema steps and
+``schema_version`` the check of them; ``settings`` keeps its configurations,
+prompts and analytics there.
 """
 
 from __future__ import annotations

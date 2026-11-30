@@ -9,10 +9,10 @@ decides what a family is. A family is a ``TermFamily`` node under its
 ``Schema`` (``CONTAINS``), and a member Term has a ``MEMBER_OF`` relationship
 to it carrying its ``base_name``.
 
-``attribute_family_prefix`` of ``auto_ontology.dal.term_families`` returns a
-correlated SQL subquery and has no counterpart here: a statement that needs
-an attribute's family prefix reads :data:`ATTRIBUTE_FAMILY_PREFIXES` with the
-attribute and takes the smallest.
+The RonDB module's ``attribute_family_prefix`` returned a correlated SQL
+subquery; a statement that needs an attribute's family prefix reads
+:data:`ATTRIBUTE_FAMILY_PREFIXES` with the attribute and takes the smallest
+(plan D18).
 """
 
 from __future__ import annotations

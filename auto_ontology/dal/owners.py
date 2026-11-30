@@ -12,8 +12,8 @@ are ``datasources.patch_catalog_node`` and the term update. Deciding whether
 the caller may edit, and whether a chosen id may own the node, lives in
 ``auto_ontology.server.owners``.
 
-``current_owner`` and ``assign_owner`` of ``auto_ontology.dal.owners`` take a
-SQL table and have no counterpart here.
+The RonDB module's ``current_owner`` and ``assign_owner`` took a SQL table and
+had no caller; they went with it (plan D18).
 """
 
 from __future__ import annotations

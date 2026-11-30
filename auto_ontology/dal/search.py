@@ -4,8 +4,9 @@
 
 """Global search across the catalog and semantic labels, on relate.
 
-One query, ten labels, one ranked list; ``auto_ontology.dal.search`` is the
-specification and its docstrings give the reasons. In short:
+One query, ten labels, one ranked list; the RonDB module this replaced, in the
+history at the parent of the move, is the specification and its docstrings
+give the reasons. In short:
 
 * **A substring match.** A hit has every token in its lowered name, or, when
   descriptions are searched, every token in its lowered description; never
@@ -26,9 +27,8 @@ and ranked), the count (:func:`count_global_search`) and the match a rule
 replays (:func:`matching_ids`, uncapped and unranked). Nothing here filters by
 zone, as on RonDB.
 
-``matching_id_selects`` of the SQL module returns unexecuted SQL statements
-and has no counterpart here: :func:`matching_ids` is the contract that
-replaced it (plan D18).
+:func:`matching_ids` is the contract that replaced the RonDB module's
+``matching_id_selects``, which returned unexecuted SQL statements (plan D18).
 
 Where it differs from RonDB: lowering and ``CONTAINS`` are relate's Unicode
 rules, where MySQL's ``LOWER`` and ``LIKE`` under ``utf8mb4_bin`` differed for

@@ -30,7 +30,11 @@ from auto_ontology.version import get_app_version  # noqa: E402
 from auto_ontology.dal import close_store  # noqa: E402
 from auto_ontology.dal.schema_version import require_current_schema  # noqa: E402
 from auto_ontology.server.chat.router import router as chat_router  # noqa: E402
-from auto_ontology.server.chat.worker import get_pool, shutdown_pool  # noqa: E402
+from auto_ontology.server.chat.worker import (  # noqa: E402
+    get_pool,
+    shutdown_pool,
+    start_pool,
+)
 from auto_ontology._dal_switch import graph_mode  # noqa: E402
 from auto_ontology.server import graph_binding, graph_lifecycle  # noqa: E402
 from auto_ontology.server.authz import IdentityMiddleware, authorize  # noqa: E402
@@ -93,11 +97,12 @@ async def lifespan(_app: FastAPI):
     _prepare_store_on_hopsworks()
     if graph_mode():
         graph_lifecycle.start(_app)
-
-    # Kick off the chat worker pool's initial warm spawn at boot. The pool
-    # itself is lazy on first use, but eagerly initialising here means the
-    # very first chat request doesn't pay a cold start.
-    get_pool()
+        # The workers read the generations this service serves; the pool is
+        # shut down before the service stops.
+        start_pool(_app.state.graph)
+    else:
+        # Spawned at boot so the first chat does not pay a cold start.
+        get_pool()
     try:
         yield
     finally:

@@ -249,8 +249,9 @@ class _View:
     """A pinned generation, as a request's dependency holds one, that has the
     tables ``names``."""
 
-    def __init__(self, *names: str) -> None:
+    def __init__(self, *names: str, head: history.Head | None = None) -> None:
         self.names = names
+        self.head = head
 
     def read(
         self, query: str, parameters: dict[str, Any] | None = None
@@ -303,6 +304,18 @@ def test_a_reading_bound_from_outside_is_bound_for_the_block_only() -> None:
             ]
     with pytest.raises(GraphNotBoundError):
         graph()
+
+
+def test_a_reading_names_the_generation_it_reads() -> None:
+    head = history.Head("checkpoint-1", 3, 1, "digest")
+    assert context.bound_head() is None
+
+    with context.bound_reading(_View("orders", head=head)):
+        assert context.bound_head() == head
+        with ThreadPoolExecutor(1) as pool:
+            assert pool.submit(context.carry(context.bound_head)).result(10) == head
+
+    assert context.bound_head() is None
 
 
 def test_a_snapshot_this_process_opens_is_bound_read_only_until_the_block_ends(

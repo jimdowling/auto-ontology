@@ -25,6 +25,8 @@ from auto_ontology.store.context import GraphNotBoundError
 
 
 class _View:
+    head = None
+
     def read(
         self, query: str, parameters: dict[str, Any] | None = None
     ) -> list[dict[str, Any]]:

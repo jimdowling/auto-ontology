@@ -52,6 +52,7 @@ from typing import Any, NoReturn, ParamSpec, Protocol, TypeVar
 
 from auto_ontology.store import provenance
 from auto_ontology.store.provenance import Origin, Source
+from auto_ontology.store.history import Head
 from auto_ontology.store.serving import (
     WRITE_DEADLINE_SECONDS,
     GraphService,
@@ -184,6 +185,7 @@ class _Binding(Graph, Protocol):
 class _ReadingRequest:
     def __init__(self, view: Reading | Snapshot) -> None:
         self.read = view.read
+        self.head = view.head
 
     def write(self, query: str, parameters: dict[str, Any] | None = None) -> NoReturn:
         raise self._read_only()
@@ -265,6 +267,14 @@ def _require() -> _Binding:
             ),
         )
     return binding
+
+
+def bound_head() -> Head | None:
+    """The accepted generation a reading binding reads, by its history row;
+    ``None`` for a write or a job, which read a candidate, and with no
+    binding. Never raises."""
+    binding = _bound.get()
+    return binding.head if isinstance(binding, _ReadingRequest) else None
 
 
 def graph() -> Graph:

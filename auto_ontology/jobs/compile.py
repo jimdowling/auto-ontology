@@ -9,7 +9,8 @@ others), reconciles the semantic vectors, propagates PII tags to the new
 attributes, replays the tagging rules, and proposes the columns of the
 compiled databases that name entities
 (:func:`auto_ontology.semantic.entity_columns.propose_entity_columns`). The
-pass is recorded in ``semantic_compilation_history`` with its stage as it goes. A pass is skipped
+pass is recorded in ``semantic_compilation_history`` as it goes: its stage, and
+the tables done of the database compiling. A pass is skipped
 while semantic compilation is switched off in Settings, unless ``--force``.
 After the pass, every database that compiled is published to the Hopsworks
 semantic layer (:func:`auto_ontology.hopsworks.semantic_publish.publish_compiled`)
@@ -45,6 +46,7 @@ from auto_ontology.ingestion_service.config import is_semantic_compilation_enabl
 from auto_ontology.ingestion_service.history import (
     RUN_FAILED,
     RUN_SUCCEEDED,
+    TableProgress,
     record_progress,
     record_run_finish,
     record_run_start,
@@ -95,11 +97,14 @@ def compile_pass(run: Run = UNPUBLISHED, *, publish_each: bool = True) -> Pass:
     started = time.monotonic()
     try:
         for index, database_name in enumerate(databases):
-            record_progress(
-                result.run_id, f"compiling {database_name}", index, len(databases)
+            stage = (
+                f"compiling {database_name} (database {index + 1} of {len(databases)})"
             )
+            record_progress(result.run_id, stage)
             try:
-                tables = run_semantic_compilation(database_name)
+                tables = run_semantic_compilation(
+                    database_name, on_progress=TableProgress(result.run_id, stage)
+                )
             except Exception:
                 result.succeeded = False
                 logger.exception("Compilation failed for database %s", database_name)
@@ -112,14 +117,13 @@ def compile_pass(run: Run = UNPUBLISHED, *, publish_each: bool = True) -> Pass:
             result.compiled.append(database_name)
             if publish_each:
                 run.publish(f"the semantic layer of {database_name}")
-        total = len(databases)
-        record_progress(result.run_id, "reconciling vectors", total, total)
+        record_progress(result.run_id, "reconciling vectors")
         if embed.reconcile_all():
             result.succeeded = False
-        record_progress(result.run_id, "tagging", total, total)
+        record_progress(result.run_id, "tagging")
         run_pii_propagation("compile")
         replay_rules("compile")
-        record_progress(result.run_id, "proposing entity columns", total, total)
+        record_progress(result.run_id, "proposing entity columns")
         propose_entity_columns(result.compiled)
         if publish_each:
             run.publish("the vectors, tagging and entity columns")

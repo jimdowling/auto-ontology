@@ -2,15 +2,24 @@
 // All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { distinctValueProbingApi, semanticCompilationApi } from '@/api/settings';
-import { formatDate } from '@/common/date';
-import { Icon, IconName } from '@/common/icons';
 import { ConfirmModal } from '@/common/modal';
-import { Spinner } from '@/common/Spinner';
 import { Toast } from '@/common/Toast';
 import { Toggle } from '@/common/Toggle';
 import { ToastVariant } from '@/enums/toast';
+import type { SemanticCompilationStatus } from '@/types/semanticCompilation';
+import { SemanticCompilationStatusCard } from './SemanticCompilationStatusCard';
+
+const STATUS_KEY = ['semantic-compilation', 'status'] as const;
+/** While a run is going: the compile job writes its table counts at most every 5s. */
+export const RUNNING_POLL_MS = 3_000;
+/** While idle: often enough to notice a scheduled run start without a reload. */
+export const IDLE_POLL_MS = 30_000;
+
+const hasHistory = (status: SemanticCompilationStatus): boolean =>
+	status.running || status.last_success_at !== null || status.last_failure_at !== null;
 
 export const SemanticCompilationForm = ({
 	initialEnabled,
@@ -29,27 +38,14 @@ export const SemanticCompilationForm = ({
 	const [confirmModalOpen, setConfirmModalOpen] = useState(false);
 	const [error, setError] = useState<string | null>(null);
 	const [message, setMessage] = useState<string | null>(null);
-	const [running, setRunning] = useState(false);
-	const [lastSuccessAt, setLastSuccessAt] = useState<string | null>(null);
-	const [lastFailureAt, setLastFailureAt] = useState<string | null>(null);
-	useEffect(() => {
-		semanticCompilationApi
-			.getStatus()
-			.then((result) => {
-				setRunning(result.running);
-				setLastSuccessAt(result.last_success_at);
-				setLastFailureAt(result.last_failure_at);
-			})
-			.catch(() => {});
-	}, []);
-	// Only set when it's more recent than the last success (see history.py),
-	// so a stale failure never outlives the run that fixed it.
-	const failed = !running && lastFailureAt !== null;
-	// Whether semantic_compilation_history has anything to report yet. A newly
-	// enabled instance that hasn't finished its first pass has none of these,
-	// so there's nothing meaningful to show — surfacing "ready" with a "—"
-	// placeholder would be misleading.
-	const hasHistory = running || lastSuccessAt !== null || lastFailureAt !== null;
+	const queryClient = useQueryClient();
+	const { data: status } = useQuery({
+		queryKey: STATUS_KEY,
+		queryFn: () => semanticCompilationApi.getStatus(),
+		enabled: hasDatabases && enabled,
+		staleTime: 0,
+		refetchInterval: (query) => (query.state.data?.running ? RUNNING_POLL_MS : IDLE_POLL_MS),
+	});
 
 	const handleToggle = async () => {
 		if (saving) return;
@@ -69,17 +65,9 @@ export const SemanticCompilationForm = ({
 			);
 			if (result.enabled) {
 				// Enabling triggers a run immediately (see the PUT route), so by the
-				// time this resolves the ingestion service has already inserted a
-				// history row and is very likely already running — refresh status
-				// so the section appears now instead of only on the next page load.
-				semanticCompilationApi
-					.getStatus()
-					.then((status) => {
-						setRunning(status.running);
-						setLastSuccessAt(status.last_success_at);
-						setLastFailureAt(status.last_failure_at);
-					})
-					.catch(() => {});
+				// time this resolves the compile job is very likely already running:
+				// refresh now rather than on the idle poll.
+				void queryClient.invalidateQueries({ queryKey: STATUS_KEY });
 			}
 		} catch {
 			setEnabled(!next); // roll back the optimistic update
@@ -150,47 +138,11 @@ export const SemanticCompilationForm = ({
 
 				{hasDatabases && (
 					<>
-						{enabled && hasHistory && (
-							<div className="mb-3 flex items-center justify-between rounded-lg border border-zinc-200 px-4 py-3 dark:border-zinc-700">
-								<div className="flex flex-col">
-									<span className="text-sm font-medium text-heading dark:text-zinc-100">
-										{running && 'Semantic compilation is running'}
-										{!running && failed && 'Semantic compilation failed'}
-										{!running && !failed && 'Semantic compilation is ready'}
-									</span>
-									<span className="text-xs text-secondary">
-										{failed && !running
-											? `Last attempt: ${formatDate(lastFailureAt as string, 'MMM DD YYYY, HH:mm Z')}`
-											: `Last semantic compilation: ${
-													lastSuccessAt
-														? formatDate(
-																lastSuccessAt,
-																'MMM DD YYYY, HH:mm Z',
-															)
-														: '—'
-												}`}
-									</span>
-								</div>
-								{running ? (
-									<span title="Semantic Compilation Is Running">
-										<Spinner className="h-4 w-4 shrink-0 text-accent" />
-									</span>
-								) : failed ? (
-									<span
-										className="flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-red-500/15 text-red-600 dark:text-red-400"
-										title="Semantic Compilation Failed"
-									>
-										<Icon name={IconName.Close} className="h-3 w-3" />
-									</span>
-								) : (
-									<span
-										className="flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-accent/15 text-accent"
-										title="Semantic Compilation Is Ready"
-									>
-										<Icon name={IconName.Check} className="h-3 w-3" />
-									</span>
-								)}
-							</div>
+						{/* Nothing until semantic_compilation_history has something to
+						    report: a newly enabled instance that hasn't finished its
+						    first pass would otherwise read "ready" with a "—" date. */}
+						{enabled && status && hasHistory(status) && (
+							<SemanticCompilationStatusCard status={status} />
 						)}
 
 						{!enabled && (

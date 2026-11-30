@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 import os
 import time
+from collections.abc import Callable
 
 from auto_ontology.dal.terms import fetch_fallback_term_names_for_database
 from auto_ontology.semantic.attribute_descriptions import describe_column_attributes
@@ -61,22 +62,27 @@ def run_semantic_compilation(
     database_name: str,
     *,
     domain_summary: DomainSummary | None = None,
+    on_progress: Callable[[int, int], None] | None = None,
 ) -> int:
     """Compile semantic taxonomy, embed all nodes into the VDB, then resolve FK edges.
 
     Returns the number of tables processed. Raises
     :class:`~auto_ontology.semantic.pipeline.TableCompilationError` when any
     table failed, after the later stages have run over the tables that did
-    compile.
+    compile. ``on_progress`` follows the table-by-table pass, as
+    :func:`~auto_ontology.semantic.pipeline.compile_semantic_layer` calls it.
     """
     with limit_inflight(SEMANTIC_LLM_MAX_INFLIGHT):
-        return _run_semantic_compilation(database_name, domain_summary=domain_summary)
+        return _run_semantic_compilation(
+            database_name, domain_summary=domain_summary, on_progress=on_progress
+        )
 
 
 def _run_semantic_compilation(
     database_name: str,
     *,
     domain_summary: DomainSummary | None = None,
+    on_progress: Callable[[int, int], None] | None = None,
 ) -> int:
     """Body of :func:`run_semantic_compilation`, run under the concurrency bound."""
     summary = domain_summary or load_domain_summary(database_name)
@@ -101,6 +107,7 @@ def _run_semantic_compilation(
             database_name,
             domain_summary=summary,
             embedder=embedder,
+            on_progress=on_progress,
         )
     except TableCompilationError as exc:
         table_failure = exc

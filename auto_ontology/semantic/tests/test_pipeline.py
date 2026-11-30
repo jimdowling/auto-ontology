@@ -241,3 +241,43 @@ def test_sql_attribute_failures_are_summarised(
         "failed for 2 table(s): archive.orders (Old Order); sales.orders (Order)"
         in errors[0]
     )
+
+
+@patch("auto_ontology.semantic.pipeline.process_table")
+@patch("auto_ontology.semantic.pipeline.fetch_table_context")
+@patch("auto_ontology.semantic.pipeline.load_domain_summary", return_value=None)
+@patch("auto_ontology.semantic.pipeline.fetch_all_tables_without_term")
+def test_progress_counts_every_finished_table_in_the_calling_thread(
+    mock_fetch_tables: MagicMock,
+    _mock_summary: MagicMock,
+    mock_fetch_ctx: MagicMock,
+    mock_process: MagicMock,
+) -> None:
+    """A skipped and a failed table finish too; the count reaches the total."""
+    mock_fetch_tables.return_value = [
+        {"id": "t1", "name": "empty_table"},
+        {"id": "t2", "name": "orders"},
+        {"id": "t3", "name": "customers"},
+    ]
+    mock_fetch_ctx.side_effect = lambda table_id: (
+        {"columns": [], "fks": []}
+        if table_id == "t1"
+        else {"columns": [{"name": "x"}], "fks": []}
+    )
+
+    def fake_process(table: dict[str, Any], _ctx: Any, **_k: Any) -> ProcessTableResult:
+        if table["name"] == "orders":
+            raise RuntimeError("boom")
+        return ProcessTableResult()
+
+    mock_process.side_effect = fake_process
+    progress: list[tuple[int, int, bool]] = []
+
+    def on_progress(done: int, total: int) -> None:
+        progress.append((done, total, threading.current_thread() is caller))
+
+    caller = threading.current_thread()
+    with pytest.raises(TableCompilationError):
+        compile_semantic_layer("dbx", on_progress=on_progress)
+
+    assert progress == [(0, 3, True), (1, 3, True), (2, 3, True), (3, 3, True)]

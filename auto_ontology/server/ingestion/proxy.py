@@ -39,7 +39,10 @@ def trigger_semantic_compile() -> None:
 
 
 def is_semantic_compilation_running() -> bool:
-    return jobs.is_running("compile")
+    """Whether the compile job or the reset job, which rebuilds a semantic
+    layer with a compile pass, has an execution queued or running. False when
+    Hopsworks cannot be asked."""
+    return jobs.is_running("compile") or jobs.is_running("reset")
 
 
 def _reset_arguments(database_name: str | None) -> str:

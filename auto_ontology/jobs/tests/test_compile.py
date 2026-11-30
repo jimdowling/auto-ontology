@@ -7,9 +7,12 @@
 from __future__ import annotations
 
 import contextlib
+import functools
+from collections.abc import Callable
 
 import pytest
 
+from auto_ontology.ingestion_service import history
 from auto_ontology.jobs import compile as compile_job
 from auto_ontology.jobs.runtime import UNPUBLISHED
 
@@ -18,7 +21,7 @@ from auto_ontology.jobs.runtime import UNPUBLISHED
 def calls(monkeypatch: pytest.MonkeyPatch) -> list[object]:
     seen: list[object] = []
 
-    def compiled(database_name: str) -> int:
+    def compiled(database_name: str, **_: object) -> int:
         seen.append(("compile", database_name))
         if database_name == "crm":
             raise RuntimeError("the LLM timed out")
@@ -105,3 +108,54 @@ def test_publishing_only_compiles_nothing_and_suggests_nothing(
     assert compile_job.main(["--publish-only"]) == 0
 
     assert calls == [("publish", ["retail", "sales"], False)]
+
+
+def test_a_pass_records_each_databases_tables_at_most_every_few_seconds(
+    calls: list[object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The stage names the database and its place among the databases; the
+    tables done of the total are written for the first and the last table,
+    and in between no sooner than the interval after the last write."""
+    tables = {"sales": 6, "crm": 2}
+    now = [0.0]
+    written: list[tuple[object, str, int | None, int | None]] = []
+
+    def record(
+        run_id: object, stage: str, done: int | None = None, total: int | None = None
+    ) -> None:
+        written.append((run_id, stage, done, total))
+
+    def compiled(database_name: str, *, on_progress: Callable[[int, int], None]) -> int:
+        total = tables[database_name]
+        on_progress(0, total)
+        for done in range(1, total + 1):
+            now[0] += 2.0
+            on_progress(done, total)
+        return total
+
+    monkeypatch.setattr(compile_job.embed, "database_names", lambda: list(tables))
+    monkeypatch.setattr(compile_job, "run_semantic_compilation", compiled)
+    monkeypatch.setattr(compile_job, "record_progress", record)
+    monkeypatch.setattr(history, "record_progress", record)
+    monkeypatch.setattr(
+        compile_job,
+        "TableProgress",
+        functools.partial(history.TableProgress, interval=5.0, clock=lambda: now[0]),
+    )
+
+    assert compile_job.compile_pass().succeeded is True
+
+    sales = "compiling sales (database 1 of 2)"
+    crm = "compiling crm (database 2 of 2)"
+    assert written == [
+        ("run", sales, None, None),
+        ("run", sales, 0, 6),
+        ("run", sales, 3, 6),
+        ("run", sales, 6, 6),
+        ("run", crm, None, None),
+        ("run", crm, 0, 2),
+        ("run", crm, 2, 2),
+        ("run", "reconciling vectors", None, None),
+        ("run", "tagging", None, None),
+        ("run", "proposing entity columns", None, None),
+    ]

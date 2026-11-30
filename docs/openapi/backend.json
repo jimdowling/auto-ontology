@@ -3907,6 +3907,80 @@
         "title": "SchemasPayload",
         "type": "object"
       },
+      "SemanticCompilationRun": {
+        "additionalProperties": true,
+        "description": "A semantic compilation pass as the compile job records it.\n\n``tables_done`` and ``tables_total`` count the tables of the database\nnamed in ``stage`` while it compiles, and are ``null`` in the stages that\nare not per table. ``outcome`` and ``finished_at`` are ``null`` until the\npass ends, and stay so for a pass that was stopped or killed.",
+        "properties": {
+          "finished_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Finished At"
+          },
+          "outcome": {
+            "anyOf": [
+              {
+                "enum": [
+                  "succeeded",
+                  "failed"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Outcome"
+          },
+          "stage": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Stage"
+          },
+          "started_at": {
+            "title": "Started At",
+            "type": "string"
+          },
+          "tables_done": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tables Done"
+          },
+          "tables_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tables Total"
+          }
+        },
+        "required": [
+          "started_at"
+        ],
+        "title": "SemanticCompilationRun",
+        "type": "object"
+      },
       "SemanticExplorationGraph": {
         "additionalProperties": true,
         "description": "``{nodes, links}`` for the semantic layer, in one response.",
@@ -4041,6 +4115,16 @@
               }
             ],
             "title": "Last Success At"
+          },
+          "run": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SemanticCompilationRun"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "running": {
             "title": "Running",
@@ -10284,7 +10368,7 @@
     },
     "/api/semantic-compilation/status": {
       "get": {
-        "description": "Report whether the semantic layer has been calculated (any Term exists),\nwhether a compile job is queued or running, when the last pass completed\nsuccessfully, and when it last failed.\n\n``running`` reads the compile job's executions and degrades to ``False``\nwhen Hopsworks cannot be asked; the timestamps come from the\n``semantic_compilation_history`` table.",
+        "description": "Report whether the semantic layer has been calculated (any Term exists),\nwhether a compile or reset job is queued or running, where the latest pass\nis, when the last pass completed successfully, and when it last failed.\n\n``running`` reads the compile and reset jobs' executions and degrades to\n``False`` when Hopsworks cannot be asked; ``run`` and the timestamps come from the\n``semantic_compilation_history`` table. ``run`` is the most recently\nstarted pass, ``null`` before the first: its stage, the tables done of\n``tables_total`` while a database compiles, and its ``outcome`` and\n``finished_at`` once it ends. While ``running``, ``run`` can still be a\nfinished pass: the previous one, until a starting job records its own,\nor the job's own once it has recorded its outcome and resolves entities.",
         "operationId": "semantic_status_api_semantic_compilation_status_get",
         "responses": {
           "200": {

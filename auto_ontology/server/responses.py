@@ -44,6 +44,7 @@ from auto_ontology.server.models import (
     ResolvedEntity,
     Rule,
     SchemaSummary,
+    SemanticCompilationRun,
     SemanticExplorationGraph,
     SqlAttribute,
     SqlAttributeExplorationDetails,
@@ -218,6 +219,7 @@ class SemanticStatusResponse(_Payload):
     running: bool
     last_success_at: str | None
     last_failure_at: str | None
+    run: SemanticCompilationRun | None = None
 
 
 class SemanticRunningResponse(_Payload):

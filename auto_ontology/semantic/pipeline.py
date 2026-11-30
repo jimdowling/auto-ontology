@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import threading
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from types import TracebackType
 
@@ -165,6 +166,7 @@ def compile_semantic_layer(
     *,
     domain_summary: DomainSummary | None = None,
     embedder: SemanticEmbedder | None = None,
+    on_progress: Callable[[int, int], None] | None = None,
 ) -> int:
     """Run full taxonomy compilation over every table in the store.
 
@@ -176,6 +178,12 @@ def compile_semantic_layer(
     Returns the number of tables compiled. A table that raises does not stop
     the others; once every table has run, :class:`TableCompilationError` is
     raised naming the failed ones, so the pass is not reported as a success.
+
+    ``on_progress`` is called with the tables done and the tables to compile
+    (those without a Term), once before the first table and again as each
+    table finishes, whether it compiled, was skipped or failed. It runs in the
+    calling thread, never in a pool worker; what it raises propagates once the
+    tables already submitted have run.
     """
     # A warehouse that was unreachable during an earlier run in this worker
     # must not stay un-sampled for this one.
@@ -270,12 +278,14 @@ def compile_semantic_layer(
     if embedder is not None:
         embedder.vdb.create_index()
 
+    if on_progress is not None:
+        on_progress(0, len(tables))
     with ThreadPoolExecutor(max_workers=_WORKERS) as pool:
         futures = {
             pool.submit(carry(_process), table, position, position + 1): table
             for position, table in enumerate(tables)
         }
-        for future in as_completed(futures):
+        for done, future in enumerate(as_completed(futures), start=1):
             result = future.result()
             if result is _FAILED:
                 failed_tables.append(_qualified_name(futures[future]))
@@ -290,6 +300,8 @@ def compile_semantic_layer(
                 if result.sql_attr_failed_terms:
                     qualified = _qualified_name(futures[future])
                     sql_attr_failures[qualified] = result.sql_attr_failed_terms
+            if on_progress is not None:
+                on_progress(done, len(tables))
 
     if sql_attr_failures:
         logger.error(

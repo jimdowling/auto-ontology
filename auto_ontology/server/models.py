@@ -70,6 +70,7 @@ __all__ = [
     "Rule",
     "RuleFilters",
     "SchemaSummary",
+    "SemanticCompilationRun",
     "SemanticExplorationGraph",
     "SemanticGraphNode",
     "SqlAttribute",
@@ -1441,3 +1442,25 @@ class EntityCoverageResult(ApiModel):
     coverage: float
     candidates: list[EntityCoverageCandidate] = Field(default_factory=list)
     uncovered_entities: list[str] | None = None
+
+
+# ---------------------------------------------------------------------------
+# Semantic compilation
+# ---------------------------------------------------------------------------
+
+
+class SemanticCompilationRun(ApiModel):
+    """A semantic compilation pass as the compile job records it.
+
+    ``tables_done`` and ``tables_total`` count the tables of the database
+    named in ``stage`` while it compiles, and are ``null`` in the stages that
+    are not per table. ``outcome`` and ``finished_at`` are ``null`` until the
+    pass ends, and stay so for a pass that was stopped or killed.
+    """
+
+    started_at: str
+    stage: str | None = None
+    tables_done: int | None = None
+    tables_total: int | None = None
+    outcome: Literal["succeeded", "failed"] | None = None
+    finished_at: str | None = None

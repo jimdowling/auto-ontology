@@ -256,7 +256,7 @@ def compiling(monkeypatch: pytest.MonkeyPatch) -> list[object]:
     """The compile job's steps, writing markers; returns what they record."""
     seen: list[object] = []
 
-    def compiled(database_name: str) -> int:
+    def compiled(database_name: str, **_: object) -> int:
         mark(database_name)
         seen.append(("compile", database_name))
         if database_name == "crm":
@@ -339,7 +339,7 @@ def semantic_reset(
         context.graph().write("MATCH (m:Marker {name: 'Customer'}) DETACH DELETE m")
         return 1
 
-    def compiled(database_name: str) -> int:
+    def compiled(database_name: str, **_: object) -> int:
         compiling.append(("compile", database_name))
         if database_name == "retail":
             context.graph().write("CREATE (:Marker {name: 'Customer', id: 'new'})")
@@ -408,7 +408,7 @@ def test_a_semantic_reset_whose_compile_fails_publishes_nothing(
     semantic_reset: list[object],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def fails(database_name: str) -> int:
+    def fails(database_name: str, **_: object) -> int:
         mark("half a layer")
         semantic_reset.append(("compile", database_name))
         raise RuntimeError("table orders failed")
@@ -424,7 +424,7 @@ def test_a_semantic_reset_whose_compile_fails_publishes_nothing(
     # stays are reconciled on its generation again.
     assert semantic_reset == [
         "vectors deleted",
-        ("progress", "compiling retail"),
+        ("progress", "compiling retail (database 1 of 2)"),
         ("compile", "retail"),
         ("reconcile", ["old"]),
         ("finish", 7, "failed"),

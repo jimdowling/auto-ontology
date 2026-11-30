@@ -10,6 +10,7 @@ Running and resetting start the ontology's compile and reset jobs.
 from __future__ import annotations
 
 import logging
+from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query
 
@@ -17,6 +18,7 @@ from auto_ontology.dal.terms import semantic_layer_calculated
 from auto_ontology.ingestion_service.history import (
     get_last_failure_if_most_recent,
     get_last_successful_run,
+    get_latest_run,
 )
 from auto_ontology.server.ingestion.proxy import (
     is_semantic_compilation_running,
@@ -73,18 +75,24 @@ def reset(
 
 
 @router.get("/semantic-compilation/status", response_model=SemanticStatusResponse)
-def semantic_status() -> dict[str, bool | str | None]:
+def semantic_status() -> dict[str, Any]:
     """Report whether the semantic layer has been calculated (any Term exists),
-    whether a compile job is queued or running, when the last pass completed
-    successfully, and when it last failed.
+    whether a compile or reset job is queued or running, where the latest pass
+    is, when the last pass completed successfully, and when it last failed.
 
-    ``running`` reads the compile job's executions and degrades to ``False``
-    when Hopsworks cannot be asked; the timestamps come from the
-    ``semantic_compilation_history`` table.
+    ``running`` reads the compile and reset jobs' executions and degrades to
+    ``False`` when Hopsworks cannot be asked; ``run`` and the timestamps come from the
+    ``semantic_compilation_history`` table. ``run`` is the most recently
+    started pass, ``null`` before the first: its stage, the tables done of
+    ``tables_total`` while a database compiles, and its ``outcome`` and
+    ``finished_at`` once it ends. While ``running``, ``run`` can still be a
+    finished pass: the previous one, until a starting job records its own,
+    or the job's own once it has recorded its outcome and resolves entities.
     """
     return {
         "calculated": semantic_layer_calculated(),
         "running": is_semantic_compilation_running(),
         "last_success_at": get_last_successful_run(),
         "last_failure_at": get_last_failure_if_most_recent(),
+        "run": get_latest_run(),
     }

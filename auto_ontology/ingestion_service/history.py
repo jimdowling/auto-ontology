@@ -5,8 +5,9 @@
 """History of semantic compilation passes, and the progress of a running one.
 
 The compile job records a start/end row for every pass and its stage and table
-counts as it goes; the status endpoint reads the last successful -- and, if
-more recent, the last failed -- pass back for the settings page.
+counts as it goes; the status endpoint reads the latest pass, the last
+successful one and, if more recent, the last failed one back for the settings
+page.
 
 ``status`` is a nullable string outcome -- ``RUN_SUCCEEDED``, ``RUN_FAILED``,
 or ``NULL``. A row is only ever written to when the pass reaches one of those
@@ -22,6 +23,9 @@ status endpoint.
 from __future__ import annotations
 
 import logging
+import time
+from collections.abc import Callable
+from typing import Any
 
 from sqlalchemy import func, select
 
@@ -35,8 +39,10 @@ logger = logging.getLogger(__name__)
 __all__ = [
     "RUN_FAILED",
     "RUN_SUCCEEDED",
+    "TableProgress",
     "get_last_failure_if_most_recent",
     "get_last_successful_run",
+    "get_latest_run",
     "record_progress",
     "record_run_finish",
     "record_run_start",
@@ -44,6 +50,11 @@ __all__ = [
 
 _VALID_OUTCOMES = frozenset({RUN_SUCCEEDED, RUN_FAILED})
 _history = s.semantic_compilation_history
+_STAGE_LENGTH = _history.c.stage.type.length
+
+#: The shortest time between two writes of a compiling database's table
+#: counts, so a database of many quick tables does not update the row per table.
+PROGRESS_INTERVAL_SECONDS = 5.0
 
 
 def record_run_start() -> int | None:
@@ -64,19 +75,56 @@ def record_run_start() -> int | None:
 def record_progress(
     run_id: int | None, stage: str, done: int | None = None, total: int | None = None
 ) -> None:
-    """Record where a running pass is; a no-op without a run id."""
+    """Record where a running pass is; a no-op without a run id. A stage
+    longer than the column is cut to fit."""
     if run_id is None:
         return
     try:
         store().query_write(
             _history.update()
             .where(_history.c.id == run_id)
-            .values(stage=stage, tables_done=done, tables_total=total)
+            .values(stage=stage[:_STAGE_LENGTH], tables_done=done, tables_total=total)
         )
     except Exception:
         logger.exception(
             "Failed to record semantic compilation progress (id=%s)", run_id
         )
+
+
+class TableProgress:
+    """A ``(done, total)`` callback that records a compiling database's tables
+    done of its tables total under ``stage``, through :func:`record_progress`.
+
+    It writes at most once every ``interval`` seconds, except for the first
+    call and for ``done == total``, which are always written: the database's
+    later stages can run for minutes, and the row would otherwise show its
+    tables unfinished all that time. Not thread-safe; call it from one thread.
+    """
+
+    def __init__(
+        self,
+        run_id: int | None,
+        stage: str,
+        *,
+        interval: float = PROGRESS_INTERVAL_SECONDS,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._run_id = run_id
+        self._stage = stage
+        self._interval = interval
+        self._clock = clock
+        self._written_at: float | None = None
+
+    def __call__(self, done: int, total: int) -> None:
+        now = self._clock()
+        if (
+            self._written_at is not None
+            and done < total
+            and now - self._written_at < self._interval
+        ):
+            return
+        self._written_at = now
+        record_progress(self._run_id, self._stage, done, total)
 
 
 def record_run_finish(run_id: int | None, outcome: str | None) -> None:
@@ -106,6 +154,47 @@ def _isoformat(rows: list[dict]) -> str | None:
     if rows and rows[0]["finished_at"] is not None:
         return rows[0]["finished_at"].isoformat()
     return None
+
+
+def get_latest_run() -> dict[str, Any] | None:
+    """The most recently started pass, or ``None`` when none has started or
+    the read failed.
+
+    Its keys are ``started_at``, ``stage``, ``tables_done``, ``tables_total``,
+    ``outcome`` (``RUN_SUCCEEDED`` or ``RUN_FAILED``) and ``finished_at``, the
+    timestamps in ISO 8601. ``outcome`` and ``finished_at`` are ``None`` until
+    the pass finishes, and stay so for a pass that never does.
+    """
+    try:
+        rows = store().query_read(
+            select(
+                _history.c.started_at,
+                _history.c.finished_at,
+                _history.c.status,
+                _history.c.stage,
+                _history.c.tables_done,
+                _history.c.tables_total,
+            )
+            # Not by id alone: each MySQL server of an NDB cluster hands out
+            # auto-increment values from a range of its own.
+            .order_by(_history.c.started_at.desc(), _history.c.id.desc())
+            .limit(1)
+        )
+    except Exception:
+        logger.exception("Failed to read the latest semantic compilation run")
+        return None
+    if not rows:
+        return None
+    row = rows[0]
+    finished_at = row["finished_at"]
+    return {
+        "started_at": row["started_at"].isoformat(),
+        "stage": row["stage"],
+        "tables_done": row["tables_done"],
+        "tables_total": row["tables_total"],
+        "outcome": row["status"],
+        "finished_at": finished_at.isoformat() if finished_at is not None else None,
+    }
 
 
 def get_last_successful_run() -> str | None:

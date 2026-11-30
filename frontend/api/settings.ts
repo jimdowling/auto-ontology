@@ -2,6 +2,7 @@
 // All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+import type { SemanticCompilationStatus } from '@/types/semanticCompilation';
 import { requests } from './requests';
 import type { ResponseWithError } from './types';
 
@@ -69,13 +70,7 @@ export const acronymsApi = {
 export const semanticCompilationApi = {
 	get: () => json<{ enabled: boolean }>('api/configurations/semantic-compilation'),
 
-	getStatus: () =>
-		json<{
-			calculated: boolean;
-			running: boolean;
-			last_success_at: string | null;
-			last_failure_at: string | null;
-		}>('api/semantic-compilation/status'),
+	getStatus: () => json<SemanticCompilationStatus>('api/semantic-compilation/status'),
 
 	setEnabled: (enabled: boolean) =>
 		json<{ enabled: boolean }>('api/configurations/semantic-compilation', {

@@ -90,7 +90,6 @@ def test_a_chat_in_flight_answers_from_its_generation_while_a_new_one_replaces_t
             client_alive=threading.Event(),
             cancelled=threading.Event(),
             released=threading.Event(),
-            graph=service,
         )
         chat.submit(slot.question)
         router._pump(slot)

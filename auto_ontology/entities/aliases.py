@@ -4,11 +4,13 @@
 
 """The alias rows of entity resolution and the store that keeps them.
 
-One store per entity type (a Term): on Hopsworks a feature group named
-:func:`alias_feature_group` (:mod:`auto_ontology.hopsworks.entity_aliases`),
-here in memory for tests and local runs (:class:`MemoryAliasStore`). A row is
-one spelling in one column, keyed by where it is stored and the spelling
-(:data:`AliasKey`), and says which entity it names.
+One store per entity type (a Term), found by the Term's id: on Hopsworks a
+feature group named :func:`alias_feature_group`
+(:mod:`auto_ontology.hopsworks.entity_aliases`), here in memory for tests and
+local runs (:class:`MemoryAliasStore`). A row is one spelling in one column,
+keyed by where it is stored and the spelling (:data:`AliasKey`), and says
+which entity it names. A form that a row of personal data has is never
+embedded, in either store.
 
 Rows a person decided (``method`` ``person``) record the decision; the job
 never writes over them (:mod:`auto_ontology.entities.decisions` writes them).
@@ -61,26 +63,66 @@ def _cut(text: str, limit: int, qualified: str) -> str:
     return f"{text[: limit - 9].rstrip('_')}_{digest}"
 
 
-def _group_name(term_name: str, prefix: str, suffix: str) -> str:
+def term_key(term_id: str) -> str:
+    """The 8 hex digits of the SHA-256 of a Term's id that end the names of
+    its alias feature groups."""
+    return hashlib.sha256(term_id.encode()).hexdigest()[:8]
+
+
+def _base(entity_type: EntityType, prefix: str) -> str:
     head = f"{prefix}_" if prefix else ""
-    stem = _cut(valid_name(term_name), NAME_LIMIT - len(suffix) - len(head), term_name)
-    return f"{head}{stem}{suffix}"
+    key = term_key(entity_type.term_id)
+    # Both groups share the base, so it is cut for the longer suffix.
+    room = NAME_LIMIT - len(_VECTORS_SUFFIX) - len(head) - len(key) - 1
+    slug = valid_name(entity_type.name)[: max(room, 0)].rstrip("_")
+    base = f"{head}{slug}_{key}" if slug else f"{head}{key}"
+    if len(base) + len(_VECTORS_SUFFIX) > NAME_LIMIT:
+        raise ValueError(
+            f"The feature group stem {prefix!r} is too long to name entity alias "
+            f"feature groups: at most {NAME_LIMIT - len(_VECTORS_SUFFIX) - len(key) - 1} "
+            "characters"
+        )
+    return base
 
 
-def alias_feature_group(term_name: str, prefix: str = "") -> str:
-    """The alias feature group of entity type ``term_name``:
-    ``<prefix>_<term slug>_entity_alias``, the slug cut with a hash of the
-    name when the whole would pass Hopsworks' name limit. ``prefix`` is the
-    system's feature-group stem, so two systems in one project resolving the
-    same Term keep apart."""
-    return _group_name(term_name, prefix, _SUFFIX)
+def alias_feature_group(entity_type: EntityType, prefix: str = "") -> str:
+    """The alias feature group of ``entity_type`` as a new one is named:
+    ``<prefix>_<term slug>_<term key>_entity_alias``, where the term key is
+    :func:`term_key` of the Term's id and the slug of its name is cut so the
+    whole fits Hopsworks' name limit. ``prefix`` is the system's
+    feature-group stem.
+
+    The key, not the slug, tells Terms apart: two Terms whose names normalise
+    alike, or two systems whose stem and Term name join into the same text,
+    get groups of their own. A Term renamed later keeps the group it has,
+    which the alias store finds by the key (:func:`is_alias_group_of`).
+    Raises ``ValueError`` when ``prefix`` leaves no room for the key.
+    """
+    return _base(entity_type, prefix) + _SUFFIX
 
 
-def vector_feature_group(term_name: str, prefix: str = "") -> str:
-    """The feature group of the embeddings of entity type ``term_name``'s
-    normalised spellings, ``<prefix>_<term slug>_entity_vectors``, cut as
-    :func:`alias_feature_group` is."""
-    return _group_name(term_name, prefix, _VECTORS_SUFFIX)
+def vector_feature_group(entity_type: EntityType, prefix: str = "") -> str:
+    """The feature group of the embeddings of ``entity_type``'s normalised
+    spellings as a new one is named: :func:`alias_feature_group` ending in
+    ``_entity_vectors``."""
+    return _base(entity_type, prefix) + _VECTORS_SUFFIX
+
+
+def vectors_of(alias_group: str) -> str:
+    """The name of the vector feature group beside alias feature group
+    ``alias_group``, whatever name the Term had when they were made."""
+    return alias_group.removesuffix(_SUFFIX) + _VECTORS_SUFFIX
+
+
+def is_alias_group_of(name: str, entity_type: EntityType, prefix: str = "") -> bool:
+    """Whether feature group ``name`` is ``entity_type``'s alias feature group
+    in the system of stem ``prefix``, under any name the Term had."""
+    head = f"{prefix}_" if prefix else ""
+    if not name.startswith(head):
+        return False
+    tail = f"{term_key(entity_type.term_id)}{_SUFFIX}"
+    rest = name[len(head) :]
+    return rest == tail or rest.endswith(f"_{tail}")
 
 
 def source_name(database: str, schema: str | None, table: str) -> str:
@@ -92,14 +134,11 @@ def source_name(database: str, schema: str | None, table: str) -> str:
 
 @dataclass(frozen=True)
 class EntityType:
-    """A Term whose entities are resolved."""
+    """A Term whose entities are resolved. Its aliases are stored by
+    ``term_id``; ``name`` is what it is called now."""
 
     term_id: str
     name: str
-
-    @property
-    def feature_group(self) -> str:
-        return alias_feature_group(self.name)
 
 
 @dataclass(frozen=True)
@@ -230,6 +269,23 @@ class AliasStore(AliasLookup, Protocol):
         the type is tagged as personal data."""
         ...
 
+    def drop_vectors(self, entity_type: EntityType, values: Collection[str]) -> int:
+        """Remove the embeddings of the normalised spellings ``values``, so
+        that no nearest-name lookup finds or holds them; returns how many were
+        asked for."""
+        ...
+
+    def stored(self) -> dict[str, str]:
+        """The :func:`term_key` of every entity type of the system that has a
+        store of aliases, empty or not, to the store's name for it."""
+        ...
+
+    def clear(self, key: str) -> int:
+        """Delete every row of the entity type whose :func:`term_key` is
+        ``key``, a person's decisions included, and the embeddings of their
+        spellings, and drop the ``pii`` keyword; returns how many rows went."""
+        ...
+
 
 def cosine(left: Sequence[float], right: Sequence[float]) -> float:
     dot = sum(a * b for a, b in zip(left, right, strict=False))
@@ -238,22 +294,26 @@ def cosine(left: Sequence[float], right: Sequence[float]) -> float:
 
 
 class MemoryAliasStore:
-    """An :class:`AliasStore` in process memory."""
+    """An :class:`AliasStore` in process memory, keyed by Term id as the
+    Hopsworks store's groups are."""
 
     def __init__(self) -> None:
         self.rows: dict[str, dict[AliasKey, AliasRow]] = {}
         self.pii: dict[str, bool] = {}
 
     def _type(self, entity_type: EntityType) -> dict[AliasKey, AliasRow]:
-        return self.rows.setdefault(entity_type.feature_group, {})
+        return self.rows.get(entity_type.term_id, {})
 
     def read(self, entity_type: EntityType) -> list[AliasRow]:
         return list(self._type(entity_type).values())
 
     def write(self, entity_type: EntityType, rows: Sequence[AliasRow]) -> int:
-        stored = self._type(entity_type)
+        stored = self.rows.setdefault(entity_type.term_id, {})
         for row in rows:
             stored[row.key] = row
+        personal = {row.normalized_value for row in rows if row.pii}
+        if personal:
+            self.drop_vectors(entity_type, personal)
         return len(rows)
 
     def delete(self, entity_type: EntityType, keys: Collection[AliasKey]) -> int:
@@ -261,6 +321,26 @@ class MemoryAliasStore:
         for key in keys:
             stored.pop(key, None)
         return len(keys)
+
+    def drop_vectors(self, entity_type: EntityType, values: Collection[str]) -> int:
+        stored = self._type(entity_type)
+        wanted = set(values)
+        for key, row in list(stored.items()):
+            if row.embedding and row.normalized_value in wanted:
+                stored[key] = replace(row, embedding=None)
+        return len(values)
+
+    def stored(self) -> dict[str, str]:
+        return {term_key(term_id): term_id for term_id in self.rows}
+
+    def clear(self, key: str) -> int:
+        term_id = self.stored().get(key)
+        if term_id is None:
+            return 0
+        removed = len(self.rows[term_id])
+        self.rows[term_id] = {}
+        self.pii[term_id] = False
+        return removed
 
     def by_normalised(self, entity_type: EntityType, value: str) -> list[AliasRow]:
         return self.by_normalised_in(entity_type, [value])
@@ -308,7 +388,7 @@ class MemoryAliasStore:
         return scored[:k]
 
     def mark_pii(self, entity_type: EntityType, personal: bool) -> None:
-        self.pii[entity_type.feature_group] = personal
+        self.pii[entity_type.term_id] = personal
 
 
 class WithoutPersonalData:

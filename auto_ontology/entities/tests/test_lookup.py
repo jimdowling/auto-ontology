@@ -16,6 +16,10 @@ from auto_ontology.entities.aliases import (
     EntityType,
     MemoryAliasStore,
     alias_feature_group,
+    is_alias_group_of,
+    term_key,
+    vector_feature_group,
+    vectors_of,
 )
 from auto_ontology.entities.engine import Alias, resolve_type
 from auto_ontology.entities.lookup import resolve
@@ -149,17 +153,63 @@ def test_split_into_another_entity_and_errors(store) -> None:
 
 
 def test_alias_feature_group_names() -> None:
-    assert alias_feature_group("Customer") == "customer_entity_alias"
-    assert alias_feature_group("3D Model") == "t_3d_model_entity_alias"
-    long = alias_feature_group("Customer " * 20)
-    assert len(long) == 63 and long.endswith("_entity_alias")
-
-
-def test_two_systems_name_their_alias_feature_groups_apart() -> None:
-    assert alias_feature_group("Customer", "sales") == "sales_customer_entity_alias"
-    assert alias_feature_group("Customer", "crm") != alias_feature_group(
-        "Customer", "sales"
+    key = term_key("term-1")
+    assert len(key) == 8
+    assert alias_feature_group(CUSTOMER) == f"customer_{key}_entity_alias"
+    assert vector_feature_group(CUSTOMER, "sales") == (
+        f"sales_customer_{key}_entity_vectors"
     )
-    long = alias_feature_group("Customer " * 20, "sales_ontology")
-    assert len(long) == 63
-    assert long.startswith("sales_ontology_") and long.endswith("_entity_alias")
+    assert alias_feature_group(EntityType("term-1", "3D Model")) == (
+        f"t_3d_model_{key}_entity_alias"
+    )
+    long = EntityType("term-1", "Customer " * 20)
+    for prefix in ("", "sales_ontology"):
+        aliases = alias_feature_group(long, prefix)
+        vectors = vector_feature_group(long, prefix)
+        assert len(vectors) == 63 and vectors.endswith(f"_{key}_entity_vectors")
+        assert aliases.removesuffix("_entity_alias") == vectors.removesuffix(
+            "_entity_vectors"
+        )
+        assert aliases.startswith(prefix)
+    with pytest.raises(ValueError, match="too long"):
+        alias_feature_group(CUSTOMER, "s" * 40)
+
+
+def test_terms_whose_names_normalise_alike_get_groups_of_their_own() -> None:
+    spaced = EntityType("term-a", "Cost Center")
+    hyphenated = EntityType("term-b", "Cost-Center")
+
+    assert alias_feature_group(spaced, "sales") != alias_feature_group(
+        hyphenated, "sales"
+    )
+    assert vector_feature_group(spaced, "sales") != vector_feature_group(
+        hyphenated, "sales"
+    )
+    assert is_alias_group_of(alias_feature_group(spaced, "sales"), spaced, "sales")
+    assert not is_alias_group_of(
+        alias_feature_group(spaced, "sales"), hyphenated, "sales"
+    )
+
+
+def test_two_systems_whose_stem_and_term_join_alike_keep_apart() -> None:
+    eu_customer = EntityType("term-a", "eu customer")
+    customer = EntityType("term-b", "customer")
+
+    sales = alias_feature_group(eu_customer, "sales")
+    sales_eu = alias_feature_group(customer, "sales_eu")
+
+    assert sales != sales_eu
+    assert sales.startswith("sales_eu_customer_")
+    assert not is_alias_group_of(sales, customer, "sales_eu")
+    assert not is_alias_group_of(sales_eu, eu_customer, "sales")
+
+
+def test_a_renamed_term_still_owns_the_group_named_after_its_old_name() -> None:
+    before = EntityType("term-1", "Client")
+    after = EntityType("term-1", "Customer")
+
+    old_name = alias_feature_group(before, "sales")
+
+    assert old_name != alias_feature_group(after, "sales")
+    assert is_alias_group_of(old_name, after, "sales")
+    assert vectors_of(old_name) == vector_feature_group(before, "sales")

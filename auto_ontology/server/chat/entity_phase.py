@@ -13,7 +13,9 @@ on a cancel, so a slow lookup holds no thread of the app.
 The entity types are the Terms with certified entity columns; each question
 reads them from the store. Rows of personal data are not looked at unless the
 asking member may read them, which the app decides
-(:func:`~auto_ontology.server.authz.may_read_values`) and passes in.
+(:func:`~auto_ontology.server.authz.may_read_values`) and passes in. A row is
+personal data when its column is tagged ``PII`` now, read from the store with
+the types (:mod:`auto_ontology.entities.personal`), or the row says so.
 
 Each entity found (:func:`~auto_ontology.entities.mentions.find_mentions`)
 gives the agent one value anchor per spelling, of the database the question
@@ -35,6 +37,11 @@ from typing import Any
 from auto_ontology.entities.aliases import AliasLookup, EntityType, readable
 from auto_ontology.entities.lookup import EntityAlias
 from auto_ontology.entities.mentions import EmbedMany, find_mentions
+from auto_ontology.entities.personal import (
+    CurrentPersonalData,
+    PersonalColumns,
+    personal_columns,
+)
 from auto_ontology.server.models import SourceEntityResolution, SourceEntitySpelling
 from auto_ontology.store.context import GraphContextError
 
@@ -79,11 +86,13 @@ class EntityPhase:
     """``open_store`` opens the alias feature groups on the first question
     that needs them, and is asked again after it failed. ``certified`` lists
     the certified entity columns as
-    :func:`~auto_ontology.dal.entity_columns.list_certified` does."""
+    :func:`~auto_ontology.dal.entity_columns.list_certified` does, and
+    ``personal`` reads which columns of some Terms are tagged ``PII`` now."""
 
     open_store: Callable[[], AliasLookup]
     certified: Callable[[], Sequence[dict[str, Any]]]
     embed: EmbedMany | None = None
+    personal: Callable[[Sequence[str]], PersonalColumns] = personal_columns
     _store: AliasLookup | None = field(default=None, init=False, repr=False)
 
     def run(
@@ -95,6 +104,11 @@ class EntityPhase:
         is bound to the caller: a programming error, never a skipped phase."""
         try:
             links = self.certified()
+            types = sorted(
+                {EntityType(link["term_id"], link["term_name"]) for link in links},
+                key=lambda kind: (kind.name, kind.term_id),
+            )
+            personal = self.personal([kind.term_id for kind in types])
         except GraphContextError:
             raise
         except Exception as error:
@@ -102,10 +116,6 @@ class EntityPhase:
             return Outcome(
                 skipped=_reason("the certified entity columns could not be read", error)
             )
-        types = sorted(
-            {EntityType(link["term_id"], link["term_name"]) for link in links},
-            key=lambda kind: (kind.name, kind.term_id),
-        )
         if not types:
             return Outcome()
         try:
@@ -114,7 +124,10 @@ class EntityPhase:
             found = find_mentions(
                 question,
                 types,
-                readable(self._store, personal=read_personal),
+                readable(
+                    CurrentPersonalData(self._store, personal),
+                    personal=read_personal,
+                ),
                 embed=self.embed,
             )
         except Exception as error:

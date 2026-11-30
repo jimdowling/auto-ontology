@@ -23,7 +23,7 @@ from fastapi.testclient import TestClient
 from auto_ontology.hopsworks import identity
 from auto_ontology.server import authz
 from auto_ontology.server.chat import router as chat
-from auto_ontology.server.chat import sources
+from auto_ontology.server.chat import sources, worker
 from auto_ontology.server.conversations import router as conversations
 from auto_ontology.server.models import AnswerSources, SourceModels
 
@@ -59,7 +59,16 @@ class Worker:
     def submit(self, *_args: Any, **_kwargs: Any) -> None:
         pass
 
+    #: What the worker read of the sources in its generation.
+    sources: dict[str, Any] = {
+        "type": worker.SOURCES_EVENT,
+        "entity_resolutions": [],
+        "entity_resolution_skipped": None,
+        "connections": {"pagila": "pagila_pg"},
+    }
+
     def events(self) -> Iterator[dict[str, Any]]:
+        yield self.sources
         yield {"type": "step", "phase": "start", "node": "react_sql_agent"}
         yield {"type": "sql", "node": "react_sql_agent", "sql": ANSWER_SQL}
         yield {
@@ -111,9 +120,6 @@ def client(monkeypatch: pytest.MonkeyPatch) -> TestClient:
     monkeypatch.setattr(identity.member_roles, "role", lambda _user: "editor")
     monkeypatch.setattr(chat, "semantic_layer_calculated", lambda: True)
     monkeypatch.setattr(chat, "get_pool", Pool)
-    monkeypatch.setattr(
-        sources, "data_sources_by_database", lambda: {"pagila": "pagila_pg"}
-    )
     monkeypatch.setattr(
         sources,
         "mounts",
@@ -253,13 +259,7 @@ class ResolvingWorker(Worker):
     def submit(self, *_args: Any, **kwargs: Any) -> None:
         ResolvingWorker.asked.append(kwargs)
 
-    def events(self) -> Iterator[dict[str, Any]]:
-        yield {
-            "type": "entity_resolution",
-            "entity_resolutions": [RESOLUTION],
-            "entity_resolution_skipped": None,
-        }
-        yield from super().events()
+    sources = {**Worker.sources, "entity_resolutions": [RESOLUTION]}
 
 
 def test_the_entities_resolved_before_the_agent_are_in_the_sources_only(
@@ -283,7 +283,7 @@ def test_the_entities_resolved_before_the_agent_are_in_the_sources_only(
     )
 
     events = _events(response.text)
-    assert "entity_resolution" not in {event["type"] for event in events}
+    assert worker.SOURCES_EVENT not in {event["type"] for event in events}
     [result] = [event for event in events if event["type"] == "result"]
     record = AnswerSources.model_validate(result["sources"])
     assert [r.model_dump(mode="json") for r in record.entity_resolutions] == [

@@ -32,6 +32,11 @@ from auto_ontology.store.testing import AppGraph
 _RONDB = "reads or writes RonDB only"
 _NO_STORE = "touches no store: identity, project members, or a job start"
 _POST_READS = "a POST that only reads the graph"
+_ALIAS_DECISION = (
+    "checks the edit on the accepted generation, then holds the writer lease "
+    "while it rewrites alias rows in Hopsworks feature groups, which the "
+    "resolve job rewrites under the same lease"
+)
 EXCEPTIONS: dict[str, str] = {
     "GET /api/analytics": _RONDB,
     "GET /api/chat/watch": "the chat runs this process holds",
@@ -83,12 +88,8 @@ EXCEPTIONS: dict[str, str] = {
         "connects to the source before its write, so that the lease is not "
         "held while a source that does not answer is waited for"
     ),
-    "POST /api/terms/{}/entities/merge": (
-        _POST_READS + "; the aliases it writes are Hopsworks feature groups"
-    ),
-    "POST /api/terms/{}/entities/{}/split": (
-        _POST_READS + "; the aliases it writes are Hopsworks feature groups"
-    ),
+    "POST /api/terms/{}/entities/merge": _ALIAS_DECISION,
+    "POST /api/terms/{}/entities/{}/split": _ALIAS_DECISION,
     "POST /api/semantic-compilation/reset": _NO_STORE,
     "POST /api/semantic-compilation/trigger": _NO_STORE,
     "GET /api/health": "probes the stores itself, unauthenticated",

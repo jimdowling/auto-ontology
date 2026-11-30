@@ -72,9 +72,11 @@ _TAG_ERROR = "error"
 # Inbound message tags (parent → worker).
 _MSG_ASK = "ask"
 
-#: The event carrying the first phase's part of the answer's sources: the
+#: The event carrying what the worker knows of the answer's sources, read in
+#: its own generation: the first phase's fields of the record and
+#: ``connections``, the data source each database is read through. The
 #: router keeps it for the sources record and streams it to nobody.
-ENTITY_RESOLUTION_EVENT = "entity_resolution"
+SOURCES_EVENT = "worker_sources"
 
 # How often events() polls the outbound queue. Doubles as the heartbeat
 # cadence the router uses to write SSE comments.
@@ -195,6 +197,7 @@ def _serve(
         from auto_ontology.server.chat.entity_phase import (
             configured as configured_entity_phase,
         )
+        from auto_ontology.server.chat.sources import data_sources_by_database
 
         # Eagerly build the heavyweights so they're hot before the first ask.
         data_retriever = get_data_objects_retriever()
@@ -281,9 +284,17 @@ def _serve(
                     else None
                 ),
             )
+            connections = data_sources_by_database()
             refused()
             out_q.put(
-                (_TAG_EVENT, {"type": ENTITY_RESOLUTION_EVENT, **resolved.record()})
+                (
+                    _TAG_EVENT,
+                    {
+                        "type": SOURCES_EVENT,
+                        **resolved.record(),
+                        "connections": connections,
+                    },
+                )
             )
 
             agent_payload = {

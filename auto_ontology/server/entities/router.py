@@ -10,11 +10,19 @@ and merging and splitting entities, need what editing the Term needs
 (:func:`~auto_ontology.server.owners.enforce_edit_of`), and are recorded as
 the caller's decision. An id no Term, column, entity or spelling has answers
 404 before anything is written.
+
+Merging and splitting rewrite alias rows, which the resolve job rewrites too:
+they bind themselves (``manual`` in ``route_graph.json``) and, after the edit
+check on the accepted generation, hold the writer lease while they read and
+write the rows, so a resolve run in progress refuses them (423) and none
+starts until they end.
 """
 
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterator
+from contextlib import contextmanager
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, Field
@@ -23,7 +31,7 @@ from auto_ontology.dal import entity_columns as links
 from auto_ontology.dal import schema as s
 from auto_ontology.dal.datasources import fetch_parent_table_id_for_column
 from auto_ontology.entities.aliases import AliasStore, EntityType
-from auto_ontology.entities.errors import CertifiedForAnotherTerm
+from auto_ontology.entities.errors import AliasesUnavailable, CertifiedForAnotherTerm
 from auto_ontology.server import graph_binding
 from auto_ontology.server.authz import current_caller
 from auto_ontology.server.entities import service
@@ -98,10 +106,23 @@ def _column(column_id: str) -> None:
 def _store() -> AliasStore:
     try:
         return service.alias_store()
-    except service.AliasesUnavailable as error:
+    except AliasesUnavailable as error:
         logger.warning("Cannot open the entity aliases: %s", error)
         raise HTTPException(
             status_code=503, detail="The entity aliases cannot be opened"
+        ) from error
+
+
+@contextmanager
+def _aliases_answering() -> Iterator[None]:
+    """Answer 503 when Hopsworks fails a read of the alias feature groups,
+    which is never an empty result."""
+    try:
+        yield
+    except AliasesUnavailable as error:
+        logger.warning("Cannot read the entity aliases: %s", error)
+        raise HTTPException(
+            status_code=503, detail="The entity aliases cannot be read"
         ) from error
 
 
@@ -236,14 +257,16 @@ def list_entities(
     and when. ``total`` counts the Term's entities.
 
     A spelling the caller may not read is left out and counted in
-    ``withheld``: one from a column tagged ``PII``, and every spelling for a
-    reader. ``name`` is then null too. 404 when no Term has the id; 503 when
-    the alias feature groups cannot be opened.
+    ``withheld``: one from a column tagged ``PII`` now, and every spelling
+    for a reader. ``name`` is then null too. 404 when no Term has the id; 503
+    when the alias feature groups cannot be opened or read.
     """
     kind = _entity_type(term_id)
-    return service.entities_page(
-        _store(), kind, current_caller(request), skip=skip, limit=limit
-    )
+    store = _store()
+    with _aliases_answering():
+        return service.entities_page(
+            store, kind, current_caller(request), skip=skip, limit=limit
+        )
 
 
 @router.post("/terms/{term_id}/entities/merge", response_model=EntityResponse)
@@ -252,24 +275,30 @@ def merge_entities(request: Request, term_id: str, body: EntityMerge) -> dict:
 
     Every spelling of them is pinned to ``into``: no later resolution run
     moves it. Returns the joined entity as the caller may see it. 404 when no
-    Term or entity has an id; 422 when nothing is left to join.
+    Term or entity has an id; 422 when nothing is left to join; 423 while a
+    pipeline job, the resolve job among them, holds the ontology; 503 when
+    the alias feature groups cannot be opened or read.
     """
-    kind = _editable(request, term_id)
     others = sorted({other for other in body.others if other != body.into})
+    with graph_binding.reading(request):
+        _editable(request, term_id)
     if not others:
         raise HTTPException(status_code=422, detail="No other entity to merge")
-    store = _store()
-    try:
-        merged = service.merge(
-            store,
-            kind,
-            body.into,
-            others,
-            caller=current_caller(request),
-            name=body.name,
-        )
-    except LookupError as error:
-        raise HTTPException(status_code=404, detail="Entity not found") from error
+    with graph_binding.writing(request):
+        kind = _editable(request, term_id)
+        store = _store()
+        try:
+            with _aliases_answering():
+                merged = service.merge(
+                    store,
+                    kind,
+                    body.into,
+                    others,
+                    caller=current_caller(request),
+                    name=body.name,
+                )
+        except LookupError as error:
+            raise HTTPException(status_code=404, detail="Entity not found") from error
     return {"data": merged}
 
 
@@ -285,23 +314,28 @@ def split_spelling(
     The spelling is pinned there: no later resolution run moves it back.
     Returns the entity it moved into as the caller may see it. 404 when no
     Term or entity has an id, or the entity has no such spelling the caller
-    may read.
+    may read; 423 while a pipeline job, the resolve job among them, holds the
+    ontology; 503 when the alias feature groups cannot be opened or read.
     """
-    kind = _editable(request, term_id)
-    store = _store()
+    with graph_binding.reading(request):
+        _editable(request, term_id)
     key = (body.source, body.source_version, body.column_name, body.raw_value)
-    try:
-        moved = service.split(
-            store,
-            kind,
-            entity_id,
-            key,
-            caller=current_caller(request),
-            into=body.into,
-            name=body.name,
-        )
-    except LookupError as error:
-        raise HTTPException(
-            status_code=404, detail="Entity or spelling not found"
-        ) from error
+    with graph_binding.writing(request):
+        kind = _editable(request, term_id)
+        store = _store()
+        try:
+            with _aliases_answering():
+                moved = service.split(
+                    store,
+                    kind,
+                    entity_id,
+                    key,
+                    caller=current_caller(request),
+                    into=body.into,
+                    name=body.name,
+                )
+        except LookupError as error:
+            raise HTTPException(
+                status_code=404, detail="Entity or spelling not found"
+            ) from error
     return {"data": moved}

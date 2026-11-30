@@ -14,8 +14,7 @@ from typing import Any, Iterator
 
 import pytest
 
-from auto_ontology.server.chat import router, sources
-from auto_ontology.store.context import GraphNotBoundError
+from auto_ontology.server.chat import router, sources, worker
 from auto_ontology.server.models import (
     AnswerSources,
     SourceModels,
@@ -23,8 +22,6 @@ from auto_ontology.server.models import (
 )
 
 ASKED = datetime(2026, 11, 29, 10, 0, 0, tzinfo=UTC)
-#: Before the pump's fixture replaces it.
-ORIGINAL_DATA_SOURCES = sources.data_sources_by_database
 ANSWERED = datetime(2026, 11, 29, 10, 0, 14, tzinfo=UTC)
 
 ANSWER_SQL = (
@@ -329,9 +326,6 @@ def persisted_fixture(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
     monkeypatch.setattr(router, "_build_charts_event", lambda *_args: None)
     monkeypatch.setattr(router, "_release", lambda _slot: None)
     monkeypatch.setattr(
-        sources, "data_sources_by_database", lambda: {"pagila": "pagila_pg"}
-    )
-    monkeypatch.setattr(
         sources, "mounts", Mounts({("public", "rental"): ("rental", 2)})
     )
     monkeypatch.setattr(
@@ -340,7 +334,13 @@ def persisted_fixture(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
     return calls
 
 
-def _pump(events: list[dict[str, Any]] | Exception) -> router._Slot:
+def _pump(
+    events: list[dict[str, Any]] | Exception,
+    connections: dict[str, str] | None = None,
+) -> router._Slot:
+    """``events`` through the pump, after the worker's sources event with
+    ``connections`` (``pagila`` read through ``pagila_pg`` by default)."""
+
     class Worker:
         # The record names the worker's generation.
         generation = "checkpoint-x"
@@ -348,7 +348,15 @@ def _pump(events: list[dict[str, Any]] | Exception) -> router._Slot:
         def events(self) -> Iterator[dict[str, Any]]:
             if isinstance(events, Exception):
                 raise events
-            return iter(events)
+            yield {
+                "type": worker.SOURCES_EVENT,
+                "entity_resolutions": [],
+                "entity_resolution_skipped": None,
+                "connections": {"pagila": "pagila_pg"}
+                if connections is None
+                else connections,
+            }
+            yield from events
 
     slot = router._Slot(
         key="alice:conv",
@@ -444,19 +452,27 @@ def test_a_record_that_cannot_be_built_does_not_cost_the_answer(
     assert persisted[0]["sources"] is None
 
 
-def test_a_record_whose_read_meets_no_graph_ends_the_run_without_its_answer(
+def test_the_record_names_the_data_sources_of_the_workers_generation(
     persisted: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def unbound() -> list[dict[str, Any]]:
-        raise GraphNotBoundError("no graph is bound here")
+    # By the time the answer is in, the app serves a generation in which the
+    # database is read through another data source.
+    monkeypatch.setattr(
+        sources, "data_sources_by_database", lambda: {"pagila": "pagila_after"}
+    )
 
-    monkeypatch.setattr(sources, "data_sources_by_database", ORIGINAL_DATA_SOURCES)
-    monkeypatch.setattr("auto_ontology.dal.connections.list_connections", unbound)
-    slot = _pump([{"type": "result", "answer": {"response": "Mary"}, "sql_runs": []}])
+    slot = _pump(
+        [
+            {
+                "type": "result",
+                "answer": {"response": "Mary"},
+                "sql_runs": [_run(ANSWER_SQL, answer=True)],
+            }
+        ],
+        connections={"pagila": "pagila_before"},
+    )
 
-    [error] = slot.buffer
-    assert error == {
-        "type": "error",
-        "message": "Agent stream failed: no graph is bound here",
-    }
-    assert persisted[0]["response"] == error["message"]
+    [result] = [event for event in slot.buffer if event["type"] == "result"]
+    [statement] = AnswerSources.model_validate(result["sources"]).statements
+    assert statement.connection == "pagila_before"
+    assert persisted[0]["sources"] == result["sources"]

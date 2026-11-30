@@ -14,9 +14,14 @@ gone are removed; a row a person decided is never written over or removed.
 
 A column tagged ``PII`` is resolved only while the ``entity_resolution_pii``
 switch is on; its values are then never embedded or shown to the model, and
-the alias feature group carries the ``pii`` keyword. The model sees a value
-with up to three other text columns of one source row holding it, never a
-column tagged ``PII``.
+the alias feature group carries the ``pii`` keyword. A row the run does not
+resolve, a person's included, takes its column's tag as it is now, and a
+spelling that became personal data loses the embedding of its form, removed
+row or not. The model sees a value with up to three other text columns of one
+source row holding it, never a column tagged ``PII``.
+
+A Term that has an alias store and no certified column any more (its last
+one rejected) has its store emptied, a person's decisions included.
 
 Runs at the end of the compile job, after the semantic publication, in
 compile's run (:func:`run_after_compile`), and as the ``<slug>-resolve`` job
@@ -32,7 +37,7 @@ import logging
 import re
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
@@ -43,6 +48,7 @@ from auto_ontology.entities.aliases import (
     ColumnRef,
     EntityType,
     source_name,
+    term_key,
 )
 from auto_ontology.entities.engine import (
     Adjudicate,
@@ -52,6 +58,7 @@ from auto_ontology.entities.engine import (
     resolve_type,
 )
 from auto_ontology.entities.pairs import METHOD_PERSON
+from auto_ontology.entities.personal import personal_columns
 from auto_ontology.jobs.runtime import pipeline
 
 if TYPE_CHECKING:
@@ -244,9 +251,10 @@ class Resolver:
     now: Callable[[], datetime] = lambda: datetime.now(UTC)
 
     def run(self, only: str | None = None) -> tuple[list[Report], int]:
-        """Resolve every type, or only Term ``only``; returns the reports and
-        how many types failed. A type that fails is logged and the others go
-        on."""
+        """Resolve every type, or only Term ``only``, then empty the alias
+        stores of the Terms that have one and no certified column any more
+        (:meth:`prune`); returns the reports and how many types failed. A
+        type that fails is logged and the others go on."""
         from auto_ontology.dal.entity_columns import list_certified
         from auto_ontology.dal.pii import pii_tagged_column_ids
         from auto_ontology.jobs.embed import database_names
@@ -256,29 +264,69 @@ class Resolver:
             for link in list_certified()
             if only is None or link["term_name"] == only
         ]
-        if not links:
-            logger.info("No certified entity columns%s", f" of {only}" if only else "")
-            return [], 0
-        personal = pii_tagged_column_ids([link["column_id"] for link in links])
-        databases = set(database_names())
-        by_type: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
-        for link in links:
-            by_type[(link["term_id"], link["term_name"])].append(link)
         reports: list[Report] = []
         failed = 0
-        for (term_id, term_name), group in sorted(
-            by_type.items(), key=lambda i: i[0][1]
-        ):
-            try:
-                reports.append(
-                    self.resolve(
-                        EntityType(term_id, term_name), group, personal, databases
+        if links:
+            personal = pii_tagged_column_ids([link["column_id"] for link in links])
+            databases = set(database_names())
+            by_type: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+            for link in links:
+                by_type[(link["term_id"], link["term_name"])].append(link)
+            for (term_id, term_name), group in sorted(
+                by_type.items(), key=lambda i: i[0][1]
+            ):
+                try:
+                    reports.append(
+                        self.resolve(
+                            EntityType(term_id, term_name), group, personal, databases
+                        )
                     )
-                )
+                except Exception:
+                    failed += 1
+                    logger.exception("Could not resolve the %s entities", term_name)
+        else:
+            logger.info("No certified entity columns%s", f" of {only}" if only else "")
+        return reports, failed + self.prune({link["term_id"] for link in links}, only)
+
+    def prune(self, certified: set[str], only: str | None = None) -> int:
+        """Empty the alias store of every Term of the system, or of the Terms
+        named ``only``, that has one and is none of the ``certified`` Term
+        ids: its rows, a person's decisions included, since no column of it
+        is certified any more, and the embeddings of their spellings. A
+        deleted Term's store goes the same way. Returns how many stores could
+        not be emptied, each logged."""
+        keep = {term_key(term_id) for term_id in certified}
+        try:
+            stored = self.store.stored()
+            if only is not None:
+                from auto_ontology.dal.terms import fetch_all_terms
+
+                named = {
+                    term_key(term["id"])
+                    for term in fetch_all_terms(search=only)
+                    if term["name"] == only
+                }
+                stored = {key: name for key, name in stored.items() if key in named}
+        except Exception:
+            logger.exception("Could not list the alias stores to prune")
+            return 1
+        failed = 0
+        for key, name in sorted(stored.items()):
+            if key in keep:
+                continue
+            try:
+                removed = self.store.clear(key)
             except Exception:
                 failed += 1
-                logger.exception("Could not resolve the %s entities", term_name)
-        return reports, failed
+                logger.exception("Could not empty the alias store %s", name)
+                continue
+            if removed:
+                logger.info(
+                    "Removed the %d aliases in %s: no column of its Term is certified",
+                    removed,
+                    name,
+                )
+        return failed
 
     def _ref(self, link: Mapping[str, Any]) -> ColumnRef:
         database, schema, table = (
@@ -383,12 +431,30 @@ class Resolver:
                 or (row.location[:4] not in linked and row.database_name in databases)
             )
         ]
-        written = self.store.write(entity_type, resolution.changed)
-        deleted = self.store.delete(entity_type, stale) if stale else 0
         gone = set(stale)
-        holds_pii = any(row.pii for row in resolution.rows) or any(
-            row.pii for row in previous if row.key not in gone
-        )
+        # A row this run did not resolve, a person's among them, takes its
+        # column's tag as it is now.
+        columns = personal_columns([entity_type.term_id])
+        retagged = [
+            replace(row, pii=now, embedding=None)
+            for row in previous
+            if row.key not in current
+            and row.key not in gone
+            and (now := columns.tagged_now(row)) is not None
+            and now != row.pii
+        ]
+        written = self.store.write(entity_type, [*resolution.changed, *retagged])
+        deleted = self.store.delete(entity_type, stale) if stale else 0
+        # Removed or not, a spelling that became personal data loses the
+        # embedding of its form.
+        became_personal = {
+            row.normalized_value for row in previous if not row.pii and columns(row)
+        }
+        if became_personal:
+            self.store.drop_vectors(entity_type, became_personal)
+        kept = {row.key: row for row in previous if row.key not in gone}
+        kept.update((row.key, row) for row in [*resolution.rows, *retagged])
+        holds_pii = any(row.pii for row in kept.values())
         if written or deleted or holds_pii:
             self.store.mark_pii(entity_type, holds_pii)
         report = resolution.report

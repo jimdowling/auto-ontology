@@ -209,7 +209,7 @@ def test_the_model_sees_other_columns_of_a_row_never_personal_data(world) -> Non
         clients["Jonathan Smithers"].pii
         and clients["Jonathan Smithers"].embedding is None
     )
-    assert resolver.store.pii[world["client"].feature_group] is True
+    assert resolver.store.pii[world["client"].term_id] is True
 
 
 def test_personal_data_is_left_alone_while_switched_off(world) -> None:
@@ -223,7 +223,7 @@ def test_personal_data_is_left_alone_while_switched_off(world) -> None:
         world["customer"].name,
     ]
     assert resolver.store.read(world["client"]) == []
-    assert world["client"].feature_group not in resolver.store.pii
+    assert world["client"].term_id not in resolver.store.pii
 
 
 def test_a_rerun_rewrites_nothing_and_removes_what_is_gone(world) -> None:
@@ -315,6 +315,105 @@ def test_an_uncertified_column_loses_its_computed_rows(world) -> None:
 
     assert "Fabricam Inc" not in _by_raw(store, world["customer"])
     assert "Fabrikam Inc" in _by_raw(store, world["customer"])
+
+
+def _tag_pii(column_id: str) -> None:
+    from auto_ontology.dal.tags import (
+        PII_TAG_NAME,
+        TARGET_COLUMN,
+        attach_tag,
+        get_or_create_tag,
+    )
+
+    tag = get_or_create_tag(name=PII_TAG_NAME)
+    attach_tag(tag_id=tag["id"], kind=TARGET_COLUMN, item_id=column_id)
+
+
+def test_a_column_tagged_after_resolution_loses_its_vectors_pinned_rows_included(
+    world,
+) -> None:
+    from auto_ontology.entities import decisions
+    from auto_ontology.entities.aliases import vector_feature_group
+    from auto_ontology.hopsworks.entity_aliases import HopsworksAliasStore
+    from auto_ontology.hopsworks.tests.alias_fakes import Feature, FeatureStore, Marks
+
+    fs = FeatureStore()
+    store = HopsworksAliasStore(
+        fs,
+        prefix="sales",
+        dimension=64,
+        feature=Feature,
+        embedding_index=lambda name, dimension: (name, dimension),
+        marks=Marks(),
+    )
+    customer = world["customer"]
+    _resolver(world, store=store).run(customer.name)
+    rows = _by_raw(store, customer)
+    forms = {
+        row.normalized_value for row in rows.values() if row.table_name == "accounts"
+    }
+    vectors = fs.groups[(vector_feature_group(customer, "sales"), 1)]
+    assert forms <= set(vectors.frame["normalized_value"])
+    apple = rows["Apple Inc"]
+    decisions.split(store, customer, apple.canonical_id, apple.key, by="ada")
+
+    _tag_pii(world["catalog"].columns["accounts.name"])
+    _resolver(world, store=store).run(customer.name)
+
+    after = _by_raw(store, customer)
+    assert not forms & set(vectors.frame["normalized_value"])
+    # The person's row stays, as personal data now; the computed ones go.
+    assert (after["Apple Inc"].method, after["Apple Inc"].pii) == ("person", True)
+    assert {"IBM", "I.B.M.", "Fabrikam Inc", "Tailspin Toys"}.isdisjoint(after)
+    assert not any(row.pii for raw, row in after.items() if raw != "Apple Inc")
+
+
+def test_a_term_whose_last_certified_column_is_rejected_loses_its_aliases(
+    world,
+) -> None:
+    from auto_ontology.dal import entity_columns as ec
+    from auto_ontology.entities import decisions
+
+    store = MemoryAliasStore()
+    catalog, customer = world["catalog"], world["customer"]
+    _resolver(world, store=store, allow_pii=True).run()
+    rows = _by_raw(store, customer)
+    decisions.merge(
+        store,
+        customer,
+        rows["Apple Inc"].canonical_id,
+        [rows["Apple Hospitality"].canonical_id],
+        by="ada",
+    )
+    for column in ("accounts.name", "customers.company"):
+        ec.reject(catalog.columns[column], catalog.terms["Customer"], by="ada")
+
+    reports, failed = _resolver(world, store=store, allow_pii=True).run()
+
+    assert failed == 0
+    # Client still has a certified column and keeps its aliases.
+    assert [report.entity_type for report in reports] == [world["client"].name]
+    assert store.read(customer) == []
+    assert store.pii[customer.term_id] is False
+    assert store.read(world["client"])
+
+
+def test_aliases_go_when_no_column_of_any_term_is_certified(world) -> None:
+    from auto_ontology.dal import entity_columns as ec
+
+    store = MemoryAliasStore()
+    catalog, customer = world["catalog"], world["customer"]
+    _resolver(world, store=store).run(customer.name)
+    for column in ("accounts.name", "customers.company"):
+        ec.reject(catalog.columns[column], catalog.terms["Customer"], by="ada")
+    ec.reject(
+        catalog.columns["accounts.contact_name"], catalog.terms["Client"], by="ada"
+    )
+
+    reports, failed = _resolver(world, store=store).run(customer.name)
+
+    assert (reports, failed) == ([], 0)
+    assert store.read(customer) == []
 
 
 def test_a_type_that_fails_does_not_stop_the_others(world) -> None:

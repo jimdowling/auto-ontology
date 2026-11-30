@@ -81,8 +81,8 @@ def own_tables(config: OntologyConfig, table_prefix: str) -> str:
     """A pattern for the tables the system keeps in the project's online
     database: the app's, under ``table_prefix``, and the online tables of its
     vector feature groups, ``<name>_<version>``, and of the entity alias and
-    vector feature groups, ``<stem>_<term>_entity_alias_<version>`` and
-    ``<stem>_<term>_entity_vectors_<version>``, any system's.
+    vector feature groups, ``<stem>_<term>_<key>_entity_alias_<version>`` and
+    ``<stem>_<term>_<key>_entity_vectors_<version>``, any system's.
 
     A source over that database ingests them as data otherwise, as the
     example's ``^sales_`` did with ``sales_ontology_semantic_1``.

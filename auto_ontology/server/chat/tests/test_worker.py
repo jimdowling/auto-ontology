@@ -196,9 +196,10 @@ def test_the_entities_the_question_names_reach_the_agent_and_the_record(
     assert (
         worker_module._TAG_EVENT,
         {
-            "type": worker_module.ENTITY_RESOLUTION_EVENT,
+            "type": worker_module.SOURCES_EVENT,
             "entity_resolutions": [{"mention": "IBM"}],
             "entity_resolution_skipped": None,
+            "connections": {},
         },
     ) in out_q.puts
 
@@ -236,6 +237,38 @@ def test_a_pinned_worker_reads_its_generation_after_a_newer_one_is_served(
     assert payload["acronyms"] == [
         {"name": "ARR", "description": "annual recurring revenue"}
     ]
+
+
+def test_the_worker_names_the_data_sources_of_its_own_generation(
+    monkeypatch: MonkeyPatch, app_graph: AppGraph
+) -> None:
+    from auto_ontology.dal import connections
+
+    with app_graph.seed("first"):
+        connections.insert_connection(
+            connection={"data_source": "pagila_before"}, database_name="pagila"
+        )
+    out_q = _FakeQueue()
+    with app_graph.service.reading() as first:
+        # The source moves to another data source while the question runs.
+        with app_graph.seed("second"):
+            connections.insert_connection(
+                connection={"data_source": "pagila_after"}, database_name="pagila"
+            )
+        _run_loop(
+            monkeypatch,
+            connector_batches=[["boot-connector"]],
+            pinned=worker_module.Pinned(str(first.path), first.head.id),
+            out_q=out_q,
+        )
+
+    [sources] = [
+        value
+        for tag, value in out_q.puts
+        if tag == worker_module._TAG_EVENT
+        and value["type"] == worker_module.SOURCES_EVENT
+    ]
+    assert sources["connections"] == {"pagila": "pagila_before"}
 
 
 class _Refusing:
@@ -302,6 +335,29 @@ def test_a_refusal_swallowed_in_a_question_fails_it_instead_of_answering(
         worker_module._TAG_DONE,
     ]
     assert "refused 1 call(s) with no graph bound" in out_q.puts[2][1]
+
+
+def test_a_question_whose_sources_meet_no_graph_fails_instead_of_answering(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    def unbound() -> list[dict[str, Any]]:
+        raise GraphNotBoundError("no graph is bound here")
+
+    monkeypatch.setattr("auto_ontology.dal.connections.list_connections", unbound)
+    out_q = _FakeQueue()
+
+    payload = _run_loop(
+        monkeypatch, connector_batches=[["boot-connector"]], out_q=out_q
+    )
+
+    assert payload == {}
+    tags = [put[0] for put in out_q.puts]
+    assert tags == [
+        worker_module._TAG_READY,
+        worker_module._TAG_ERROR,
+        worker_module._TAG_DONE,
+    ]
+    assert out_q.puts[1][1] == "no graph is bound here"
 
 
 def test_acronyms_are_not_taken_as_none_when_no_graph_is_bound(

@@ -25,9 +25,11 @@ from auto_ontology.entities.tests import catalog as seeded
 from auto_ontology.entities.tests.fakes import alias_row
 from auto_ontology.hopsworks import identity
 from auto_ontology.hopsworks import jobs as hopsworks_jobs
-from auto_ontology.server import authz
+from auto_ontology.server import authz, graph_binding
 from auto_ontology.server.entities import router as entities
 from auto_ontology.server.entities import service
+from auto_ontology.store import lease
+from auto_ontology.store.testing import AppGraph
 
 KEY = "app-secret"
 OWNER, SCIENTIST, OBSERVER = "owner", "scientist", "observer"
@@ -481,3 +483,194 @@ def test_entities_answer_503_when_the_aliases_cannot_be_opened(
 
     assert response.status_code == 503
     assert "no Hopsworks login" not in response.json()["detail"]
+
+
+def _tag_pii(column_id: str) -> None:
+    from auto_ontology.dal.tags import (
+        PII_TAG_NAME,
+        TARGET_COLUMN,
+        attach_tag,
+        get_or_create_tag,
+    )
+
+    tag = get_or_create_tag(name=PII_TAG_NAME)
+    attach_tag(tag_id=tag["id"], kind=TARGET_COLUMN, item_id=column_id)
+
+
+def test_a_column_tagged_after_resolution_is_withheld_at_once(
+    client: TestClient,
+    catalog: seeded.Catalog,
+    customer: EntityType,
+    aliases: MemoryAliasStore,
+) -> None:
+    from auto_ontology.dal import entity_columns as ec
+
+    term = catalog.terms["Customer"]
+    name = catalog.columns["accounts.name"]
+    ec.certify(name, term, by="ada")
+    path = f"/api/terms/{term}/entities"
+    shown = client.get(path, headers=_signed(OWNER)).json()
+    assert "Apple Inc" in json.dumps(shown)
+
+    # The rows still say the column is not personal data: no resolve ran.
+    _tag_pii(name)
+    page = client.get(path, headers=_signed(OWNER)).json()
+
+    entities = {entity["id"]: entity for entity in page["data"]}
+    assert (entities["e-apple"]["name"], entities["e-apple"]["withheld"]) == (None, 1)
+    assert [s["raw_value"] for s in entities["e-ibm"]["spellings"]] == [
+        "International Business Machines Corp."
+    ]
+    for value in ("Apple Inc", '"IBM"'):
+        assert value not in json.dumps(page)
+    split = _post(
+        client,
+        f"{path}/e-apple/split",
+        OWNER,
+        {
+            "source": f"{catalog.database('crm')}.public.accounts",
+            "source_version": 0,
+            "column_name": "name",
+            "raw_value": "Apple Inc",
+        },
+    )
+    assert split.status_code == 404
+    # A person's decision writes the rows back as personal data.
+    merged = _post(
+        client, f"{path}/merge", SCIENTIST, {"into": "e-ibm", "others": ["e-apple"]}
+    )
+    assert merged.status_code == 200, merged.text
+    assert {
+        row.raw_value
+        for row in aliases.read(customer)
+        if row.pii and row.method == "person"
+    } == {"IBM", "Apple Inc"}
+
+
+def test_entities_answer_503_when_hopsworks_fails_a_read(
+    client: TestClient,
+    catalog: seeded.Catalog,
+    customer: EntityType,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from auto_ontology.hopsworks.entity_aliases import HopsworksAliasStore
+    from auto_ontology.hopsworks.tests.alias_fakes import (
+        ClientError,
+        Feature,
+        FeatureStore,
+        Marks,
+    )
+
+    fs = FeatureStore()
+    store = HopsworksAliasStore(
+        fs,
+        prefix="sales",
+        dimension=64,
+        feature=Feature,
+        embedding_index=lambda name, dimension: (name, dimension),
+        marks=Marks(),
+    )
+    monkeypatch.setattr(service, "alias_store", lambda: store)
+    term = catalog.terms["Customer"]
+    assert (
+        client.get(f"/api/terms/{term}/entities", headers=_signed(OWNER)).json()["data"]
+        == []
+    )
+
+    fs.failure = fs.listing_failure = ClientError(503)
+
+    for response in (
+        client.get(f"/api/terms/{term}/entities", headers=_signed(OWNER)),
+        _post(
+            client,
+            f"/api/terms/{term}/entities/merge",
+            OWNER,
+            {"into": "e-ibm", "others": ["e-apple"]},
+        ),
+    ):
+        assert response.status_code == 503, response.text
+        assert "HTTP 503" not in response.json()["detail"]
+
+
+# ---------------------------------------------------------------------------
+# Merge and split hold the writer lease
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def served(
+    app_graph: AppGraph, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[tuple[TestClient, seeded.Catalog, MemoryAliasStore]]:
+    """The routes as the app serves them: from ``app_graph``'s accepted
+    generation, which holds the catalog, through the route table's
+    bindings."""
+    monkeypatch.setenv(identity.KEY_ENV, KEY)
+    monkeypatch.delenv("ONTOLOGY_DEV_USER", raising=False)
+    roles = {OWNER: "admin", SCIENTIST: "editor", OBSERVER: "reader"}
+    monkeypatch.setattr(identity.member_roles, "role", roles.get)
+    with app_graph.seed():
+        found = seeded.seed()
+    kind = EntityType(found.terms["Customer"], found.term_name("Customer"))
+    crm = found.database("crm")
+    store = MemoryAliasStore()
+    store.write(
+        kind,
+        [
+            alias_row("IBM", "e-ibm", "IBM", database=crm),
+            alias_row("Apple Inc", "e-apple", "Apple Inc", database=crm),
+        ],
+    )
+    monkeypatch.setattr(service, "alias_store", lambda: store)
+    app = FastAPI(
+        dependencies=[
+            Depends(authz.authorize),
+            Depends(graph_binding.bind_graph, scope="function"),
+        ]
+    )
+    app.add_middleware(authz.IdentityMiddleware)
+    graph_binding.register_handlers(app)
+    graph_binding.install(
+        app, app_graph.service, lease_name=app_graph.lease_name, holder="app"
+    )
+    app.include_router(entities.router, prefix="/api")
+    with TestClient(app) as served_client:
+        yield served_client, found, store
+    seeded.drop(found)
+
+
+def test_merge_and_split_wait_for_no_resolve_run_and_check_the_edit_first(
+    served: tuple[TestClient, seeded.Catalog, MemoryAliasStore],
+    app_graph: AppGraph,
+) -> None:
+    client, found, store = served
+    term = found.terms["Customer"]
+    merge = (
+        f"/api/terms/{term}/entities/merge",
+        {"into": "e-ibm", "others": ["e-apple"]},
+    )
+    split = (
+        f"/api/terms/{term}/entities/e-apple/split",
+        {
+            "source": f"{found.database('crm')}.public.accounts",
+            "source_version": 0,
+            "column_name": "name",
+            "raw_value": "Apple Inc",
+        },
+    )
+
+    with lease.held(app_graph.lease_name, "resolve#7@job", poll_seconds=0.05):
+        for path, body in (merge, split):
+            refused = _post(client, path, SCIENTIST, body)
+            assert refused.status_code == 423, refused.text
+            assert refused.json()["holder"] == "resolve#7@job"
+            assert _post(client, path, OBSERVER, body).status_code == 403
+        # Reading is never refused.
+        listed = client.get(f"/api/terms/{term}/entities", headers=_signed(OWNER))
+        assert listed.status_code == 200
+    rows = [row for stored in store.rows.values() for row in stored.values()]
+    assert all(row.method != "person" for row in rows)
+
+    merged = _post(client, merge[0], SCIENTIST, merge[1])
+    assert merged.status_code == 200, merged.text
+    rows = [row for stored in store.rows.values() for row in stored.values()]
+    assert {row.method for row in rows} == {"person"}

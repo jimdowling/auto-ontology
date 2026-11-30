@@ -6,24 +6,36 @@
 
 from __future__ import annotations
 
-import re
-import sqlite3
 from datetime import UTC, datetime
 from typing import Any
 
-import pandas as pd
 import pytest
 
-from auto_ontology.entities.aliases import AliasRow, EntityType
+from auto_ontology.entities.aliases import (
+    AliasRow,
+    EntityType,
+    alias_feature_group,
+    term_key,
+    vector_feature_group,
+)
+from auto_ontology.entities.errors import AliasesUnavailable
 from auto_ontology.hopsworks.entity_aliases import (
     COLUMNS,
     KEY,
     AliasIngestionError,
     HopsworksAliasStore,
 )
+from auto_ontology.hopsworks.tests.alias_fakes import (
+    ClientError,
+    Feature,
+    FeatureStore,
+    Marks,
+)
 
 CUSTOMER = EntityType("term-1", "Customer")
 NOW = datetime(2026, 11, 29, 12, tzinfo=UTC)
+ALIASES = alias_feature_group(CUSTOMER, "sales")
+VECTORS = vector_feature_group(CUSTOMER, "sales")
 
 
 def _row(raw: str, **changes: Any) -> AliasRow:
@@ -49,130 +61,6 @@ def _row(raw: str, **changes: Any) -> AliasRow:
     }
     values.update(changes)
     return AliasRow(**values)
-
-
-class Feature:
-    def __init__(self, name: str, type: str, online_type: str | None = None) -> None:
-        self.name, self.type, self.online_type = name, type, online_type
-
-
-class Ingestion:
-    def __init__(self, statuses: list[str]) -> None:
-        self.id = 7
-        self.results = [type("R", (), {"status": s})() for s in statuses]
-
-
-class FeatureGroup:
-    def __init__(
-        self,
-        name: str,
-        version: int,
-        features: list[Feature],
-        primary_key: list[str] = list(KEY),
-    ) -> None:
-        self.name, self.version, self.features = name, version, features
-        self.primary_key = primary_key
-        self.frame = pd.DataFrame(columns=[f.name for f in features])
-        self.keywords: list[str] = ["sales"]
-        self.removed: list[pd.DataFrame] = []
-        self.statuses = ["UPSERTED"]
-        self.write_options: dict[str, Any] = {}
-
-    def _check_types(self, frame: pd.DataFrame) -> None:
-        # hsfs refuses a frame whose int64 column feeds an ``int`` feature.
-        for feature in self.features:
-            if feature.type == "int" and feature.name in frame:
-                assert str(frame[feature.name].dtype) == "int32", feature.name
-
-    def insert(self, frame: pd.DataFrame, write_options: dict[str, Any]) -> None:
-        self._check_types(frame)
-        self.write_options = write_options
-        both = [self.frame, frame] if len(self.frame) else [frame]
-        keyed = pd.concat(both).drop_duplicates(self.primary_key, keep="last")
-        self.frame = keyed.reset_index(drop=True)
-
-    def get_latest_online_ingestion(self) -> Ingestion:
-        return Ingestion(self.statuses)
-
-    def remove_rows(
-        self, frame: pd.DataFrame, storage: str, write_options: dict
-    ) -> None:
-        assert storage == "online"
-        self._check_types(frame)
-        self.removed.append(frame)
-        gone = set(frame.itertuples(index=False, name=None))
-        key = list(frame.columns)
-        self.frame = self.frame[
-            [
-                tuple(row) not in gone
-                for row in self.frame[key].itertuples(index=False, name=None)
-            ]
-        ].reset_index(drop=True)
-
-    def find_neighbors(
-        self, vector: list[float], k: int
-    ) -> list[tuple[float, list[Any]]]:
-        names = [f.name for f in self.features]
-        return [
-            (0.5, [row[name] for name in names])
-            for row in self.frame.to_dict("records")
-        ][:k]
-
-    def get_keywords(self) -> list[str]:
-        return list(self.keywords)
-
-    def set_keywords(self, keywords: list[str]) -> list[str]:
-        self.keywords = list(keywords)
-        return self.keywords
-
-
-class FeatureStore:
-    def __init__(self) -> None:
-        self.groups: dict[tuple[str, int], FeatureGroup] = {}
-        self.created: list[dict[str, Any]] = []
-        self.queries: list[str] = []
-
-    def get_or_create_feature_group(self, **kwargs: Any) -> FeatureGroup:
-        key = (kwargs["name"], kwargs["version"])
-        if key not in self.groups:
-            self.created.append(kwargs)
-            self.groups[key] = FeatureGroup(
-                kwargs["name"],
-                kwargs["version"],
-                kwargs["features"],
-                kwargs["primary_key"],
-            )
-        return self.groups[key]
-
-    def get_feature_group(self, name: str, version: int) -> FeatureGroup | None:
-        return self.groups.get((name, version))
-
-    def sql(self, query: str, dataframe_type: str, online: bool) -> pd.DataFrame:
-        assert online and dataframe_type == "pandas"
-        self.queries.append(query)
-        (table,) = re.findall(r"FROM `(\w+)_1`", query)
-        group = self.groups[(table, 1)]
-        # It runs for real on SQLite, which reads MySQL's quoting but not the
-        # escapes of text() and MySQL.
-        statement = query.replace("\\:", ":").replace("\\\\", "\\")
-        with sqlite3.connect(":memory:") as connection:
-            group.frame.to_sql(f"{group.name}_{group.version}", connection, index=False)
-            return pd.read_sql_query(
-                statement,
-                connection,
-                parse_dates=["decided_at"] if "`decided_at`" in query else None,
-            )
-
-
-class Marks:
-    def __init__(self) -> None:
-        self.ours_by_name: dict[str, bool] = {}
-
-    def ours(self, mount: Any) -> bool:
-        return self.ours_by_name.get(mount.name, False)
-
-    def record(self, mount: Any, ours: bool) -> None:
-        self.ours_by_name[mount.name] = ours
 
 
 @pytest.fixture
@@ -204,7 +92,7 @@ def test_the_feature_groups_of_a_type(fs, store) -> None:
     store.write(CUSTOMER, [_row("IBM")])
 
     aliases, vectors = fs.created
-    assert (aliases["name"], aliases["version"]) == ("sales_customer_entity_alias", 1)
+    assert (aliases["name"], aliases["version"]) == (ALIASES, 1)
     assert aliases["primary_key"] == [
         "source",
         "source_version",
@@ -218,11 +106,8 @@ def test_the_feature_groups_of_a_type(fs, store) -> None:
     assert types["source_version"] == ("int", None)
     assert types["decided_at"] == ("timestamp", None)
     assert list(types) == list(COLUMNS)
-    assert (vectors["name"], vectors["primary_key"]) == (
-        "sales_customer_entity_vectors",
-        ["normalized_value"],
-    )
-    assert vectors["embedding_index"] == ("index", "sales_customer_entity_vectors_1", 2)
+    assert (vectors["name"], vectors["primary_key"]) == (VECTORS, ["normalized_value"])
+    assert vectors["embedding_index"] == ("index", f"{VECTORS}_1", 2)
     types = {f.name: (f.type, f.online_type) for f in vectors["features"]}
     assert types == {
         "normalized_value": ("string", "varchar(255)"),
@@ -257,7 +142,7 @@ def test_a_spelling_of_several_words_and_an_id_are_found(fs, store) -> None:
 
 def test_a_form_with_personal_data_loses_its_vector(fs, store) -> None:
     store.write(CUSTOMER, [_row("IBM")])
-    vectors = fs.groups[("sales_customer_entity_vectors", 1)]
+    vectors = fs.groups[(VECTORS, 1)]
     assert vectors.frame["normalized_value"].tolist() == ["ibm"]
 
     store.write(CUSTOMER, [_row("Ibm", pii=True, embedding=None)])
@@ -281,14 +166,14 @@ def test_rows_round_trip(fs, store) -> None:
 
     assert store.write(CUSTOMER, rows) == 3
 
-    group = fs.groups[("sales_customer_entity_alias", 1)]
+    group = fs.groups[(ALIASES, 1)]
     assert group.write_options["wait_for_online_ingestion"] is True
-    vectors = fs.groups[("sales_customer_entity_vectors", 1)]
+    vectors = fs.groups[(VECTORS, 1)]
     assert vectors.frame["normalized_value"].tolist() == ["ibm"]
     assert str(vectors.frame["embedding"][0].dtype) == "float32"
     read = {row.raw_value: row for row in store.read(CUSTOMER)}
     assert fs.queries == [
-        f"SELECT {', '.join(f'`{c}`' for c in COLUMNS)} FROM `sales_customer_entity_alias_1`"
+        f"SELECT {', '.join(f'`{c}`' for c in COLUMNS)} FROM `{ALIASES}_1`"
     ]
     assert read["I.B.M."].method == "person" and read["I.B.M."].decided_by == "ada"
     assert read["Jo Smith"].schema_name is None and read["Jo Smith"].pii
@@ -306,14 +191,14 @@ def test_delete_by_key(fs, store) -> None:
 
     assert store.delete(CUSTOMER, [("accounts", 1, "name", "IBM")]) == 1
 
-    group = fs.groups[("sales_customer_entity_alias", 1)]
+    group = fs.groups[(ALIASES, 1)]
     assert list(group.removed[0].columns) == list(KEY)
     assert [row.raw_value for row in store.read(CUSTOMER)] == ["I.B.M."]
 
 
 def test_a_failed_ingestion_raises(fs, store) -> None:
     store.write(CUSTOMER, [_row("IBM")])
-    fs.groups[("sales_customer_entity_alias", 1)].statuses = ["FAILED"]
+    fs.groups[(ALIASES, 1)].statuses = ["FAILED"]
 
     with pytest.raises(AliasIngestionError):
         store.write(CUSTOMER, [_row("I.B.M.")])
@@ -340,7 +225,7 @@ def test_nearest_by_cosine(store) -> None:
 
 def test_the_pii_keyword_is_kept_in_step_and_only_ours_removed(fs, store) -> None:
     store.write(CUSTOMER, [_row("IBM")])
-    group = fs.groups[("sales_customer_entity_alias", 1)]
+    group = fs.groups[(ALIASES, 1)]
 
     store.mark_pii(CUSTOMER, True)
     assert group.keywords == ["sales", "pii"]
@@ -384,3 +269,166 @@ def test_a_page_of_entities_is_ordered_by_name_without_case(fs, store) -> None:
     assert store.entity_page(CUSTOMER, skip=0, limit=2) == (["e-2", "e-4"], 4)
     assert store.entity_page(CUSTOMER, skip=2, limit=2) == (["e-1", "e-3"], 4)
     assert "LIMIT 2 OFFSET 2" in fs.queries[-2]
+
+
+def _store(
+    fs: FeatureStore, prefix: str, marks: Marks | None = None
+) -> HopsworksAliasStore:
+    """Another process's store of system ``prefix``; ``marks`` as the
+    project's record of the keywords it set, which every process shares."""
+    return HopsworksAliasStore(
+        fs,
+        prefix=prefix,
+        dimension=2,
+        feature=Feature,
+        embedding_index=lambda name, dimension: ("index", name, dimension),
+        marks=marks or Marks(),
+    )
+
+
+def test_terms_whose_names_normalise_alike_keep_their_rows_apart(fs, store) -> None:
+    spaced = EntityType("term-a", "Cost Center")
+    hyphenated = EntityType("term-b", "Cost-Center")
+
+    store.write(spaced, [_row("Finance", normalized_value="finance")])
+    store.write(hyphenated, [_row("Legal", normalized_value="legal")])
+
+    assert len({created["name"] for created in fs.created}) == 4
+    assert [row.raw_value for row in store.read(spaced)] == ["Finance"]
+    assert [row.raw_value for row in store.read(hyphenated)] == ["Legal"]
+
+
+def test_systems_whose_stem_and_term_join_alike_keep_their_rows_apart(fs) -> None:
+    sales, sales_eu = _store(fs, "sales"), _store(fs, "sales_eu")
+    eu_customer = EntityType("term-a", "eu customer")
+    customer = EntityType("term-b", "customer")
+
+    sales.write(eu_customer, [_row("IBM")])
+    sales_eu.write(customer, [_row("Apple", normalized_value="apple")])
+
+    assert [row.raw_value for row in sales.read(eu_customer)] == ["IBM"]
+    assert [row.raw_value for row in sales_eu.read(customer)] == ["Apple"]
+    # Teardown tells a system's groups from another's by the description.
+    described = {created["name"]: created["description"] for created in fs.created}
+
+    def named(system: str) -> set[str]:
+        return {
+            name
+            for name, text in described.items()
+            if f"of ontology system {system}:" in text
+        }
+
+    assert named("sales") == {
+        alias_feature_group(eu_customer, "sales"),
+        vector_feature_group(eu_customer, "sales"),
+    }
+    assert named("sales_eu") == {
+        alias_feature_group(customer, "sales_eu"),
+        vector_feature_group(customer, "sales_eu"),
+    }
+
+
+def test_a_renamed_term_keeps_its_groups(fs, store) -> None:
+    store.write(CUSTOMER, [_row("IBM")])
+
+    renamed = EntityType(CUSTOMER.term_id, "Client")
+    fresh = _store(fs, "sales")
+    found = fresh.by_normalised(renamed, "ibm")
+    fresh.write(renamed, [_row("I.B.M.")])
+
+    assert [row.raw_value for row in found] == ["IBM"]
+    assert {created["name"] for created in fs.created} == {ALIASES, VECTORS}
+    assert sorted(row.raw_value for row in fresh.read(renamed)) == ["I.B.M.", "IBM"]
+    assert [hit.raw_value for hit, _ in fresh.nearest(renamed, [1.0, 0.0], k=1)]
+
+
+def test_the_descriptions_name_the_system_and_the_term_whatever_its_length(
+    fs, store
+) -> None:
+    long = EntityType("term-9", "Customer of the northern region " * 12)
+    store.write(long, [_row("IBM")])
+
+    for created in fs.created:
+        description = created["description"]
+        assert len(description) <= 256
+        assert "of ontology system sales:" in description
+        assert "(term-9)" in description
+
+
+def test_a_failing_feature_store_is_not_an_absent_group(fs, store) -> None:
+    store.write(CUSTOMER, [_row("IBM")])
+    other = _store(fs, "sales")
+
+    fs.failure = fs.listing_failure = ClientError(503)
+    with pytest.raises(AliasesUnavailable):
+        other.read(CUSTOMER)
+    with pytest.raises(AliasesUnavailable):
+        other.by_normalised(CUSTOMER, "ibm")
+    with pytest.raises(AliasesUnavailable):
+        other.nearest(CUSTOMER, [1.0, 0.0], k=1)
+
+    # The backend's answer that the group does not exist reads as no rows.
+    fs.failure, fs.listing_failure = ClientError(404, 270009), None
+    assert other.read(EntityType("term-2", "Supplier")) == []
+
+
+def test_a_failing_query_is_not_an_empty_result(fs, store) -> None:
+    store.write(CUSTOMER, [_row("IBM")])
+
+    def down(*args: Any, **kwargs: Any) -> None:
+        raise ClientError(500)
+
+    fs.sql = down
+    with pytest.raises(AliasesUnavailable):
+        store.read(CUSTOMER)
+    with pytest.raises(AliasesUnavailable):
+        store.entity_page(CUSTOMER, skip=0, limit=5)
+
+
+def test_vectors_are_dropped_by_form(fs, store) -> None:
+    assert store.drop_vectors(CUSTOMER, ["ibm"]) == 0
+    store.write(
+        CUSTOMER,
+        [_row("IBM"), _row("Apple", embedding=(0.0, 1.0), normalized_value="apple")],
+    )
+
+    assert store.drop_vectors(CUSTOMER, ["ibm"]) == 1
+
+    assert fs.groups[(VECTORS, 1)].frame["normalized_value"].tolist() == ["apple"]
+    assert [row.raw_value for row in store.read(CUSTOMER)] == ["IBM", "Apple"]
+
+
+def test_a_systems_stores_come_from_one_listing_never_another_systems(
+    fs, store
+) -> None:
+    eu_customer = EntityType("term-2", "eu customer")
+    store.write(CUSTOMER, [_row("IBM")])
+    # sales_eu's groups begin with "sales_" too.
+    _store(fs, "sales_eu").write(eu_customer, [_row("Contoso")])
+    _store(fs, "crm").write(EntityType("term-3", "Supplier"), [_row("Fabrikam")])
+
+    listings = fs.listings
+    assert store.stored() == {term_key(CUSTOMER.term_id): ALIASES}
+    assert fs.listings == listings + 1
+
+
+def test_clearing_a_store_removes_its_rows_and_their_vectors(fs, store) -> None:
+    store.write(
+        CUSTOMER,
+        [
+            _row("IBM", method="person", src="person"),
+            _row("Jo Smith", pii=True, embedding=None, normalized_value="jo smith"),
+            _row("Apple", embedding=(0.0, 1.0), normalized_value="apple"),
+        ],
+    )
+    marks = Marks()
+    _store(fs, "sales", marks).mark_pii(CUSTOMER, True)
+    other = _store(fs, "sales", marks)
+
+    assert other.clear(term_key(CUSTOMER.term_id)) == 3
+
+    assert other.read(CUSTOMER) == []
+    assert fs.groups[(VECTORS, 1)].frame.empty
+    assert fs.groups[(ALIASES, 1)].keywords == ["sales"]
+    assert other.clear(term_key(CUSTOMER.term_id)) == 0
+    assert other.clear(term_key("no-such-term")) == 0

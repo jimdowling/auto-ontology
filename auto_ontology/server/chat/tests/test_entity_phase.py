@@ -14,6 +14,7 @@ from typing import Any
 import pytest
 
 from auto_ontology.entities.aliases import AliasLookup
+from auto_ontology.entities.personal import PersonalColumns
 from auto_ontology.entities.tests.fakes import RecordingEmbedder, sample_aliases
 from auto_ontology.server.chat.entity_phase import MAX_SPELLINGS, EntityPhase
 from auto_ontology.server.models import SourceEntityResolution
@@ -232,3 +233,56 @@ def test_an_entity_with_many_spellings_gives_at_most_the_limit() -> None:
 
     assert len(outcome.anchors) == MAX_SPELLINGS
     assert outcome.resolutions[0]["omitted"] == 7
+
+
+def test_a_column_tagged_since_its_rows_were_resolved_is_withheld() -> None:
+    accounts_name = ("crm", "public", "accounts", "name")
+    asked: list[list[str]] = []
+
+    def tagged_now(term_ids: Sequence[str]) -> PersonalColumns:
+        asked.append(list(term_ids))
+        return PersonalColumns(
+            linked=frozenset({accounts_name}), tagged=frozenset({accounts_name})
+        )
+
+    phase = EntityPhase(
+        open_store=sample_aliases, certified=lambda: LINKS, personal=tagged_now
+    )
+
+    outcome = phase.run("Orders of IBM", read_personal=False, database=None)
+
+    # The row still says it is not personal data; its column's tag decides.
+    assert "IBM" not in {anchor["stored_value"] for anchor in outcome.anchors}
+    assert '"IBM"' not in json.dumps([outcome.anchors, outcome.record()])
+    # The Terms of the certified columns, read with them.
+    assert asked == [["term-2", "term-1"]]
+
+
+def test_a_feature_store_that_fails_is_a_skipped_lookup_not_no_entity() -> None:
+    from auto_ontology.hopsworks.entity_aliases import HopsworksAliasStore
+    from auto_ontology.hopsworks.tests.alias_fakes import (
+        ClientError,
+        Feature,
+        FeatureStore,
+        Marks,
+    )
+
+    fs = FeatureStore()
+    fs.failure = fs.listing_failure = ClientError(503)
+    store = HopsworksAliasStore(
+        fs,
+        prefix="sales",
+        dimension=64,
+        feature=Feature,
+        embedding_index=lambda name, dimension: (name, dimension),
+        marks=Marks(),
+    )
+    phase = EntityPhase(open_store=lambda: store, certified=lambda: LINKS)
+
+    outcome = phase.run("Orders of IBM", read_personal=False, database=None)
+
+    assert outcome.anchors == []
+    assert outcome.skipped is not None
+    assert outcome.skipped.startswith(
+        "the entity aliases could not be read: AliasesUnavailable:"
+    )

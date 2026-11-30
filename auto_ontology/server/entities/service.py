@@ -9,6 +9,9 @@ Which spellings a caller sees is
 :func:`~auto_ontology.server.authz.may_read_values`: a spelling the caller may
 not read is counted and left out, and so is the entity's name unless the
 caller may read every spelling, since the name is one of them or a person's.
+Whether a spelling is personal data is its column's ``PII`` tag now
+(:mod:`auto_ontology.entities.personal`), not only what the row recorded when
+it was resolved.
 
 The alias rows are the system's feature groups
 (:mod:`auto_ontology.hopsworks.entity_aliases`), read and written as the app's
@@ -26,14 +29,11 @@ from auto_ontology.dal.pii import pii_tagged_column_ids
 from auto_ontology.dal.terms import get_slim_term_by_id
 from auto_ontology.entities import decisions
 from auto_ontology.entities.aliases import AliasKey, AliasRow, AliasStore, EntityType
+from auto_ontology.entities.errors import AliasesUnavailable
 from auto_ontology.entities.lookup import by_entity, entity_name, spellings
+from auto_ontology.entities.personal import CurrentPersonalData, personal_columns
 from auto_ontology.hopsworks.identity import Caller
 from auto_ontology.server.authz import may_read_values
-
-
-class AliasesUnavailable(RuntimeError):
-    """The alias feature groups cannot be opened."""
-
 
 _lock = threading.Lock()
 _store: AliasStore | None = None
@@ -41,8 +41,9 @@ _store: AliasStore | None = None
 
 def alias_store() -> AliasStore:
     """The system's alias feature groups, opened on first use and kept.
-    Raises :class:`AliasesUnavailable` when the configuration or the
-    Hopsworks login fails."""
+    Raises :class:`~auto_ontology.entities.errors.AliasesUnavailable` when
+    the configuration or the Hopsworks login fails, and the store raises it
+    when Hopsworks fails a read."""
     global _store
     with _lock:
         if _store is None:
@@ -62,6 +63,12 @@ def alias_store() -> AliasStore:
             except Exception as error:
                 raise AliasesUnavailable(str(error)) from error
         return _store
+
+
+def current(store: AliasStore, kind: EntityType) -> AliasStore:
+    """``store`` with each row of ``kind`` flagged personal data as its
+    column's ``PII`` tag is now, read from the graph bound to the caller."""
+    return CurrentPersonalData(store, personal_columns([kind.term_id]))
 
 
 def entity_type(term_id: str) -> EntityType | None:
@@ -115,6 +122,7 @@ def entities_page(
 ) -> dict[str, Any]:
     """One page of ``kind``'s entities, ordered by name, as ``caller`` may
     see them, with ``total``: how many entities the type has."""
+    store = current(store, kind)
     ids, total = store.entity_page(kind, skip=skip, limit=limit)
     grouped = by_entity(store.by_canonical(kind, ids)) if ids else {}
     data = [view(cid, grouped[cid], caller) for cid in ids if cid in grouped]
@@ -131,8 +139,10 @@ def merge(
     name: str | None,
 ) -> dict[str, Any]:
     """Join ``others`` to ``into`` as ``caller``'s decision; returns the
-    joined entity. Raises ``LookupError``, writing nothing, when one of them
-    has no spelling."""
+    joined entity. The rows written carry their column's ``PII`` tag as it is
+    now. Raises ``LookupError``, writing nothing, when one of them has no
+    spelling."""
+    store = current(store, kind)
     pinned = decisions.merge(store, kind, into, others, by=caller.username, name=name)
     return view(into, pinned, caller)
 
@@ -155,6 +165,7 @@ def split(
     spelling, the caller may not read it, or ``into`` has no spelling: a
     spelling the caller may not see cannot be confirmed by guessing it.
     """
+    store = current(store, kind)
     row = next(
         (
             found

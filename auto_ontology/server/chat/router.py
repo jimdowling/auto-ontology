@@ -77,7 +77,6 @@ import logging
 import threading
 import time
 import uuid
-from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Generator
@@ -108,14 +107,11 @@ from auto_ontology.server.chat.conversation_dal import (
 from auto_ontology.server.chat import sources
 from auto_ontology.server.chat.settings_dal import is_visualization_enabled
 from auto_ontology.server.chat.worker import (
-    ENTITY_RESOLUTION_EVENT,
+    SOURCES_EVENT,
     PrewarmedWorker,
     get_pool,
 )
 from auto_ontology.server.identity import resolve_internal_user
-from auto_ontology.store import context
-from auto_ontology.store.context import GraphContextError
-from auto_ontology.store.serving import GraphService
 from auto_ontology.utils.llm_invoke import get_llm_client, get_non_reasoning_llm_client
 from auto_ontology.server.responses import ChatCancelResponse
 
@@ -252,11 +248,9 @@ class _Slot:
     last_sql: str | None = None
     # When the question was accepted: where the answer's sources record starts.
     started_at: datetime = field(default_factory=utcnow)
-    # The answer sources' fields the worker's first phase filled.
-    entity_resolution: dict[str, Any] = field(default_factory=dict)
-    # The app's graph service: what ``_pump``, a thread of its own, binds to
-    # read the graph.
-    graph: GraphService | None = None
+    # The answer sources' fields the worker read in its own generation: the
+    # first phase's and the data source of each database.
+    worker_sources: dict[str, Any] = field(default_factory=dict)
 
 
 # Keyed by authenticated user + conversation_id (or a per-request unique key
@@ -401,23 +395,15 @@ def _build_charts_event(slot: _Slot, answer: dict[str, Any]) -> dict[str, Any] |
     return {"type": "charts", "content": content, "sql_response": sql_response}
 
 
-def _data_sources(slot: _Slot) -> dict[str, str]:
-    """The data source each database is read through, as the generation the
-    app serves now records it."""
-    graph = slot.graph
-    with context.reading(graph) if graph is not None else nullcontext():
-        return sources.data_sources_by_database()
-
-
 def _with_sources(
     slot: _Slot, event: dict[str, Any], generation: str | None
 ) -> dict[str, Any]:
     """``event``, a ``result`` or ``error``, with the answer's ``sources``
-    record in place of the ``sql_runs`` the worker reported.
-
-    Raises :class:`~auto_ontology.store.context.GraphContextError`, a
-    programming error; otherwise an event whose record cannot be built goes
-    out without one.
+    record in place of the ``sql_runs`` the worker reported. Each database is
+    attributed to the data source the worker's generation records
+    (:data:`~auto_ontology.server.chat.worker.SOURCES_EVENT`), whichever the
+    app serves by now. An event whose record cannot be built goes out
+    without one.
     """
     event = dict(event)
     runs = event.pop("sql_runs", None) or []
@@ -430,15 +416,13 @@ def _with_sources(
             analyses_used=(event.get("answer") or {}).get("custom_analyses_used") or [],
             ontology_generation=generation,
             models=sources.configured_models(),
-            connections=_data_sources(slot),
+            connections=slot.worker_sources.get("connections") or {},
             find_mount=sources.mounts,
-            entity_resolutions=slot.entity_resolution.get("entity_resolutions") or [],
-            entity_resolution_skipped=slot.entity_resolution.get(
+            entity_resolutions=slot.worker_sources.get("entity_resolutions") or [],
+            entity_resolution_skipped=slot.worker_sources.get(
                 "entity_resolution_skipped"
             ),
         )
-    except GraphContextError:
-        raise
     except Exception:  # noqa: BLE001 — the answer matters more than its record
         logger.exception("Could not record where the answer came from")
         return event
@@ -458,8 +442,7 @@ def _pump(slot: _Slot) -> None:
 
     The ``result`` or ``error`` event that ends a run goes out, and is
     persisted, with the answer's ``sources``, which name the generation the
-    worker read. A run whose record met a missing binding ends with an error
-    event and no answer.
+    worker read and what the worker read in it.
     """
 
     persisted = False
@@ -516,8 +499,8 @@ def _pump(slot: _Slot) -> None:
                 # in `_stream_slot` instead, so there's nothing to buffer.
                 continue
             event = item
-            if event.get("type") == ENTITY_RESOLUTION_EVENT:
-                slot.entity_resolution = event
+            if event.get("type") == SOURCES_EVENT:
+                slot.worker_sources = event
                 continue
             if event.get("type") == "step":
                 node_name = event.get("node", "")
@@ -541,14 +524,12 @@ def _pump(slot: _Slot) -> None:
                     with slot.buffer_lock:
                         slot.buffer.append(charts_event)
     except RuntimeError as exc:
-        # Also a GraphContextError from building the answer's record: the run
-        # then ends without its answer.
         logger.exception("Agent stream failed")
-        error_event = {"type": "error", "message": f"Agent stream failed: {exc}"}
-        try:
-            error_event = _with_sources(slot, error_event, generation)
-        except GraphContextError:
-            logger.exception("Could not record where the failed run came from")
+        error_event = _with_sources(
+            slot,
+            {"type": "error", "message": f"Agent stream failed: {exc}"},
+            generation,
+        )
         persist_event(error_event)
         with slot.buffer_lock:
             slot.buffer.append(error_event)
@@ -672,7 +653,6 @@ async def chat_completions(
         client_alive=threading.Event(),
         cancelled=threading.Event(),
         released=threading.Event(),
-        graph=pool.service,
     )
     slot.client_alive.set()
 

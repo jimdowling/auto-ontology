@@ -25,6 +25,7 @@ help:
 	@echo "make lint       Ruff check and format check"
 	@echo "make relate-cli Download the relate CLI the graph tests clone with into dev_tools/bin"
 	@echo "make test       The whole Python suite against the local NDB cluster"
+	@echo "make test-graph The same with the data-access layer on relate (AUTO_ONTOLOGY_DAL=graph)"
 	@echo "make openapi    Regenerate docs/openapi/backend.json"
 
 ndb-up:
@@ -53,7 +54,10 @@ $(RELATE_BIN):
 test: $(RELATE_BIN)
 	PATH=$(CURDIR)/$(dir $(RELATE_BIN)):$$PATH $(TEST_ENV) uv run pytest auto_ontology dev_tools -q
 
+test-graph: $(RELATE_BIN)
+	PATH=$(CURDIR)/$(dir $(RELATE_BIN)):$$PATH $(TEST_ENV) AUTO_ONTOLOGY_DAL=graph uv run pytest auto_ontology dev_tools -q
+
 openapi:
 	uv run python -m dev_tools.generate_backend_openapi
 
-.PHONY: help ndb-up ndb-down lint relate-cli test openapi
+.PHONY: help ndb-up ndb-down lint relate-cli test test-graph openapi

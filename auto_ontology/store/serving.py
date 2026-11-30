@@ -42,6 +42,11 @@ the reader handles are swapped to it the same way whether this process
 published it or the head check found it, one generation at a time, and never
 to an older (epoch, generation) than the one served.
 
+**Other processes** (the chat workers) open an accepted generation's
+directory themselves, as a :class:`Snapshot`. The app keeps the directory for
+them with :meth:`GraphService.reading` or :meth:`GraphService.lend`, and
+:meth:`GraphService.on_served` tells it when a newer one is served.
+
 **Thread rule.** A relate connection works only on the thread that opened it.
 Every handle here is opened, used and closed on a thread of its own
 (:class:`~auto_ontology.store.writer.OwnerThread`): ``readers`` threads per
@@ -60,6 +65,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TypeVar
 
@@ -187,15 +193,21 @@ class _Reader:
             db.close()
 
 
-class _Snapshot:
+class Snapshot:
     """A closed store, open read-only on reader threads of its own: an
-    installed generation, or a write's closed candidate until it is one.
+    installed generation, a write's closed candidate until it is one, or an
+    accepted generation another process opens (a chat worker).
 
-    One reader is opened with the snapshot. The others, up to ``readers`` in
-    all, are opened when a call finds every open one busy.
+    One reader is opened with the snapshot, on its own thread; the
+    constructor raises what that open raises and leaves no thread behind. The
+    others, up to ``readers`` in all, are opened when a call finds every open
+    one busy. Any thread may call :meth:`read` and :meth:`call`. Leaving the
+    ``with`` block closes it; a call after that raises
+    :class:`~auto_ontology.store.errors.ServiceStoppedError`. The service's
+    own snapshots are closed by the service.
     """
 
-    def __init__(self, path: Path, readers: int, name: str) -> None:
+    def __init__(self, path: Path, readers: int = 1, name: str = "snapshot") -> None:
         self.path = path
         #: ``None`` until the store is an installed generation.
         self.head: Head | None = None
@@ -213,6 +225,12 @@ class _Snapshot:
             first.owner.stop()
             raise
 
+    def __enter__(self) -> Snapshot:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
     def installed_as(self, installed: Installed) -> None:
         """The store is the generation ``installed`` from now on, at the path
         its directory was renamed to under the open handles."""
@@ -220,7 +238,16 @@ class _Snapshot:
         self.path = installed.path
         self.head = head
 
+    def read(
+        self, query: str, parameters: dict[str, Any] | None = None
+    ) -> list[dict[str, Any]]:
+        """Run one Cypher statement and return its rows. relate refuses a
+        statement that writes with ``relate.OperationalError``."""
+        return self.call(lambda db: _rows(db, query, parameters))
+
     def call(self, work: Callable[[relate.Connection], T]) -> T:
+        """Run ``work`` on a reader thread with that thread's read-only
+        connection, which must not leave ``work``, and return its result."""
         reader = self._take()
         try:
             return reader.owner.submit(lambda: work(reader.connection())).result()
@@ -277,11 +304,11 @@ class Reading:
     block ends: another process may open it read-only for that long.
     """
 
-    def __init__(self, snapshot: _Snapshot) -> None:
+    def __init__(self, snapshot: Snapshot) -> None:
         self.head = snapshot.head
         self.path = snapshot.path
         #: ``None`` once the request's block has ended.
-        self._snapshot: _Snapshot | None = snapshot
+        self._snapshot: Snapshot | None = snapshot
 
     def read(
         self, query: str, parameters: dict[str, Any] | None = None
@@ -297,6 +324,15 @@ class Reading:
         if snapshot is None:
             raise _stopped()
         return snapshot.call(work)
+
+
+@dataclass(frozen=True)
+class Loan:
+    """An accepted generation's directory, kept for another process
+    (:meth:`GraphService.lend`). ``path`` stays until the loan ends."""
+
+    head: Head
+    path: Path
 
 
 class Write:
@@ -442,14 +478,24 @@ class GraphService:
         #: Guards ``_current``, ``_snapshots`` and every snapshot's pins.
         #: Never held across a call that waits.
         self._lock = threading.Lock()
-        self._current: _Snapshot | None = None
+        self._current: Snapshot | None = None
         #: The snapshots that are open, by checkpoint id: the current one and
         #: older ones still pinned.
-        self._snapshots: dict[str, _Snapshot] = {}
+        self._snapshots: dict[str, Snapshot] = {}
+        #: Loans per checkpoint id: directories kept without their handles.
+        #: Guarded by ``_lock``.
+        self._lent: dict[str, int] = {}
         self._installer: Installer | None = None
         self._writer: OwnerThread | None = None
         self._follower: threading.Thread | None = None
         self._stopping = threading.Event()
+        #: Held while the listeners are called, so they are called one
+        #: generation at a time and in order.
+        self._announcing = threading.Lock()
+        #: The newest generation the listeners were called with, or that
+        #: :meth:`start` served.
+        self._announced: Head | None = None
+        self._listeners: list[Callable[[Head], None]] = []
 
     def __enter__(self) -> GraphService:
         self.start()
@@ -489,12 +535,14 @@ class GraphService:
             shutil.rmtree(self._candidates, ignore_errors=True)
             self._installer = Installer(self._lineage, self._base)
             installed = self._installer.install()
-            self._installer.prune([])
+            self._installer.prune(list(self._lent))
             snapshot = self._open_installed(installed)
             self._writer = OwnerThread(f"{self._name}-writer", _stopped)
             with self._lock:
                 self._current = snapshot
                 self._snapshots = {snapshot.head.id: snapshot}
+            with self._announcing:
+                self._announced = snapshot.head
             self._stopping.clear()
             self._follower = threading.Thread(
                 target=self._follow, name=f"{self._name}-follower", daemon=True
@@ -544,6 +592,56 @@ class GraphService:
         finally:
             view._snapshot = None
             self._unpin(snapshot)
+
+    @contextmanager
+    def lend(self) -> Iterator[Loan]:
+        """Keep the directory of the generation served now for the block, for
+        another process to open read-only: a chat worker.
+
+        Unlike :meth:`reading`, which keeps the generation's reader handles
+        in this process for as long as it is pinned, a loan keeps only the
+        directory: once a newer generation is served the handles close, and
+        the directory goes when the last loan of it ends. Never waits for a
+        write or for an install. Raises
+        :class:`~auto_ontology.store.errors.ServiceStoppedError` unless the
+        service is running.
+        """
+        with self._lock:
+            snapshot = self._serving()
+            loan = Loan(snapshot.head, snapshot.path)
+            self._lent[loan.head.id] = self._lent.get(loan.head.id, 0) + 1
+        try:
+            yield loan
+        finally:
+            with self._lock:
+                self._lent[loan.head.id] -= 1
+                if not self._lent[loan.head.id]:
+                    del self._lent[loan.head.id]
+            self._prune()
+
+    def on_served(self, listener: Callable[[Head], None]) -> Callable[[], None]:
+        """Call ``listener`` with each generation served from now on; returns
+        what stops it.
+
+        Called once the generation is served, on the thread that served it:
+        the head check's, or that of the write that published it, which
+        returns after its listeners. Listeners are called one generation at a
+        time, in the order they were registered, and never with a generation
+        older than one they had: a generation that was superseded before its
+        turn is skipped. Not called with the generation :meth:`start` serves.
+        What a listener raises is logged. A listener must not write through
+        this service, and holds up the head check and that write while it
+        runs: hand anything slow to a thread of its own.
+        """
+        with self._lock:
+            self._listeners.append(listener)
+
+        def stop() -> None:
+            with self._lock:
+                if listener in self._listeners:
+                    self._listeners.remove(listener)
+
+        return stop
 
     @contextmanager
     def writing(
@@ -620,6 +718,9 @@ class GraphService:
         finally:
             self._write_mutex.release()
             steps["total"] = time.monotonic() - started
+            # Also after a failed write: it may have served what a job
+            # published before it began.
+            self._announce()
 
     def catch_up(self) -> Head:
         """Serve the history's head if it is newer than the generation
@@ -630,9 +731,11 @@ class GraphService:
         <auto_ontology.store.installer.Installer.install>` raises, and leaves
         what is served as it was then.
         """
-        return self._advance(history.head(self._lineage.store)).head
+        served = self._advance(history.head(self._lineage.store)).head
+        self._announce()
+        return served
 
-    def _serving(self) -> _Snapshot:
+    def _serving(self) -> Snapshot:
         current = self._current
         if current is None:
             raise _stopped()
@@ -661,7 +764,7 @@ class GraphService:
                     )
                 failing = False
 
-    def _advance(self, head: Head) -> _Snapshot:
+    def _advance(self, head: Head) -> Snapshot:
         """Serve ``head`` unless what is served is at least as new; returns
         the snapshot served."""
         with self._advancing:
@@ -670,8 +773,8 @@ class GraphService:
                 return current
             return self._serve(self._installer.install(head))
 
-    def _open_installed(self, installed: Installed) -> _Snapshot:
-        snapshot = _Snapshot(installed.path, self._reader_count, self._name)
+    def _open_installed(self, installed: Installed) -> Snapshot:
+        snapshot = Snapshot(installed.path, self._reader_count, self._name)
         try:
             snapshot.installed_as(installed)
         except BaseException:
@@ -679,9 +782,7 @@ class GraphService:
             raise
         return snapshot
 
-    def _serve(
-        self, installed: Installed, opened: _Snapshot | None = None
-    ) -> _Snapshot:
+    def _serve(self, installed: Installed, opened: Snapshot | None = None) -> Snapshot:
         """Make ``installed``, which is newer than what is served, the
         generation new requests read. ``opened`` is a snapshot open on its
         directory already, under the name it had before the install; without
@@ -701,7 +802,7 @@ class GraphService:
             self._retire(previous)
         return snapshot
 
-    def _unpin(self, snapshot: _Snapshot) -> None:
+    def _unpin(self, snapshot: Snapshot) -> None:
         with self._lock:
             snapshot.pins -= 1
             # Not in _snapshots any more: stop() closed it. A service started
@@ -717,20 +818,51 @@ class GraphService:
         if idle:
             self._retire(snapshot)
 
-    def _retire(self, snapshot: _Snapshot) -> None:
+    def _retire(self, snapshot: Snapshot) -> None:
         """Close a generation nothing reads any more, and delete the installed
-        generations that are neither open nor the newest."""
+        generations that are neither open, lent nor the newest."""
         snapshot.close()
         _trim()
+        self._prune()
+
+    def _prune(self) -> None:
+        """Delete the installed generations that are neither open, lent nor
+        the newest."""
         with self._lock:
-            still_open = list(self._snapshots)
+            referenced = [*self._snapshots, *self._lent]
         try:
-            self._installer.prune(still_open)
+            self._installer.prune(referenced)
         except OSError:
             logger.warning(
                 "Could not delete installed generations that are no longer read",
                 exc_info=True,
             )
+
+    def _announce(self) -> None:
+        """Call the listeners with the generation served now, unless they had
+        it or a newer one already. Called with none of the other locks held."""
+        with self._announcing:
+            with self._lock:
+                current = self._current
+                listeners = list(self._listeners)
+            if current is None:
+                return
+            head = current.head
+            if (
+                self._announced is not None
+                and head.position <= self._announced.position
+            ):
+                return
+            self._announced = head
+            for listener in listeners:
+                try:
+                    listener(head)
+                except Exception:
+                    logger.exception(
+                        "A listener of generation %s of the %s store failed",
+                        head.generation,
+                        self._lineage.store,
+                    )
 
     def _begin(self, lease: Lease, operation_id: str, steps: _Steps) -> Write:
         store = self._lineage.store
@@ -760,7 +892,7 @@ class GraphService:
         return write
 
     def _finish(self, write: Write, steps: _Steps) -> None:
-        closed: _Snapshot | None = None
+        closed: Snapshot | None = None
         try:
             with steps.time("commit_close"):
                 wrote = self._writer.submit(write._commit_and_close).result()
@@ -769,7 +901,7 @@ class GraphService:
             # The writing handle's memory, before the reading one is opened.
             _trim()
             with steps.time("open_closed"):
-                closed = _Snapshot(write._candidate, self._reader_count, self._name)
+                closed = Snapshot(write._candidate, self._reader_count, self._name)
                 counts = closed.call(manifest.count_open)
             with self._advancing:
                 with steps.time("publish"):
@@ -790,7 +922,7 @@ class GraphService:
                 closed.close()
             self._discard(write)
 
-    def _serve_published(self, write: Write, closed: _Snapshot, steps: _Steps) -> bool:
+    def _serve_published(self, write: Write, closed: Snapshot, steps: _Steps) -> bool:
         """Install the accepted candidate and serve it through ``closed``, the
         snapshot open on it; returns whether ``closed`` is served now."""
         try:

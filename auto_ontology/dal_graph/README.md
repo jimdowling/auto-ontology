@@ -50,7 +50,9 @@ order; each step names the file that holds the precedent.
    spaces, and the port compares exactly
    (`tests/test_analyses_named_cases.py` pins both).
 10. **Replace try-insert-catch-duplicate** by `merge_node` or a lookup.
-11. **Add the module to `PORTED`** in `tests/test_dal_graph_surface.py`.
+11. **Add the module to `PORTED`** in `auto_ontology/_dal_switch.py`: the
+    surface test checks it, and `AUTO_ONTOLOGY_DAL=graph` puts it in its
+    counterpart's place (`make test-graph`).
 12. **Extend the differential harness** (`tests/differential.py`,
     `tests/catalog_scenario.py`): add steps, an `Implementation` and a reader
     of your labels and relationship types, and drop

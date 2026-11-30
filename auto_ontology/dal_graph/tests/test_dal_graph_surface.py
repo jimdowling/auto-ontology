@@ -12,6 +12,10 @@ the SQL side does not. A module whose SQL-typed functions have no counterpart
 the same; one that splits a function for its callers (the reset's graph and
 vector halves) has its counterpart's and the additions listed in
 :data:`ADDED`.
+
+The modules are the ones ``AUTO_ONTOLOGY_DAL=graph`` puts in their
+counterparts' place (:mod:`auto_ontology._dal_switch`), so a module is
+checked here exactly when it is switched.
 """
 
 from __future__ import annotations
@@ -22,34 +26,9 @@ from typing import Any
 
 import pytest
 
+from auto_ontology._dal_switch import PARTIAL, PORTED, SPLIT
 from auto_ontology.dal.tests.test_dal_surface import _public_surface
 
-#: ``dal_graph`` module to its counterpart.
-PORTED = {
-    "datasources": "auto_ontology.dal.datasources",
-    "catalog.write": "auto_ontology.catalog.write",
-    "catalog.store.db": "auto_ontology.catalog.store.db",
-    "catalog.store.indexes": "auto_ontology.catalog.store.indexes",
-    "catalog.store.queries": "auto_ontology.catalog.store.queries",
-    "catalog.store.registry": "auto_ontology.catalog.store.registry",
-    "catalog.store.rows": "auto_ontology.catalog.store.rows",
-    "catalog.store.schemas": "auto_ontology.catalog.store.schemas",
-    "groups": "auto_ontology.dal.groups",
-    "pii": "auto_ontology.dal.pii",
-    "rules": "auto_ontology.dal.rules",
-    "terms": "auto_ontology.dal.terms",
-    "attributes": "auto_ontology.dal.attributes",
-    "candidates": "auto_ontology.dal.candidates",
-    "sql_attributes": "auto_ontology.dal.sql_attributes",
-    "custom_analyses": "auto_ontology.dal.custom_analyses",
-    "pql_analyses": "auto_ontology.dal.pql_analyses",
-    "tags": "auto_ontology.dal.tags",
-    "model_interchange": "auto_ontology.dal.model_interchange",
-    "reset": "auto_ontology.dal.reset",
-    "exploration": "auto_ontology.dal.exploration",
-    "connections": "auto_ontology.dal.connections",
-    "entity_columns": "auto_ontology.dal.entity_columns",
-}
 #: Public functions a ported module adds to its counterpart's surface. The
 #: reset's graph and vector halves, apart so a job can publish between them.
 ADDED = {
@@ -61,17 +40,6 @@ ADDED = {
         "delete_semantic_graph",
         "delete_semantic_vectors",
     },
-}
-PARTIAL = {
-    "users": "auto_ontology.dal.users",
-    "zones": "auto_ontology.dal.zones",
-    "owners": "auto_ontology.dal.owners",
-    # All but attribute_family_prefix, which returns a SQL subquery.
-    "term_families": "auto_ontology.dal.term_families",
-    # The acronyms of settings; configurations and prompts stay in RonDB.
-    "acronyms": "auto_ontology.dal.settings",
-    # All but matching_id_selects, which returns SQL statements (plan D18).
-    "search": "auto_ontology.dal.search",
 }
 
 
@@ -110,12 +78,12 @@ def test_a_ported_module_has_its_counterparts_surface(module: str) -> None:
     assert not changed
 
 
-@pytest.mark.parametrize("module", sorted(PARTIAL))
+@pytest.mark.parametrize("module", sorted({**PARTIAL, **SPLIT}))
 def test_a_partly_ported_module_has_part_of_its_counterparts_surface(
     module: str,
 ) -> None:
     ported = _surface(f"auto_ontology.dal_graph.{module}")
-    original = _surface(PARTIAL[module])
+    original = _surface({**PARTIAL, **SPLIT}[module])
     assert ported, module
     assert set(ported) <= set(original)
     assert {name: original[name] for name in ported} == ported

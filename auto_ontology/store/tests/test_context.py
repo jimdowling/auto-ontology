@@ -11,9 +11,12 @@ The two helpers below are what a data-access function looks like: they know
 
 from __future__ import annotations
 
+import threading
 import time
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Any
 
 import pytest
 import relate
@@ -240,3 +243,170 @@ def test_carried_work_of_a_job_waits_for_the_transaction_that_holds_the_candidat
             assert other.result(10) == ["customers", "orders"]
             assert pool.submit(context.carry(_add_two), "a", "b").result(10) is None
         assert len(_names()) == 4
+
+
+class _View:
+    """A pinned generation, as a request's dependency holds one, that has the
+    tables ``names``."""
+
+    def __init__(self, *names: str) -> None:
+        self.names = names
+
+    def read(
+        self, query: str, parameters: dict[str, Any] | None = None
+    ) -> list[dict[str, Any]]:
+        return [{"name": name} for name in self.names]
+
+
+def _closed_store(path: Path, *names: str) -> Path:
+    db = relate.connect(str(path))
+    for name in names:
+        db.execute("CREATE (:Table {id: $name, name: $name})", {"name": name})
+    db.close()
+    return path
+
+
+def test_the_refusals_are_counted_by_cause() -> None:
+    before = context.refusals()
+
+    with pytest.raises(GraphNotBoundError):
+        graph()
+    with pytest.raises(GraphNotBoundError):
+        context.after_commit(lambda: None)
+    with context.bound_reading(_View("orders")):
+        assert _names() == ["orders"]
+        for refused in (
+            lambda: _add("refused"),
+            lambda: context.after_commit(lambda: None),
+            context.origin,
+        ):
+            with pytest.raises(GraphReadOnlyError):
+                refused()
+
+    after = context.refusals()
+    assert (after.unbound - before.unbound, after.read_only - before.read_only) == (
+        2,
+        3,
+    )
+    assert after.total - before.total == 5
+
+
+def test_a_reading_bound_from_outside_is_bound_for_the_block_only() -> None:
+    view = _View("orders", "customers")
+    with context.bound_reading(view) as bound:
+        assert bound is view
+        assert _names() == ["customers", "orders"]
+        with ThreadPoolExecutor(1) as pool:
+            assert pool.submit(context.carry(_names)).result(10) == [
+                "customers",
+                "orders",
+            ]
+    with pytest.raises(GraphNotBoundError):
+        graph()
+
+
+def test_a_snapshot_this_process_opens_is_bound_read_only_until_the_block_ends(
+    tmp_path: Path, opened: support.Opened
+) -> None:
+    path = _closed_store(tmp_path / "generation", "orders")
+    before = len(opened)
+
+    with context.reading_snapshot(path) as snapshot:
+        assert _names() == ["orders"]
+        assert snapshot.path == path
+        with pytest.raises(GraphReadOnlyError):
+            _add("refused")
+        with pytest.raises(relate.OperationalError, match="read-only"):
+            graph().read("CREATE (:Table {id: 'smuggled', name: 'smuggled'})")
+        with ThreadPoolExecutor(2) as pool:
+            reads = [pool.submit(context.carry(_names)) for _ in range(4)]
+            assert {tuple(read.result(10)) for read in reads} == {("orders",)}
+
+    with pytest.raises(GraphNotBoundError):
+        graph()
+    assert [(name, read_only) for name, read_only, _ in opened[before:]] == [
+        ("generation", True)
+    ]
+    assert all(db.closed for _, _, db in opened)
+    with pytest.raises(ServiceStoppedError):
+        snapshot.read("RETURN 1")
+
+    with pytest.raises(relate.OperationalError, match="existing database"):
+        with context.reading_snapshot(tmp_path / "missing"):
+            pytest.fail("bound a store that did not open")
+    assert not [
+        thread for thread in threading.enumerate() if thread.name.startswith("snapshot")
+    ]
+
+
+@pytest.mark.database
+def test_a_job_runs_an_effect_at_once(started: Lineage, tmp_path: Path) -> None:
+    seen: list[list[str]] = []
+    with (
+        writer(started, tmp_path / "job", **support.QUICK) as job,
+        context.job(job, "ingest"),
+    ):
+        _add("orders")
+        context.after_commit(lambda: seen.append(_names()))
+        assert seen == [["orders"]]
+        with pytest.raises(RuntimeError, match="raised"):
+            context.after_commit(_raise)
+
+
+def _raise() -> None:
+    raise RuntimeError("raised")
+
+
+@pytest.mark.database
+def test_a_writing_request_runs_its_effects_after_acceptance_on_what_was_accepted(
+    service: GraphService, caplog: pytest.LogCaptureFixture
+) -> None:
+    seen: list[tuple[str, object]] = []
+
+    def effect(label: str) -> Callable[[], None]:
+        return lambda: seen.append((label, (service.head, _names())))
+
+    with context.writing(service, "with-effects") as tx:
+        _add("orders")
+        context.after_commit(effect("first"))
+        with ThreadPoolExecutor(1) as pool:
+            pool.submit(context.carry(context.after_commit), _raise).result(10)
+        context.after_commit(effect("second"))
+        # A writing effect is refused, and the refusal does not stop the rest.
+        context.after_commit(lambda: _add("written-by-an-effect"))
+        context.after_commit(effect("third"))
+        assert seen == []
+
+    assert tx.published
+    accepted = (tx.head, ["orders"])
+    assert seen == [("first", accepted), ("second", accepted), ("third", accepted)]
+    failures = [r for r in caplog.records if "effect of an accepted write" in r.msg]
+    assert [r.exc_info[0] for r in failures] == [RuntimeError, GraphReadOnlyError]
+
+    seen.clear()
+    with pytest.raises(RuntimeError, match="raised"):
+        with context.writing(service, "fails"):
+            _add("never")
+            context.after_commit(effect("dropped"))
+            _raise()
+    assert seen == []
+
+
+@pytest.mark.database
+def test_a_write_bound_from_outside_leaves_its_effects_to_the_caller(
+    service: GraphService,
+) -> None:
+    seen: list[list[str]] = []
+    with service.writing("from-outside") as tx:
+        with context.bound_write(tx, by="alice") as effects:
+            _add("orders")
+            assert context.origin().by == "alice"
+            assert context.origin().gen == "from-outside"
+            context.after_commit(lambda: seen.append(_names()))
+        with pytest.raises(GraphNotBoundError):
+            graph()
+    assert tx.published and seen == []
+
+    effects.run(service)
+    effects.run(service)
+    assert seen == [["orders"]]

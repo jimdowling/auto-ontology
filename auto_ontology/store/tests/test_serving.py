@@ -546,6 +546,96 @@ def test_stop_leaves_no_thread_and_no_open_handle(
     assert all(db.closed for _, _, db in opened)
 
 
+def test_listeners_hear_each_new_generation_once_and_in_order(
+    started: Lineage, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    heard: list[tuple[str, Head]] = []
+    with _service(started, tmp_path / "app") as service:
+        first = service.head
+
+        def failing(head: Head) -> None:
+            raise RuntimeError("a listener failed")
+
+        service.on_served(failing)
+        stop = service.on_served(lambda head: heard.append(("first", head)))
+        service.on_served(lambda head: heard.append(("second", head)))
+
+        with service.writing("one") as tx:
+            _add(tx, "one")
+        # Heard before the write returned, after the generation was served.
+        assert heard == [("first", tx.head), ("second", tx.head)]
+        assert any("listener" in record.msg for record in caplog.records)
+
+        heard.clear()
+        with service.writing("nothing"):
+            pass
+        with service.reading():
+            pass
+        assert heard == []
+
+        published = _job_publishes(started, tmp_path / "job", "from-a-job")
+        assert service.catch_up() == published
+        assert service.catch_up() == published
+        assert heard == [("first", published), ("second", published)]
+
+        heard.clear()
+        stop()
+        stop()
+        with service.writing("two") as tx:
+            _add(tx, "two")
+        assert heard == [("second", tx.head)]
+
+    # Not for the generation a start serves.
+    heard.clear()
+    with _service(started, tmp_path / "app") as again:
+        again.on_served(lambda head: heard.append(("again", head)))
+        assert again.head == tx.head != first
+    assert heard == []
+
+
+def test_a_listener_hears_what_a_write_served_before_it_failed(
+    service: GraphService, started: Lineage, tmp_path: Path
+) -> None:
+    heard: list[Head] = []
+    service.on_served(heard.append)
+    published = _job_publishes(started, tmp_path / "job", "from-a-job")
+
+    with pytest.raises(RuntimeError, match="boom"):
+        with service.writing("fails"):
+            raise RuntimeError("boom")
+
+    assert heard == [published] == [service.head]
+
+
+def test_a_loan_keeps_the_directory_and_not_the_handles(
+    service: GraphService, tmp_path: Path, opened: Opened
+) -> None:
+    accepted = tmp_path / "app" / "accepted"
+    first = service.head
+
+    with service.lend() as loan, service.lend() as again:
+        assert loan == again
+        assert (loan.head, loan.path) == (first, accepted / first.id)
+        with service.writing("next") as tx:
+            _add(tx, "next")
+        on_the_first = [db for name, _, db in opened if name == first.id]
+        assert on_the_first and all(db.closed for db in on_the_first)
+        assert _entries(accepted) == sorted([first.id, tx.head.id])
+        # What another process does with the directory.
+        assert support.tables(loan.path) == []
+        assert _served(service) == ["next"]
+
+    assert _entries(accepted) == [tx.head.id]
+    with service.lend() as current:
+        assert current.head == tx.head
+    assert _entries(accepted) == [tx.head.id]
+
+    service.stop()
+    with pytest.raises(ServiceStoppedError):
+        with service.lend():
+            pytest.fail("lent a generation of a service that is not running")
+
+
 def test_reads_and_a_write_from_many_threads_at_once(service: GraphService) -> None:
     with service.writing("seed") as seed:
         for number in range(5):

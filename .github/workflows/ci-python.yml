@@ -38,8 +38,19 @@ jobs:
           src: './auto_ontology ./dev_tools'
 
   tests:
-    name: Pytest on MySQL NDB Cluster
+    # The SQL leg keeps the check's name, which branch protection may require.
+    name: >-
+      ${{ matrix.dal == 'sql' && 'Pytest on MySQL NDB Cluster'
+      || 'Pytest on MySQL NDB Cluster, data-access layer on relate' }}
     runs-on: ubuntu-latest
+    # The graph leg runs the suite with the data-access layer on relate
+    # (auto_ontology/_dal_switch.py). Its failures do not fail the run until
+    # it is made required, before the modules move.
+    continue-on-error: ${{ matrix.dal == 'graph' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        dal: [sql, graph]
 
     # The pagila source the golden replay and the Postgres connector tests read.
     services:
@@ -64,6 +75,7 @@ jobs:
       MYSQL_PASSWORD: ndbtest
       MYSQL_DB: ontology
       AUTO_ONTOLOGY_VDB: memory
+      AUTO_ONTOLOGY_DAL: ${{ matrix.dal }}
       POSTGRES_HOST: 127.0.0.1
       POSTGRES_PORT: '55432'
       POSTGRES_USER: auto_ontology
@@ -101,6 +113,7 @@ jobs:
         run: uv run --no-sync pytest auto_ontology dev_tools -q --durations=10
 
       - name: Fail if the committed API spec is stale
+        if: matrix.dal == 'sql'
         run: |
           uv run --no-sync python -m dev_tools.generate_backend_openapi
           git diff --exit-code docs/openapi/backend.json

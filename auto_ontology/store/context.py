@@ -19,9 +19,20 @@ for a block:
   job(writer, kind) a job, or a test: reads and writes go to the writer's
                     candidate. Outside a transaction block each statement
                     commits by itself.
+  reading_snapshot(path)
+                    a process that reads one accepted generation by itself,
+                    a chat worker: as reading(service), on a directory the
+                    process opens.
 
 A binding that writes also says who writes (:func:`origin`): the provenance
-every write stamps (:mod:`auto_ontology.store.provenance`).
+every write stamps (:mod:`auto_ontology.store.provenance`). What has to wait
+until a write is accepted, an embedding or a job start, is handed to
+:func:`after_commit`.
+
+``reading`` and ``writing`` enter the service's block and bind it.
+:func:`bound_reading` and :func:`bound_write` only bind, for a caller that
+enters the block itself: the app's request dependency, which enters a write on
+a worker thread and binds it in the request's task.
 
 The binding is a context variable. A thread the caller starts does not get it
 by itself: :func:`carry` gives it to the work handed to that thread, with the
@@ -30,9 +41,13 @@ caller's :func:`~auto_ontology.store.provenance.source` block.
 
 from __future__ import annotations
 
+import logging
+import threading
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, NoReturn, ParamSpec, Protocol, TypeVar
 
 from auto_ontology.store import provenance
@@ -41,12 +56,17 @@ from auto_ontology.store.serving import (
     WRITE_DEADLINE_SECONDS,
     GraphService,
     Reading,
+    Snapshot,
     Write,
 )
 from auto_ontology.store.writer import Writer
 
+logger = logging.getLogger(__name__)
+
 P = ParamSpec("P")
 T = TypeVar("T")
+
+Effect = Callable[[], object]
 
 
 class GraphContextError(RuntimeError):
@@ -59,7 +79,8 @@ class GraphNotBoundError(GraphContextError):
 
 
 class GraphReadOnlyError(GraphContextError):
-    """A write, or a transaction block, in a request that was opened to read."""
+    """A write, a transaction block or an effect after a commit in a request
+    that was opened to read."""
 
 
 class Graph(Protocol):
@@ -78,14 +99,90 @@ class Graph(Protocol):
         ...
 
 
+@dataclass(frozen=True)
+class Refusals:
+    """How many calls the bindings of this process refused since it
+    started, by the error they raised."""
+
+    #: :class:`GraphNotBoundError`
+    unbound: int
+    #: :class:`GraphReadOnlyError`
+    read_only: int
+
+    @property
+    def total(self) -> int:
+        return self.unbound + self.read_only
+
+
+_refused_lock = threading.Lock()
+_refused = {"unbound": 0, "read_only": 0}
+
+
+def _refuse(cause: str, error: GraphContextError) -> GraphContextError:
+    with _refused_lock:
+        _refused[cause] += 1
+    return error
+
+
+def refusals() -> Refusals:
+    """The calls refused since the process started, from any thread.
+
+    For tests: a refusal the code caught, as where a thread without the
+    binding turns one into an empty result, shows only as a difference
+    between two readings.
+    """
+    with _refused_lock:
+        return Refusals(**_refused)
+
+
+class Effects:
+    """What a writing request deferred with :func:`after_commit`, to run
+    once its write has been accepted (:func:`bound_write`).
+
+    Safe to add to from several threads: work carried from the request
+    defers into the request's effects.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._pending: list[Effect] = []
+
+    def add(self, effect: Effect) -> None:
+        with self._lock:
+            self._pending.append(effect)
+
+    def run(self, service: GraphService) -> None:
+        """Run the effects deferred so far, each once and in the order they
+        were deferred, under one :func:`reading` binding of ``service``.
+
+        For the caller that entered the write, after its block ended without
+        raising: never for a write that failed, whose effects are dropped. An
+        effect that raises is logged and the next one runs, since the write
+        it follows stands. An effect must not write through ``service``,
+        whose writes are not reentrant.
+        """
+        with self._lock:
+            pending, self._pending = self._pending, []
+        if not pending:
+            return
+        with reading(service):
+            for effect in pending:
+                try:
+                    effect()
+                except Exception:
+                    logger.exception("An effect of an accepted write failed")
+
+
 class _Binding(Graph, Protocol):
     def transaction(self) -> AbstractContextManager[None]: ...
 
     def origin(self) -> Origin: ...
 
+    def after_commit(self, effect: Effect) -> None: ...
+
 
 class _ReadingRequest:
-    def __init__(self, view: Reading) -> None:
+    def __init__(self, view: Reading | Snapshot) -> None:
         self.read = view.read
 
     def write(self, query: str, parameters: dict[str, Any] | None = None) -> NoReturn:
@@ -97,17 +194,24 @@ class _ReadingRequest:
     def origin(self) -> NoReturn:
         raise self._read_only()
 
-    def _read_only(self) -> GraphReadOnlyError:
-        return GraphReadOnlyError(
-            "this request was opened with reading(), which serves an accepted "
-            "generation: a route that writes has to be opened with writing()"
+    def after_commit(self, effect: Effect) -> NoReturn:
+        raise self._read_only()
+
+    def _read_only(self) -> GraphContextError:
+        return _refuse(
+            "read_only",
+            GraphReadOnlyError(
+                "this request was opened with reading(), which serves an accepted "
+                "generation: a route that writes has to be opened with writing()"
+            ),
         )
 
 
 class _WritingRequest:
-    def __init__(self, write: Write, by: str | None) -> None:
+    def __init__(self, write: Write, by: str | None, effects: Effects) -> None:
         self.read = write.read
         self.write = write.write
+        self.after_commit = effects.add
         self._origin = Origin(
             Source.PERSON, by or write.operation_id, write.operation_id
         )
@@ -132,6 +236,9 @@ class _Job:
         # Read at each stamp: a publish starts the writer's next operation.
         return Origin(self._src, self._writer.lease.holder, self._writer.operation_id)
 
+    def after_commit(self, effect: Effect) -> None:
+        effect()
+
 
 _bound: ContextVar[_Binding | None] = ContextVar("auto_ontology_graph", default=None)
 
@@ -148,11 +255,14 @@ def _bind(binding: _Binding | None) -> Iterator[None]:
 def _require() -> _Binding:
     binding = _bound.get()
     if binding is None:
-        raise GraphNotBoundError(
-            "no graph is bound here: an app request binds one with "
-            "reading(service) or writing(service), a job with "
-            "job(writer, kind), and a thread started inside one of them gets "
-            "it through carry()"
+        raise _refuse(
+            "unbound",
+            GraphNotBoundError(
+                "no graph is bound here: an app request binds one with "
+                "reading(service) or writing(service), a job with "
+                "job(writer, kind), and a thread started inside one of them "
+                "gets it through carry()"
+            ),
         )
     return binding
 
@@ -197,6 +307,24 @@ def origin() -> Origin:
     return _require().origin()
 
 
+def after_commit(effect: Effect) -> None:
+    """Run ``effect`` once what the calling context writes is accepted: an
+    embedding, a job start, a cache to drop.
+
+    In a writing request it is deferred: it runs after the request's write
+    is accepted, in the order deferred, under a reading binding of the
+    accepted generation, and never if the write fails
+    (:meth:`Effects.run`). In a job it runs at once, on the calling thread,
+    raising what it raises: a job's writes are the candidate's from the
+    moment they are made. In a job's transaction block it runs inside the
+    block, which holds the candidate while it runs.
+
+    Raises :class:`GraphReadOnlyError` in a reading request and
+    :class:`GraphNotBoundError` without a binding.
+    """
+    _require().after_commit(effect)
+
+
 def carry(work: Callable[P, T]) -> Callable[P, T]:
     """``work`` with the caller's binding, for a thread the caller starts:
     ``pool.submit(carry(work), ...)``.
@@ -224,8 +352,33 @@ def reading(service: GraphService) -> Iterator[Reading]:
     """Bind one accepted generation of ``service`` for the block: an app
     request that reads (:meth:`GraphService.reading
     <auto_ontology.store.serving.GraphService.reading>`)."""
-    with service.reading() as view, _bind(_ReadingRequest(view)):
+    with service.reading() as view, bound_reading(view):
         yield view
+
+
+@contextmanager
+def bound_reading(view: Reading | Snapshot) -> Iterator[Reading | Snapshot]:
+    """Bind ``view`` for the block, as :func:`reading` does, without pinning
+    anything: the caller pinned it and unpins it after the block."""
+    with _bind(_ReadingRequest(view)):
+        yield view
+
+
+@contextmanager
+def reading_snapshot(path: Path, *, readers: int = 1) -> Iterator[Snapshot]:
+    """Open the closed store at ``path`` read-only and bind it for the block,
+    as :func:`reading` does: a process that reads one accepted generation by
+    itself, a chat worker, for its whole life.
+
+    The directory has to stay until the block ends: the app keeps it with
+    :meth:`GraphService.lend <auto_ontology.store.serving.GraphService.lend>`
+    or :meth:`~auto_ontology.store.serving.GraphService.reading`. The block
+    opens the store with one reader thread, and up to ``readers`` when calls
+    overlap; it closes them when it ends. Raises what ``relate.connect``
+    raises, leaving nothing open.
+    """
+    with Snapshot(path, readers, "snapshot") as snapshot, bound_reading(snapshot):
+        yield snapshot
 
 
 @contextmanager
@@ -245,11 +398,31 @@ def writing(
     The binding ends with the block, before the write is committed and
     published. Raises, and leaves the new head in :attr:`Write.head
     <auto_ontology.store.serving.Write.head>`, as :meth:`GraphService.writing
-    <auto_ontology.store.serving.GraphService.writing>` does.
+    <auto_ontology.store.serving.GraphService.writing>` does. Once the write
+    is accepted, the effects the block deferred with :func:`after_commit` run
+    before this returns (:meth:`Effects.run`).
     """
     with service.writing(operation_id, deadline_seconds=deadline_seconds) as write:
-        with _bind(_WritingRequest(write, by)):
+        with bound_write(write, by=by) as effects:
             yield write
+    effects.run(service)
+
+
+@contextmanager
+def bound_write(write: Write, *, by: str | None = None) -> Iterator[Effects]:
+    """Bind ``write`` for the block, as :func:`writing` does, without
+    entering or ending it: the caller entered it with
+    :meth:`GraphService.writing
+    <auto_ontology.store.serving.GraphService.writing>` and ends it after the
+    block.
+
+    Yields what the bound code defers with :func:`after_commit`; the caller
+    runs it with :meth:`Effects.run` once the write is accepted, and drops it
+    when the write fails.
+    """
+    effects = Effects()
+    with _bind(_WritingRequest(write, by, effects)):
+        yield effects
 
 
 @contextmanager

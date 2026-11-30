@@ -19,7 +19,7 @@ from auto_ontology.server.search.service import (
     SearchValidationError,
     global_search,
     global_search_count,
-    match_selects,
+    match_ids,
     rank_key,
     resolve_object_types,
     resolve_tag_filter,
@@ -186,10 +186,10 @@ def test_a_term_that_cannot_be_replayed_raises_instead_of_matching_nothing(
     ever applied on the strength of a term that was never evaluated.
     """
     with patch(
-        "auto_ontology.server.search.service.search_dal.matching_id_selects"
+        "auto_ontology.server.search.service.search_dal.matching_ids"
     ) as matching:
         with pytest.raises(SearchValidationError, match="cannot be replayed"):
-            match_selects(
+            match_ids(
                 search_term=term,
                 text_match_option="contains",
                 objects=None,

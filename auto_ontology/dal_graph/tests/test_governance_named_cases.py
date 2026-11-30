@@ -637,18 +637,3 @@ def test_a_list_of_every_tag_or_rule_is_the_only_read_that_scans(
     _labelled(ids)
     for read in (tags.list_tags, tags.count_tags, rules.list_rules, rules.count_rules):
         assert support.scans(job, read), read.__name__
-
-
-# ---------------------------------------------------------------------------
-# The surface
-# ---------------------------------------------------------------------------
-
-
-def test_tags_lacks_only_the_two_functions_that_take_sql_statements() -> None:
-    from auto_ontology.dal import tags as sql_tags
-    from auto_ontology.dal.tests.test_dal_surface import _public_surface
-
-    assert set(_public_surface(sql_tags)) - set(_public_surface(tags)) == {
-        "apply_labels_now_matched",
-        "remove_labels_no_longer_matched",
-    }

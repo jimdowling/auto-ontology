@@ -85,6 +85,15 @@ Found while porting the catalog, governance and access groups.
   check cannot see inside it; prefer one walk to a union subquery.
 - A NOT NULL column of the SQL schema becomes an existence constraint in
   your step, and a fixture that makes your nodes must set those properties.
+- Deleting k relationships of one node that has about k of them is
+  quadratic: 0.4 s for 5,000, 4.7 s for 20,000, whatever the statement's
+  form. A hub delete (a rule's labels, a big tag) pays it.
+- A labelled far end inside `EXISTS {}` is planned as a scan of that label
+  for every row. Start from the small side instead (the tag, the schema).
+- Projecting a node through `WITH n, expr` costs about as much as the scan;
+  inline the expression. `WITH ... ORDER BY` then `RETURN ... LIMIT` loses
+  the top-K: put `ORDER BY ... LIMIT` on the `RETURN`, or sort the keys and
+  read the kept rows by id.
 
 ## The bindings
 

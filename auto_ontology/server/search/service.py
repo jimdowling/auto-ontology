@@ -8,8 +8,6 @@ from __future__ import annotations
 
 from typing import Any, NamedTuple
 
-from sqlalchemy import Select
-
 from auto_ontology.catalog.constants import Labels
 from auto_ontology.dal import search as search_dal
 from auto_ontology.semantic.constants import LABEL_COLUMN_ATTRIBUTE, LABEL_SQL_ATTRIBUTE
@@ -311,7 +309,7 @@ def global_search(
     return {"data": items, "count": len(items)}
 
 
-def match_selects(
+def match_ids(
     *,
     search_term: str,
     text_match_option: str,
@@ -320,9 +318,9 @@ def match_selects(
     include_synonyms: bool,
     tags: list[str] | None = None,
     data: list[str] | None = None,
-) -> dict[str, Select]:
-    """The same match as :func:`global_search`, uncapped, as unexecuted
-    statements — one ``SELECT id`` per object type.
+) -> dict[str, set[str]]:
+    """The same match as :func:`global_search`, uncapped and unranked, as
+    ``{label: ids}``.
 
     The path a rule replays on ingest. It goes through :func:`_prepare_search`
     like the other two, which is the whole point of it being here rather than
@@ -336,7 +334,7 @@ def match_selects(
     a page and a rule labels a catalog, so stopping a rule at
     ``LIST_LIMIT`` would silently cap what it labels at the size of a page
     however far the catalog had grown. See
-    :func:`auto_ontology.dal.search.matching_id_selects`.
+    :func:`auto_ontology.dal.search.matching_ids`.
 
     Raises for a term it cannot replay, where the other two return an empty
     result for one. That is not an inconsistency but the same answer read by
@@ -368,7 +366,7 @@ def match_selects(
             f"something searchable"
         )
 
-    return search_dal.matching_id_selects(
+    return search_dal.matching_ids(
         prepared.tokens,
         prepared.types,
         include_description=include_description,

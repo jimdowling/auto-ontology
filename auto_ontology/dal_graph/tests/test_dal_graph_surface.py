@@ -7,9 +7,9 @@
 A ported module has exactly the public functions and classes of its
 counterpart, each with the same parameters: names, kinds and defaults. Type
 hints are left out of the comparison, since the relate side has them where
-the SQL side does not. A module the catalog group needed only part of (tags,
-PII), or whose SQL-typed functions have no counterpart (zone scoping, zones,
-owners), has a subset of its counterpart's, each the same.
+the SQL side does not. A module whose SQL-typed functions have no counterpart
+(zone scoping, zones, owners, search) has a subset of its counterpart's, each
+the same.
 """
 
 from __future__ import annotations
@@ -41,9 +41,9 @@ PORTED = {
     "sql_attributes": "auto_ontology.dal.sql_attributes",
     "custom_analyses": "auto_ontology.dal.custom_analyses",
     "pql_analyses": "auto_ontology.dal.pql_analyses",
+    "tags": "auto_ontology.dal.tags",
 }
 PARTIAL = {
-    "tags": "auto_ontology.dal.tags",
     "users": "auto_ontology.dal.users",
     "zones": "auto_ontology.dal.zones",
     "owners": "auto_ontology.dal.owners",
@@ -51,6 +51,8 @@ PARTIAL = {
     "term_families": "auto_ontology.dal.term_families",
     # The acronyms of settings; configurations and prompts stay in RonDB.
     "acronyms": "auto_ontology.dal.settings",
+    # All but matching_id_selects, which returns SQL statements (plan D18).
+    "search": "auto_ontology.dal.search",
 }
 
 

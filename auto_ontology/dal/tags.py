@@ -64,7 +64,6 @@ from sqlalchemy import (
     literal,
     not_,
     null,
-    or_,
     select,
     true,
     type_coerce,
@@ -167,6 +166,17 @@ _PARENT_ID_FIELDS = ("database_id", "schema_id", "table_id", "term_id")
 _ATTRIBUTE_TERM_LINKS: dict[str, tuple[Table, Table]] = {
     TARGET_COLUMN_ATTRIBUTE: (s.column_attribute, s.column_attribute__term),
     TARGET_SQL_ATTRIBUTE: (s.sql_attribute, s.sql_attribute__term),
+}
+
+
+#: The table of the objects each kind names, which a rule replay reads the
+#: matched ids from: an id that names no object any more is skipped there.
+_TARGET_TABLES: dict[str, Table] = {
+    TARGET_TERM: s.term,
+    TARGET_TABLE: s.catalog_table,
+    TARGET_COLUMN: s.catalog_column,
+    TARGET_COLUMN_ATTRIBUTE: s.column_attribute,
+    TARGET_SQL_ATTRIBUTE: s.sql_attribute,
 }
 
 
@@ -917,9 +927,9 @@ def attach_tags_by_rule(
 
 
 def apply_labels_now_matched(
-    *, rule_id: str, tag_ids: list[str], targets: dict[str, Select]
+    *, rule_id: str, tag_ids: list[str], targets: dict[str, set[str]]
 ) -> int:
-    """``INSERT ... SELECT`` the rule's tags onto everything it matches.
+    """Label everything a rule's search matches now with the rule's tags.
 
     The second half of a replay; :func:`remove_labels_no_longer_matched` is the
     first, and ``auto_ontology.server.rules.service.reapply_rules`` is what runs
@@ -927,20 +937,25 @@ def apply_labels_now_matched(
     that is on *that* function rather than here, because neither half can see
     it on its own.
 
-    *targets* is a ``SELECT id`` per kind, as
-    :func:`auto_ontology.dal.search.matching_id_selects` produces it — statements, not
-    ids. They are embedded in the write rather than run first, so a rule
-    matching fifty thousand columns never moves an id out of the database: the
-    match, the comparison against what is already labelled, and the insert are
-    one statement per kind and batch. That is what makes this affordable on
-    every ingest rather than only on the small rules.
+    *targets* is ``{kind: ids}`` over the kinds of :data:`_TARGET_COLUMNS`:
+    what :func:`auto_ontology.dal.search.matching_ids` found, its labels
+    mapped to kinds by ``auto_ontology.server.rules.service``. Raises
+    ``ValueError`` for an unknown kind, before anything is written. An id that
+    names no object, and a tag id that names no tag, are skipped: the object
+    was deleted between the match and this write, and the insert reads each
+    id from its kind's table.
 
-    Returns labels written, not objects matched -- an object already carrying
-    the tag is untouched and uncounted, which is what makes a run over an
-    unchanged catalog report zero rather than reporting the whole catalog
-    again. It is also what keeps ``tag_target.tagged`` honest: a row left alone
-    keeps the day it was really applied, where a wipe and a rewrite would move
-    every label's "Tagged" to the date of the last ingest.
+    **Attribution.** Each label written carries the rule's id as ``rule_id``
+    and no ``tagged_by``: a rule is not an account. On relate the same label
+    is stamped ``Source.RULE`` with the rule's id as ``src_ref`` (plan D29).
+
+    **The count** is labels written, not objects matched: an object already
+    carrying the tag, from this rule, another rule or a person, keeps its label
+    and its source and is not counted. So a run over an unchanged catalog
+    reports zero, and ``tag_target.tagged`` keeps the day a label was really
+    applied. A label a person applies between this statement's read and its
+    write is absorbed by ``ON DUPLICATE KEY UPDATE``, stays theirs, and is
+    counted as written.
 
     Tags no longer in *tag_ids* are not considered, because they cannot occur:
     a rule's tags are fixed at creation (see :func:`auto_ontology.dal.rules.update_rule`)
@@ -948,143 +963,119 @@ def apply_labels_now_matched(
     Repeats in *tag_ids* are one label: two clicks on one tag are one
     intention, as :func:`attach_tags_by_rule` treats them.
 
-    **Written in batches** of :data:`IN_QUERY_BATCH` labels, each its own
-    transaction unless the caller holds one, because RonDB caps a transaction
-    at 32,768 changed rows and a first pass over a large catalog writes a row
-    per matched object and tag. So a reader can see a rule applied to part of
-    what it matches while this runs, and a failure keeps the batches already
-    written; the next replay continues from there, since every batch asks
-    afresh what is still unlabelled.
-
-    The ``NOT EXISTS`` is what keeps the nightly pass cheap: on a settled
-    catalog every matched pair is already labelled, and leaving before the row
-    is formed skips offering each one to the unique keys only to be absorbed.
-
-    ``ON DUPLICATE KEY UPDATE`` stays behind the anti-join as the guarantee
-    rather than the filter: a label applied by hand between this statement's
-    read and its write would slip past the first and has to not raise. It is
-    also what keeps such a label with the person who applied it -- see
-    :func:`attach_tags_by_rule`, which absorbs the duplicate for the same
-    reason. A label absorbed that way is counted as written.
+    **Batches.** Each kind's ids are written in batches of at most
+    :data:`IN_QUERY_BATCH` labels (ids times tags), each one ``INSERT ...
+    SELECT`` and its own transaction unless the caller holds one, because
+    RonDB caps a transaction at 32,768 changed rows. The batches end when the
+    ids do. A reader can see a rule applied to part of what it matches while
+    this runs, and a failure keeps the batches already written; the next
+    replay continues from there, since every batch asks afresh what is still
+    unlabelled.
     """
-    if not tag_ids:
+    columns = {kind: _target_column(kind) for kind in targets}
+    tags = list(dict.fromkeys(tag_ids))
+    if not tags:
         return 0
 
+    per_batch = max(1, IN_QUERY_BATCH // len(tags))
     stored = s.tag_target.alias("stored")
-    batch = IN_QUERY_BATCH
     applied = 0
-    for kind, matched in targets.items():
-        column = _target_column(kind)
-        found = matched.subquery()
-        statement = (
-            insert(s.tag_target)
-            .from_select(
-                ["id", "tag_id", "rule_id", column.name],
-                # ``ON true``: the cross product of the tags and the match *is*
-                # what "apply these tags to these objects" means. Spelled as a
-                # join rather than as two FROM entries only so it reads as
-                # deliberate -- SQLAlchemy warns about the latter, on the
-                # assumption that a cartesian product is a forgotten condition.
-                select(func.uuid(), s.tag.c.id, literal(rule_id), found.c.id)
-                .select_from(found.join(s.tag, true()))
-                .where(
-                    s.tag.c.id.in_(tag_ids),
-                    # Deliberately blind to `rule_id`: what the unique keys
-                    # forbid is the tag twice on the object, whoever put it
-                    # there, so this has to ask the same question.
-                    not_(
-                        exists(
-                            select(literal(1)).where(
-                                stored.c.tag_id == s.tag.c.id,
-                                stored.c[column.name] == found.c.id,
+    for kind, ids in targets.items():
+        column = columns[kind]
+        objects = _TARGET_TABLES[kind]
+        for batch in chunks(sorted(ids), per_batch):
+            statement = (
+                insert(s.tag_target)
+                .from_select(
+                    ["id", "tag_id", "rule_id", column.name],
+                    # ``ON true``: the cross product of the tags and the
+                    # objects *is* what "apply these tags to these objects"
+                    # means.
+                    select(func.uuid(), s.tag.c.id, literal(rule_id), objects.c.id)
+                    .select_from(objects.join(s.tag, true()))
+                    .where(
+                        objects.c.id.in_(batch),
+                        s.tag.c.id.in_(tags),
+                        # Blind to `rule_id`: what the unique keys forbid is
+                        # the tag twice on the object, whoever put it there.
+                        not_(
+                            exists(
+                                select(literal(1)).where(
+                                    stored.c.tag_id == s.tag.c.id,
+                                    stored.c[column.name] == objects.c.id,
+                                )
                             )
-                        )
+                        ),
                     ),
                 )
-                .limit(batch),
+                .on_duplicate_key_update(tag_id=s.tag_target.c.tag_id)
             )
-            .on_duplicate_key_update(tag_id=s.tag_target.c.tag_id)
-        )
-        while True:
             with write_transaction():
                 store().query_write(statement)
                 # One per row the SELECT produced, absorbed ones included:
-                # SQLAlchemy connects with CLIENT_FOUND_ROWS. Which is also
-                # what makes a short batch mean the match is exhausted.
+                # SQLAlchemy connects with CLIENT_FOUND_ROWS.
                 counted = store().query_read(select(func.row_count().label("n")))
-            written = counted[0]["n"]
-            applied += written
-            if written < batch:
-                break
+            applied += counted[0]["n"]
     return applied
 
 
-def remove_labels_no_longer_matched(*, rule_id: str, targets: dict[str, Select]) -> int:
-    """Delete the rule's labels on objects its search no longer finds.
+def _still_matched(row: dict[str, Any], targets: dict[str, set[str]]) -> bool:
+    """Whether the label *row* points at an object its kind's ids hold."""
+    for kind, column in _TARGET_COLUMNS.items():
+        if row[column.name] is not None:
+            return row[column.name] in targets.get(kind, ())
+    return False
+
+
+def remove_labels_no_longer_matched(
+    *, rule_id: str, targets: dict[str, set[str]]
+) -> int:
+    """Delete the rule's labels on objects its search no longer finds, and
+    return how many went.
 
     The first half of a replay, and it runs for *every* rule before
     :func:`apply_labels_now_matched` runs for any -- see
     ``auto_ontology.server.rules.service.reapply_rules``, which is what orders
     the two and where the reason lives.
 
-    An empty *targets* removes every label the rule has. A rule whose search
-    matches nothing is a rule that should be labelling nothing, which is an
-    ordinary state -- the catalog may not have grown into it yet, or may have
-    grown out of it -- and not a reason to leave yesterday's labels standing.
+    *targets* is ``{kind: ids}`` as :func:`apply_labels_now_matched` takes it.
+    Raises ``ValueError`` for an unknown kind, before anything is deleted. A
+    label of the rule stays when its object's id is among its kind's ids;
+    every other label of the rule goes, which covers the three ways a label
+    goes stale: the object stopped matching, its whole kind dropped out of the
+    rule's filters, or the rule now matches nothing at all. An empty *targets*
+    removes every label the rule has.
 
-    **What is removed is this rule's doing and nothing else.** The statement is
-    scoped to ``rule_id``, and a hand-applied label carries none -- so an object
-    a person tagged by hand is not reachable from here, even when the rule also
-    matched it and even when it stops matching. The same holds the other way: a
-    label this rule applied to an object that has since been renamed out of the
-    search is removed, because a rule-applied tag is the rule still holding
-    rather than a fact of its own.
-
-    One condition for every kind at once, unlike the insert: what is deleted is
-    identified by ``rule_id`` and the columns are only a test, so all five fit
-    in one WHERE. The rows it selects are read first and deleted by id, because
-    MySQL refuses a DELETE whose WHERE reads the table it deletes from, and a
-    rule's match does whenever its filters name tags.
-
-    That test is "kept", negated. A row is kept when the column for its kind is
-    the one it fills *and* its id is still in that kind's match; anything else
-    the rule owns goes, which covers the three ways a label goes stale -- the
-    object stopped matching, its whole kind dropped out of the rule's filters,
-    or the rule now matches nothing at all.
-
-    Written as ``IS NOT NULL AND IN`` rather than ``IN`` alone because a row
-    fills exactly one of the five columns and leaves the rest null: ``NULL IN
-    (...)`` is null, and a null inside the negation would leave the row
-    undecided rather than deleted.
+    **What is removed is this rule's doing and nothing else**: the labels
+    carrying its ``rule_id``. A hand-applied label carries none, so an object a
+    person tagged is not reachable from here, even when the rule also matched
+    it and even when it stops matching.
 
     Taking the system ``PII`` tag off a column also takes it off that column's
     attributes -- the same cascade as the tags API. Propagated attribute labels
-    have no ``rule_id``, so this statement would otherwise leave them behind.
+    have no ``rule_id``, so the delete alone would leave them behind.
 
-    One transaction for the delete and that cascade. Nested
-    :func:`write_transaction` calls in the untag reuse this one, so a failed
-    attribute cleanup rolls the column labels back and the next replay retries
-    instead of leaving attributes tagged after the column is not.
+    One transaction for the delete and that cascade: the rule's labels are
+    read with ``FOR UPDATE`` and deleted by id in batches of
+    :data:`IN_QUERY_BATCH`. A failed attribute cleanup rolls the column labels
+    back and the next replay retries, instead of leaving attributes tagged
+    after the column is not.
     """
-    kept = [
-        and_(_target_column(kind).is_not(None), _target_column(kind).in_(matched))
-        for kind, matched in targets.items()
-    ]
-    conditions: list[ColumnElement[bool]] = [s.tag_target.c.rule_id == rule_id]
-    if kept:
-        conditions.append(not_(or_(*kept)))
+    for kind in targets:
+        _target_column(kind)
     with write_transaction():
         rows = store().query_read(
-            select(s.tag_target.c.id, s.tag_target.c.tag_id, s.tag_target.c.column_id)
-            .where(*conditions)
+            select(s.tag_target.c.id, s.tag_target.c.tag_id, *_TARGET_COLUMNS.values())
+            .where(s.tag_target.c.rule_id == rule_id)
             .with_for_update()
         )
-        for batch in chunks([row["id"] for row in rows], IN_QUERY_BATCH):
+        stale = [row for row in rows if not _still_matched(row, targets)]
+        for batch in chunks([row["id"] for row in stale], IN_QUERY_BATCH):
             store().query_write(
                 s.tag_target.delete().where(s.tag_target.c.id.in_(batch))
             )
-        _cascade_pii_off_columns(rows)
-        return len(rows)
+        _cascade_pii_off_columns(stale)
+        return len(stale)
 
 
 def _cascade_pii_off_columns(deleted: list[dict[str, Any]]) -> None:

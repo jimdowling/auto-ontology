@@ -717,16 +717,12 @@ def test_the_matching_statements_narrow_by_data_too(data_world: DataWorld) -> No
     rule would quietly label every table in the catalog rather than the ones
     on screen.
     """
-    selects = search.matching_id_selects(
+    found = search.matching_ids(
         search.search_tokens(data_world.prefix),
         ALL_TYPES,
         include_description=False,
         data_ids=[data_world.sales],
     )
-    found = {
-        label: {row["id"] for row in store().query_read(q)}
-        for label, q in selects.items()
-    }
     assert found == {
         Labels.TABLE: {data_world.orders},
         Labels.COLUMN: {data_world.amount},
@@ -1124,7 +1120,7 @@ def test_counts_respect_the_object_filter(world: World) -> None:
 
 
 # --------------------------------------------------------------------------
-# matching_id_selects — the match a rule replays
+# matching_ids — the match a rule replays
 # --------------------------------------------------------------------------
 #
 # The third path, and the one with no page to fill: a rule labels everything
@@ -1139,17 +1135,13 @@ def _matching_ids(
     types: set[str] | None = None,
     **kwargs,
 ) -> dict[str, set[str]]:
-    """Run every statement :func:`matching_id_selects` built, as a rule would."""
-    selects = search.matching_id_selects(
+    """What a rule replaying *term* matches."""
+    return search.matching_ids(
         search.search_tokens(term),
         types or ALL_TYPES,
         synonym_tokens=search.synonym_word_tokens(term),
         **kwargs,
     )
-    return {
-        label: {row["id"] for row in store().query_read(statement)}
-        for label, statement in selects.items()
-    }
 
 
 def test_the_match_is_not_capped_at_the_list_limit(world: World) -> None:
@@ -1194,7 +1186,7 @@ def test_the_match_agrees_with_the_count(world: World) -> None:
 
     ``View`` is folded into ``Table`` here and counted apart there, so the
     comparison is over the total rather than per key -- see
-    :func:`matching_id_selects` on why a view is labelled as the table it is.
+    :func:`search.matching_id_selects` on why a view is labelled as the table it is.
     """
     counts = search.count_global_search(
         search.search_tokens(world.prefix), ALL_TYPES, include_description=False
@@ -1242,14 +1234,14 @@ def test_a_term_reached_only_by_an_alias_is_matched(world: World) -> None:
 
 def test_aliases_are_ignored_when_the_rule_says_so(world: World) -> None:
     """``synonyms: false`` in a rule's filters reaches here as no tokens."""
-    selects = search.matching_id_selects(
+    matched = search.matching_ids(
         search.search_tokens(f"{world.prefix} Takings"),
         {LABEL_TERM},
         include_description=False,
         synonym_tokens=[],
     )
 
-    assert store().query_read(selects[LABEL_TERM]) == []
+    assert matched == {LABEL_TERM: set()}
 
 
 def test_an_unrepresented_term_is_not_matched(world: World) -> None:
@@ -1312,3 +1304,5 @@ def test_a_query_that_matches_nothing_builds_no_statements() -> None:
     a legitimate state for a standing rule."""
     assert search.matching_id_selects([], ALL_TYPES, include_description=False) == {}
     assert search.matching_id_selects(["x"], set(), include_description=False) == {}
+    assert search.matching_ids([], ALL_TYPES, include_description=False) == {}
+    assert search.matching_ids(["x"], set(), include_description=False) == {}

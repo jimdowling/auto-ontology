@@ -20,9 +20,9 @@ with the rule's id. Every other write takes its source from the caller's
 binding and :func:`~auto_ontology.store.provenance.source` block: the PII
 classifier names itself there as a model.
 
-Not here: ``apply_labels_now_matched`` and ``remove_labels_no_longer_matched``
-of ``auto_ontology.dal.tags`` take the SQL statements of a rule's search, and
-move with the search group.
+A rule is replayed on ingest by :func:`remove_labels_no_longer_matched` and
+:func:`apply_labels_now_matched`, which take the ids its search matches now
+(:func:`auto_ontology.dal_graph.search.matching_ids`).
 """
 
 from __future__ import annotations
@@ -33,6 +33,7 @@ from typing import Any
 
 from auto_ontology.dal.types import utcnow
 from auto_ontology.store import cypher, graph_schema, provenance
+from auto_ontology.store.context import graph_transaction
 from auto_ontology.store.graph_schema import TAG
 
 #: The tag automatic PII detection attaches. Ingestion finds it by name, so it
@@ -496,6 +497,130 @@ def attach_tags_by_rule(
         insert_labels(kind, tag_ids, item_ids, rule_id=rule_id)
         for kind, item_ids in by_kind.items()
     )
+
+
+def apply_labels_now_matched(
+    *, rule_id: str, tag_ids: list[str], targets: dict[str, set[str]]
+) -> int:
+    """Label everything rule *rule_id*'s search matches now with its tags, and
+    return how many labels are new.
+
+    The second half of a replay, after :func:`remove_labels_no_longer_matched`
+    has run for every rule (``auto_ontology.server.rules.service.reapply_rules``
+    says why). *targets* is ``{kind: ids}`` of the kinds of
+    :data:`_TARGET_LABELS`, what :func:`auto_ontology.dal_graph.search.matching_ids`
+    found; *tag_ids* are the rule's own tags, through which its labels are
+    found again. Raises ``ValueError`` for an unknown kind, before anything is
+    written. An id that names no object of its kind, and a tag id that names
+    no tag, are skipped.
+
+    **Attribution.** A new label carries ``rule_id`` and no ``tagged_by``, and
+    is stamped :attr:`~auto_ontology.store.provenance.Source.RULE` with the
+    rule's id as ``src_ref`` (plan D29).
+
+    **The count** is labels created. An object already carrying the tag, from
+    this rule, another rule or a person, keeps its label, its source and its
+    stamp, and is not counted: a replay over an unchanged catalog returns 0
+    and writes nothing. Repeats in *tag_ids* are one label.
+
+    **Batches.** Each kind's ids go :data:`~auto_ontology.store.cypher.BATCH`
+    to a statement, every tag at once; the batches end when the ids do.
+    Outside ``graph_transaction()`` each statement commits by itself, and a
+    failure keeps the batches written, which the next replay does not write
+    again.
+    """
+    labels = {kind: _target_label(kind) for kind in targets}
+    tags = list(dict.fromkeys(tag_ids))
+    if not tags:
+        return 0
+    label = {"tagged": utcnow(), "tagged_by": None, "rule_id": rule_id}
+    written = 0
+    with _as_rule(rule_id):
+        for kind, ids in targets.items():
+            rows = cypher.write_rows(
+                "UNWIND $rows AS id\n"
+                f"MATCH (n:{labels[kind]} {{id: id}})\n"
+                "UNWIND $tags AS tag_id\n"
+                "MATCH (g:Tag {id: tag_id})\n"
+                "WHERE NOT EXISTS { MATCH (n)-[:TAGGED]->(g) }\n"
+                "CREATE (n)-[r:TAGGED]->(g) SET r += $label, r += $prov\n"
+                "RETURN count(r) AS written",
+                sorted(ids),
+                tags=tags,
+                label=label,
+            )
+            written += sum(int(row["written"]) for row in rows)
+    return written
+
+
+#: The labels rule ``$rule_id`` applied, as ``t`` from ``n`` to ``g``, found
+#: through the tags the rule applies, with ``n``'s kind as ``kind``.
+_RULE_LABELS = (
+    "MATCH (rule:Rule {id: $rule_id})\n"
+    "MATCH (rule)-[:APPLIES]->(g:Tag)\n"
+    "MATCH (n)-[t:TAGGED]->(g)\n"
+    "WHERE t.rule_id = $rule_id\n"
+    "WITH n, g, CASE\n"
+    + "".join(
+        f"  WHEN n:{label} THEN '{kind}'\n" for kind, label in _TARGET_LABELS.items()
+    )
+    + "END AS kind\n"
+    "WHERE kind IS NOT NULL\n"
+)
+
+
+def remove_labels_no_longer_matched(
+    *, rule_id: str, targets: dict[str, set[str]]
+) -> int:
+    """Delete rule *rule_id*'s labels on objects its search no longer finds,
+    and return how many went.
+
+    The first half of a replay, run for every rule before
+    :func:`apply_labels_now_matched` runs for any. *targets* is ``{kind:
+    ids}`` as that function takes it. Raises ``ValueError`` for an unknown
+    kind, before anything is deleted. A label of the rule stays when its
+    object's id is among its kind's ids; every other label carrying the rule's
+    id goes, an empty *targets* taking them all. A label a person applied, or
+    another rule did, carries no such id and stays.
+
+    Taking ``PII`` off a column also takes it off the column's attributes, as
+    the tags API does, stamped as the rule's. One unit with the delete.
+    """
+    for kind in targets:
+        _target_label(kind)
+    with graph_transaction(), _as_rule(rule_id):
+        labels = cypher.read(
+            _RULE_LABELS + "RETURN n.id AS item, g.id AS tag_id, kind",
+            rule_id=rule_id,
+        )
+        stale = [
+            row for row in labels if row["item"] not in targets.get(row["kind"], ())
+        ]
+        by_kind: dict[str, list[Row]] = {}
+        for row in stale:
+            by_kind.setdefault(row["kind"], []).append(
+                {"item": row["item"], "tag": row["tag_id"]}
+            )
+        for kind, rows in by_kind.items():
+            cypher.write_rows(
+                "UNWIND $rows AS row\n"
+                f"MATCH (n:{_TARGET_LABELS[kind]} {{id: row.item}})\n"
+                "MATCH (n)-[t:TAGGED]->(g:Tag)\n"
+                "WHERE g.id = row.tag AND t.rule_id = $rule_id\n"
+                "DELETE t",
+                rows,
+                rule_id=rule_id,
+            )
+        _cascade_pii_off_columns(
+            [
+                {
+                    "tag_id": row["tag_id"],
+                    "column_id": row["item"] if row["kind"] == TARGET_COLUMN else None,
+                }
+                for row in stale
+            ]
+        )
+    return len(stale)
 
 
 def _cascade_pii_off_columns(deleted: list[dict[str, Any]]) -> None:

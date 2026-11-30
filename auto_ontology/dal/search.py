@@ -1165,13 +1165,9 @@ def matching_id_selects(
     would stop a rule at 200 objects however far the catalog had grown, and the
     count says how many there are without saying which.
 
-    Statements rather than rows, because the caller does not want the rows
-    either. ``auto_ontology.dal.tags.apply_labels_now_matched`` embeds these in an
-    ``INSERT ... SELECT``, so a rule matching fifty thousand columns moves no id
-    into Python and back — the database reads the match and writes the labels
-    without the result set ever leaving it. That is also why
-    they are keyed by label: ``tag_target`` has a column per kind, so each kind
-    is its own statement whichever way it is used.
+    Statements, which :func:`matching_ids` runs: the rule replay takes the ids
+    it returns (plan D18), and these stay only until the callers move to the
+    graph. Keyed by label, because ``tag_target`` has a column per kind.
 
     Uncapped *and* unranked. The rank exists to decide which rows survive the
     cap (see :func:`_list_rank`), and with no cap there is nothing for it to
@@ -1250,3 +1246,34 @@ def matching_id_selects(
         )
 
     return selects
+
+
+def matching_ids(
+    tokens: list[str],
+    object_types: set[str],
+    *,
+    include_description: bool,
+    synonym_tokens: list[str] | None = None,
+    tag_ids: list[str] | None = None,
+    include_untagged: bool = False,
+    data_ids: list[str] | None = None,
+) -> dict[str, set[str]]:
+    """What a rule's search matches now: ``{label: ids}``, uncapped, unranked.
+
+    The match of :func:`matching_id_selects`, run. The keys are the same: one
+    per label the search can reach, ``View`` folded into ``Table``, and a
+    label that matched nothing is present with an empty set. Empty for a query
+    nothing can match (no tokens, no object types).
+    """
+    return {
+        label: {row["id"] for row in store().query_read(statement)}
+        for label, statement in matching_id_selects(
+            tokens,
+            object_types,
+            include_description=include_description,
+            synonym_tokens=synonym_tokens,
+            tag_ids=tag_ids,
+            include_untagged=include_untagged,
+            data_ids=data_ids,
+        ).items()
+    }

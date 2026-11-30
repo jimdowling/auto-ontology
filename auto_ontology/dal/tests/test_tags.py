@@ -1471,14 +1471,12 @@ def test_a_label_left_behind_is_not_adopted_by_the_next_rule(tagged) -> None:
 # Re-applying a rule as the catalog changes
 # --------------------------------------------------------------------------
 #
-# The ingest path, and the one place in this module that takes *statements*
-# rather than ids: the match runs inside the write, so what a test hands over
-# is a query and what it checks is which rows the database decided on.
-#
-# Plain selects here, built by hand rather than taken from
-# ``auto_ontology.dal.search``. This module does not know how a search is spelled -- it
-# knows how to apply one -- and a test that imported the search would be
-# checking two modules at once and failing for either.
+# The ingest path. A test stands in for a rule's search with a plain select,
+# built by hand rather than taken from ``auto_ontology.dal.search``: this
+# module does not know how a search is spelled -- it knows how to apply what
+# one matched -- and a test that imported the search would be checking two
+# modules at once and failing for either. :func:`_matched` runs those selects
+# when a replay runs, as ``reapply_rules`` runs the search.
 #
 # ``_sync`` below is one rule's two halves back to back, which is what most of
 # these tests are about: what a single rule does to its own labels. The order
@@ -1488,13 +1486,22 @@ def test_a_label_left_behind_is_not_adopted_by_the_next_rule(tagged) -> None:
 # the loop, which has its own section at the end.
 
 
+def _matched(targets: dict[str, Select]) -> dict[str, set[str]]:
+    """The ids each kind's select finds now: what a rule's search hands over."""
+    return {
+        kind: {row["id"] for row in store().query_read(statement)}
+        for kind, statement in targets.items()
+    }
+
+
 def _sync(
     *, rule_id: str, tag_ids: list[str], targets: dict[str, Select]
 ) -> tuple[int, int]:
     """One rule's replay: take back what it no longer matches, apply the rest."""
-    removed = remove_labels_no_longer_matched(rule_id=rule_id, targets=targets)
+    matched = _matched(targets)
+    removed = remove_labels_no_longer_matched(rule_id=rule_id, targets=matched)
     applied = apply_labels_now_matched(
-        rule_id=rule_id, tag_ids=tag_ids, targets=targets
+        rule_id=rule_id, tag_ids=tag_ids, targets=matched
     )
     return applied, removed
 
@@ -1630,7 +1637,7 @@ def test_a_failed_pii_cascade_does_not_take_the_column_label(
     monkeypatch.setattr(tags_dal, "_cascade_pii_off_columns", boom)
 
     with pytest.raises(RuntimeError, match="cascade failed"):
-        remove_labels_no_longer_matched(rule_id=rule_id, targets=targets)
+        remove_labels_no_longer_matched(rule_id=rule_id, targets=_matched(targets))
 
     assert tagged.column in {row["id"] for row in list_tag_targets(pii)}
 
@@ -1906,8 +1913,8 @@ def test_a_rule_matching_more_than_a_batch_labels_all_of_it(
 ) -> None:
     """Written a batch per transaction, under RonDB's cap on changed rows.
 
-    Five labels in batches of two: the last batch comes back short, which is
-    what ends the loop, and no batch repeats what an earlier one wrote.
+    Five labels in batches of two: three batches, the last one short because
+    the ids ran out, and no batch repeats what an earlier one wrote.
     """
     monkeypatch.setattr("auto_ontology.dal.tags.IN_QUERY_BATCH", 2)
     extras = {
@@ -2031,10 +2038,11 @@ def test_removing_first_lets_the_other_rule_take_the_label(tagged) -> None:
     narrowed = {TARGET_COLUMN: _columns_named("no-such%", tagged.table)}
     _sync(rule_id=owner, tag_ids=[tagged.tag], targets=matched)
 
-    remove_labels_no_longer_matched(rule_id=owner, targets=narrowed)
-    remove_labels_no_longer_matched(rule_id=other, targets=matched)
-    apply_labels_now_matched(rule_id=owner, tag_ids=[tagged.tag], targets=narrowed)
-    apply_labels_now_matched(rule_id=other, tag_ids=[tagged.tag], targets=matched)
+    narrowed_ids, matched_ids = _matched(narrowed), _matched(matched)
+    remove_labels_no_longer_matched(rule_id=owner, targets=narrowed_ids)
+    remove_labels_no_longer_matched(rule_id=other, targets=matched_ids)
+    apply_labels_now_matched(rule_id=owner, tag_ids=[tagged.tag], targets=narrowed_ids)
+    apply_labels_now_matched(rule_id=other, tag_ids=[tagged.tag], targets=matched_ids)
 
     assert tagged.items()[TARGET_COLUMN]["rule"]["id"] == other
 

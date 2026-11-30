@@ -8,12 +8,14 @@ SPDX-License-Identifier: Apache-2.0
 
 > **Hopsworks fork.** This fork runs Auto Ontology inside a Hopsworks project,
 > built by the `ontology` factory: the API and UI are one Python app
-> (`auto_ontology.hopsworks.launch.app`), ingest, compile, embed, reset and
-> import are Hopsworks jobs (`auto_ontology/jobs`), the store is the app's
-> RonDB tables, vectors live in feature groups with embedding indexes, sources
-> are Hopsworks data sources, and identity comes from the Hopsworks app proxy.
-> The Postgres, Vault, Next.js and Helm deployment described below does not
-> apply to it. Local development: `make ndb-up && make test`.
+> (`auto_ontology.hopsworks.launch.app`), ingest, compile, embed, reset,
+> import and resolve are Hopsworks jobs (`auto_ontology/jobs`), the ontology is
+> a relate graph store with a relate vectors store beside it, the app's RonDB
+> tables hold the operational state, sources are Hopsworks data sources, and
+> identity comes from the Hopsworks app proxy. The Postgres, Vault, Next.js and
+> Helm deployment described below does not apply to it. What the fork changed,
+> with its benchmark results, is in [RELEASE_NOTES.md](./RELEASE_NOTES.md).
+> Local development: `make ndb-up && make test`.
 
 [![#1 on the BEAVER leaderboard](https://img.shields.io/badge/BEAVER_leaderboard-%231-76b900)](https://beaverbench.github.io/#leaderboard)
 [![#1 on the BIRD-Interact leaderboard](https://img.shields.io/badge/BIRD--Interact_leaderboard-%231-76b900)](https://bird-interact.github.io/)

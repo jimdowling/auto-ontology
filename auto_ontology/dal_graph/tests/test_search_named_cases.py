@@ -19,7 +19,7 @@ from typing import Any
 
 import pytest
 
-from auto_ontology.dal_graph import search, tags
+from auto_ontology.dal import search, tags
 from auto_ontology.dal_graph.tests import search_scenario as scenario
 from auto_ontology.dal_graph.tests import support
 from auto_ontology.store import cypher, graph_schema, provenance
@@ -79,7 +79,7 @@ def _stamp(props: dict[str, Any] | None) -> dict[str, Any]:
 
 
 def _rule(ids: Ids, name: str, tag: str = "finance") -> str:
-    from auto_ontology.dal_graph import rules
+    from auto_ontology.dal import rules
 
     return rules.create_rule(
         name=name,
@@ -628,7 +628,7 @@ def test_removal_takes_back_only_the_rules_own_labels(job: Writer, ids: Ids) -> 
 def test_taking_pii_back_cascades_onto_the_attributes_as_the_rule(
     job: Writer, ids: Ids
 ) -> None:
-    from auto_ontology.dal_graph import pii
+    from auto_ontology.dal import pii
 
     rule_id = _rule(ids, "qk pii sweep", tag="pii")
     email = _column(ids, "public.qk_customers.qk_email")

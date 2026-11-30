@@ -38,7 +38,7 @@ def remove_database(run: Run, database_name: str) -> None:
     :meth:`Run.publish` raise; with the ontology on relate, an error before
     the publication leaves the graph as it was and the vectors untouched."""
     if run.publishes:
-        from auto_ontology.dal_graph.reset import delete_all_graph, delete_all_vectors
+        from auto_ontology.dal.reset import delete_all_graph, delete_all_vectors
 
         delete_all_graph(database_name)
         run.publish(f"the removal of {database_name}")
@@ -56,7 +56,7 @@ def reset_semantic(run: Run, database_name: str | None) -> bool:
     module. Raises what the deletes, the compile and the run raise.
     """
     if run.publishes:
-        from auto_ontology.dal_graph.reset import (
+        from auto_ontology.dal.reset import (
             delete_semantic_graph,
             delete_semantic_vectors,
         )

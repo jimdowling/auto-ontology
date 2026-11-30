@@ -27,8 +27,8 @@ a search. Where an object has several links of a kind, the choice is fixed:
   PqlAnalysis      no database: retrieved for PQL generation, unscoped
 
 The text templates are today's builders' (``semantic.embed._build_rows``,
-``utils.embedding_rows``, ``dal_graph.sql_attributes``,
-``dal_graph.custom_analyses``, ``dal_graph.pql_analyses``). A change of a
+``utils.embedding_rows``, ``dal.sql_attributes``,
+``dal.custom_analyses``, ``dal.pql_analyses``). A change of a
 kind's text or metadata bumps its renderer's version, which changes every
 fingerprint of the kind, so the next reconciliation embeds them again.
 """
@@ -41,7 +41,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from auto_ontology.dal.schema import ANALYSIS_STATE_CERTIFIED
-from auto_ontology.dal_graph.custom_analyses import _semantic_query_text
+from auto_ontology.dal.custom_analyses import _semantic_query_text
 from auto_ontology.semantic.embed import SAMPLE_VALUES_MARKER
 from auto_ontology.store import cypher, graph_schema
 from auto_ontology.utils.embedding_rows import (

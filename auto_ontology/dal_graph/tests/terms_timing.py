@@ -179,7 +179,7 @@ def _families_rondb(rows: list[dict[str, Any]]) -> None:
 
 
 def _families_relate(rows: list[dict[str, Any]]) -> None:
-    from auto_ontology.dal_graph import term_families
+    from auto_ontology.dal import term_families
 
     _families_by_database(rows, term_families.replace_term_families)
 

@@ -19,7 +19,7 @@ from typing import Any
 import pytest
 import relate
 
-from auto_ontology.dal_graph import pii, rules, tags
+from auto_ontology.dal import pii, rules, tags
 from auto_ontology.dal_graph.tests import governance_scenario as scenario
 from auto_ontology.dal_graph.tests import support
 from auto_ontology.store import cypher, graph_schema, provenance

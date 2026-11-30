@@ -778,7 +778,7 @@ def rondb() -> SearchImplementation:
 
 
 def relate() -> SearchImplementation:
-    from auto_ontology.dal_graph import pii, rules, search, tags
+    from auto_ontology.dal import pii, rules, search, tags
     from auto_ontology.store import provenance
     from auto_ontology.store.context import graph_transaction
 

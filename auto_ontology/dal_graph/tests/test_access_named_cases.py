@@ -21,9 +21,9 @@ import pytest
 import relate
 from fastapi import HTTPException, Request
 
-from auto_ontology.dal_graph import groups, owners, users, zones
-from auto_ontology.dal_graph import datasources as ds
-from auto_ontology.dal_graph.catalog.store import db as catalog_db
+from auto_ontology.dal import groups, owners, users, zones
+from auto_ontology.dal import datasources as ds
+from auto_ontology.catalog.store import db as catalog_db
 from auto_ontology.dal_graph.tests import support
 from auto_ontology.hopsworks.identity import Caller
 from auto_ontology.server import owners as server_owners
@@ -547,8 +547,8 @@ def test_every_node_an_edit_route_writes_is_an_edit_subject(
     """The routes check an edit only when ``edit_subject`` names the node:
     ``PATCH /api/nodes/{id}`` and the tag target routes are open to readers,
     so a label missing here is an edit a reader makes unchecked."""
-    from auto_ontology.dal_graph.datasources import _NODE_LABELS
-    from auto_ontology.dal_graph.tags import _TARGET_LABELS
+    from auto_ontology.dal.datasources import _NODE_LABELS
+    from auto_ontology.dal.tags import _TARGET_LABELS
 
     ids = {
         "Database": catalog["db1"],

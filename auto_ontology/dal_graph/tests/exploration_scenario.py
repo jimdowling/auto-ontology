@@ -484,7 +484,7 @@ def read_public(impl: ExplorationImplementation, graph: Graph) -> dict[str, Any]
     """Every Exploration read, on what the scenario made."""
     e = impl.exploration
     users = importlib.import_module(
-        "auto_ontology.dal_graph.users"
+        "auto_ontology.dal.users"
         if impl.name == "relate"
         else "auto_ontology.dal.users"
     )

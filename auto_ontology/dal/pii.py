@@ -2,18 +2,22 @@
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Persistence operations for automatic PII classification."""
+"""Persistence for automatic PII classification: the ``PII`` tag on columns,
+carried onto the attributes built from them and taken off again, and the
+value profiles of tagged columns withheld.
+
+The source of truth is the label on the column, whoever applied it. A
+ColumnAttribute is built from a column by ``HAS_ATTRIBUTE``; a SqlAttribute
+reads one through its statement, ``HAS_SQL`` then ``SQL``. Either takes part
+only as a property of a Term (``PROPERTY_OF``), and is handled once: its
+``pii_processed`` says so, and is cleared again when the column loses the tag.
+"""
 
 from __future__ import annotations
 
 from typing import Any
 
-from sqlalchemy import ColumnElement, Select, and_, delete, literal, or_, select
-
-from auto_ontology.dal import schema as s
-from auto_ontology.dal.datasources import INLINE_VALUE_PROFILE_COLUMNS
-from auto_ontology.dal.ops import chunks, update_returning
-from auto_ontology.dal.session import IN_QUERY_BATCH, store, write_transaction
+from auto_ontology.dal.datasources import VALUE_PROFILE_COLUMNS
 from auto_ontology.dal.tags import (
     PII_TAG_NAME,
     TARGET_COLUMN,
@@ -23,441 +27,242 @@ from auto_ontology.dal.tags import (
     get_tag_by_name,
     insert_labels,
 )
+from auto_ontology.store import cypher
+from auto_ontology.store.context import graph_transaction
 
 
 def mark_columns_pii_processed(column_ids: list[str]) -> int:
-    """Mark successfully classified catalog columns as processed.
-
-    Returns how many were not marked already. Ids are updated in batches of
-    :data:`IN_QUERY_BATCH`, each its own transaction. A first ingest of a large
-    catalog can have more columns than one RonDB transaction may change, and
-    one update over all of them would fail -- silently, since ingest swallows a
-    detection failure, and permanently, since nothing would then be marked
-    processed to shrink the next pass.
-    """
-
-    marked = 0
-    for chunk in chunks(column_ids, IN_QUERY_BATCH):
-        marked += len(
-            update_returning(
-                s.catalog_column,
-                and_(
-                    s.catalog_column.c.id.in_(chunk),
-                    s.catalog_column.c.pii_processed.is_(False),
-                ),
-                {"pii_processed": True},
-                [s.catalog_column.c.id],
-            )
-        )
-    return marked
+    """Mark classified columns as processed and return how many were not
+    already. Each batch of :data:`~auto_ontology.store.cypher.BATCH` ids is
+    one statement."""
+    rows = cypher.write_rows(
+        "UNWIND $rows AS id\n"
+        "MATCH (c:Column {id: id})\n"
+        "WHERE NOT coalesce(c.pii_processed, false)\n"
+        + cypher.changing("c", "SET c.pii_processed = true")
+        + "\nRETURN count(c) AS marked",
+        dict.fromkeys(column_ids),
+    )
+    return sum(int(row["marked"]) for row in rows)
 
 
 def pii_tagged_column_ids(column_ids: list[str]) -> set[str]:
-    """The subset of *column_ids* that carry the shared ``PII`` tag.
-
-    Read from the label on the column, so a hand-applied tag counts exactly
-    like a detector one. Empty when no column was ever tagged ``PII`` (the tag
-    does not exist yet). Batched by :data:`IN_QUERY_BATCH` for the same
-    bind-parameter limit as :func:`mark_columns_pii_processed`.
-    """
-    ids = [column_id for column_id in column_ids if column_id]
+    """The subset of *column_ids* that carry the ``PII`` tag, however it got
+    there. Empty when there is no ``PII`` tag."""
+    ids = [column_id for column_id in dict.fromkeys(column_ids) if column_id]
     if not ids:
         return set()
     pii_tag = get_tag_by_name(PII_TAG_NAME)
     if pii_tag is None:
         return set()
-
-    tagged: set[str] = set()
-    for offset in range(0, len(ids), IN_QUERY_BATCH):
-        chunk = ids[offset : offset + IN_QUERY_BATCH]
-        rows = store().query_read(
-            select(s.tag_target.c.column_id).where(
-                s.tag_target.c.tag_id == str(pii_tag["id"]),
-                s.tag_target.c.column_id.in_(chunk),
-            )
-        )
-        tagged.update(str(row["column_id"]) for row in rows)
-    return tagged
-
-
-def _pii_column_scope(
-    column_ids: list[str] | None,
-) -> tuple[ColumnElement[bool], list[list[str] | None]] | None:
-    """The "column is tagged ``PII``" condition, and the id chunks to apply it to.
-
-    ``None`` when there is nothing to do: no ``PII`` tag exists yet, or
-    *column_ids* names no column. A ``None`` chunk means the whole catalog.
-    """
-    pii_tag = get_tag_by_name(PII_TAG_NAME)
-    if pii_tag is None:
-        return None
-    tagged = (
-        select(literal(1))
-        .where(
-            s.tag_target.c.tag_id == str(pii_tag["id"]),
-            s.tag_target.c.column_id == s.catalog_column.c.id,
-        )
-        .exists()
+    rows = cypher.read_rows(
+        "UNWIND $rows AS id\n"
+        "MATCH (c:Column {id: id})\n"
+        "MATCH (c)-[:TAGGED]->(g:Tag)\n"
+        "WHERE g.id = $tag_id\n"
+        "RETURN c.id AS id",
+        ids,
+        tag_id=str(pii_tag["id"]),
     )
+    return {str(row["id"]) for row in rows}
+
+
+def _tagged_columns(column_ids: list[str] | None, tail: str) -> list[dict[str, Any]]:
+    """The rows of *tail*, which goes on from a ``PII``-tagged column ``c``:
+    every such column, or those among *column_ids*. Nothing when there is no
+    ``PII`` tag or *column_ids* names no column."""
+    pii_tag = get_tag_by_name(PII_TAG_NAME)
+    if pii_tag is None:
+        return []
+    tag_id = str(pii_tag["id"])
     if column_ids is None:
-        return tagged, [None]
-    ids = [column_id for column_id in column_ids if column_id]
-    if not ids:
-        return None
-    return tagged, [
-        ids[offset : offset + IN_QUERY_BATCH]
-        for offset in range(0, len(ids), IN_QUERY_BATCH)
-    ]
+        return cypher.read(
+            f"MATCH (g:Tag {{id: $tag_id}})\nMATCH (c:Column)-[:TAGGED]->(g)\n{tail}",
+            tag_id=tag_id,
+        )
+    ids = [column_id for column_id in dict.fromkeys(column_ids) if column_id]
+    return cypher.read_rows(
+        "UNWIND $rows AS id\n"
+        "MATCH (c:Column {id: id})\n"
+        "MATCH (c)-[:TAGGED]->(g:Tag)\n"
+        f"WHERE g.id = $tag_id\n{tail}",
+        ids,
+        tag_id=tag_id,
+    )
 
 
 def clear_values_of_pii_columns(column_ids: list[str] | None = None) -> int:
-    """Null the value profile of ``PII``-tagged columns that still hold one.
+    """Remove the value profile, every property in
+    :data:`~auto_ontology.dal.datasources.VALUE_PROFILE_COLUMNS`, of the
+    ``PII``-tagged columns that still hold one, or of those among
+    *column_ids*. Returns how many were cleared; a second pass clears none.
 
-    Every field in :data:`~auto_ontology.dal.datasources.VALUE_PROFILE_COLUMNS`,
-    for every tagged column -- or only those among *column_ids* -- whose profile
-    is not already empty. Driven by the labels, like
-    :func:`tag_attributes_of_tagged_columns`, so a hand-applied or rule-applied
-    tag counts, and a column cleared once is not touched again: the pass is
-    idempotent and the first run is the backfill.
-
-    Returns how many columns were cleared.
+    Each batch of :data:`~auto_ontology.store.cypher.BATCH` columns is one
+    statement.
     """
-    scope = _pii_column_scope(column_ids)
-    if scope is None:
-        return 0
-    tagged, id_chunks = scope
-    holding = or_(
-        *(
-            s.catalog_column.c[name].is_not(None)
-            for name in INLINE_VALUE_PROFILE_COLUMNS
-        ),
-        select(literal(1))
-        .where(
-            s.catalog_column_values.c.column_id == s.catalog_column.c.id,
-            s.catalog_column_values.c.distinct_values.is_not(None),
+    holding = " OR ".join(f"c.{name} IS NOT NULL" for name in VALUE_PROFILE_COLUMNS)
+    ids = [
+        row["id"]
+        for row in _tagged_columns(
+            column_ids, f"WITH c WHERE {holding}\nRETURN c.id AS id"
         )
-        .exists(),
+    ]
+    cleared = ", ".join(f"c.{name} = null" for name in VALUE_PROFILE_COLUMNS)
+    cypher.write_rows(
+        "UNWIND $rows AS id\n"
+        "MATCH (c:Column {id: id})\n" + cypher.changing("c", f"SET {cleared}"),
+        ids,
     )
-
-    # The ids are read first, and cleared a batch per transaction: a first run
-    # over a large catalog can hold more tagged columns than one RonDB
-    # transaction may change.
-    ids: list[str] = []
-    for chunk in id_chunks:
-        conditions = [tagged, holding]
-        if chunk is not None:
-            conditions.append(s.catalog_column.c.id.in_(chunk))
-        ids.extend(
-            row["id"]
-            for row in store().query_read(
-                select(s.catalog_column.c.id).where(*conditions)
-            )
-        )
-    for batch in chunks(ids, IN_QUERY_BATCH):
-        with write_transaction():
-            store().query_write(
-                delete(s.catalog_column_values).where(
-                    s.catalog_column_values.c.column_id.in_(batch)
-                )
-            )
-            store().query_write(
-                s.catalog_column.update()
-                .where(s.catalog_column.c.id.in_(batch))
-                .values(dict.fromkeys(INLINE_VALUE_PROFILE_COLUMNS))
-            )
     return len(ids)
 
 
 def fetch_attributes_of_pii_columns(
     column_ids: list[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """The ColumnAttributes owned by ``PII``-tagged columns, wherever they live.
-
-    Every tagged column, or only those among *column_ids*, whatever their
-    profile holds: a vector embedded from the values outlives the catalog
-    clearing them, so this is what the semantic VDB is checked against.
-
-    Rows carry ``attribute_id``, ``table_id`` and ``database_name``.
-    """
-    scope = _pii_column_scope(column_ids)
-    if scope is None:
-        return []
-    tagged, chunks = scope
-
-    rows: list[dict[str, Any]] = []
-    for chunk in chunks:
-        conditions = [tagged]
-        if chunk is not None:
-            conditions.append(s.catalog_column.c.id.in_(chunk))
-        rows.extend(
-            dict(row)
-            for row in store().query_read(
-                select(
-                    s.column__has_attribute.c.attribute_id,
-                    s.catalog_table.c.id.label("table_id"),
-                    s.catalog_database.c.name.label("database_name"),
-                )
-                .select_from(
-                    s.column__has_attribute.join(
-                        s.catalog_column,
-                        s.catalog_column.c.id == s.column__has_attribute.c.column_id,
-                    )
-                    .join(
-                        s.catalog_table,
-                        s.catalog_table.c.id == s.catalog_column.c.table_id,
-                    )
-                    .join(
-                        s.catalog_schema,
-                        s.catalog_schema.c.id == s.catalog_table.c.schema_id,
-                    )
-                    .join(
-                        s.catalog_database,
-                        s.catalog_database.c.id == s.catalog_schema.c.database_id,
-                    )
-                )
-                .where(*conditions)
-            )
+    """``attribute_id``, ``table_id`` and ``database_name`` of every
+    ColumnAttribute a ``PII``-tagged column has, whatever its profile holds:
+    every tagged column, or those among *column_ids*. One row per column and
+    attribute, in no order."""
+    return [
+        dict(row)
+        for row in _tagged_columns(
+            column_ids,
+            "MATCH (c)-[:HAS_ATTRIBUTE]->(a:ColumnAttribute)\n"
+            "MATCH (t:Table)-[:CONTAINS]->(c)\n"
+            "MATCH (s:Schema)-[:CONTAINS]->(t)\n"
+            "MATCH (d:Database)-[:CONTAINS]->(s)\n"
+            "RETURN a.id AS attribute_id, t.id AS table_id, d.name AS database_name",
         )
-    return rows
+    ]
 
 
-def _column_attributes_of_tagged_columns(tag_id: str) -> Select:
-    """Ids of unprocessed ColumnAttributes whose column carries *tag_id*.
-
-    ``column__has_attribute`` only: that edge says the column *is* an instance of
-    the attribute. ``column__semantic_fk`` says the column merely references an
-    attribute describing a column elsewhere, so a PII foreign key must not make
-    the thing it points at PII.
-
-    Joined through the Term link because an attribute with no Term is invisible
-    app-wide and cannot be tagged through ``attach_tag`` either.
-
-    ``pii_processed`` is filtered here, so an attribute handled once is never a
-    candidate again -- which is what lets a person remove its tag for good.
-    """
-    return (
-        select(s.column__has_attribute.c.attribute_id.label("id"))
-        .select_from(
-            s.tag_target.join(
-                s.column__has_attribute,
-                s.column__has_attribute.c.column_id == s.tag_target.c.column_id,
-            )
-            .join(
-                s.column_attribute__term,
-                s.column_attribute__term.c.attribute_id
-                == s.column__has_attribute.c.attribute_id,
-            )
-            .join(
-                s.column_attribute,
-                s.column_attribute.c.id == s.column__has_attribute.c.attribute_id,
-            )
-        )
-        .where(
-            s.tag_target.c.tag_id == tag_id,
-            s.column_attribute.c.pii_processed.is_(False),
-        )
-        .distinct()
-    )
-
-
-def _sql_attributes_of_tagged_columns(tag_id: str) -> Select:
-    """Ids of unprocessed SqlAttributes whose SQL reads a column with *tag_id*.
-
-    Reached through the statement the attribute is computed by:
-    ``sql_attribute__sql`` -> ``sql_query__column`` -> the column. Term-linked
-    and unprocessed only, for the reasons on
-    :func:`_column_attributes_of_tagged_columns`.
-    """
-    return (
-        select(s.sql_attribute__sql.c.attribute_id.label("id"))
-        .select_from(
-            s.tag_target.join(
-                s.sql_query__column,
-                s.sql_query__column.c.column_id == s.tag_target.c.column_id,
-            )
-            .join(
-                s.sql_attribute__sql,
-                s.sql_attribute__sql.c.sql_query_id
-                == s.sql_query__column.c.sql_query_id,
-            )
-            .join(
-                s.sql_attribute__term,
-                s.sql_attribute__term.c.attribute_id
-                == s.sql_attribute__sql.c.attribute_id,
-            )
-            .join(
-                s.sql_attribute,
-                s.sql_attribute.c.id == s.sql_attribute__sql.c.attribute_id,
-            )
-        )
-        .where(
-            s.tag_target.c.tag_id == tag_id,
-            s.sql_attribute.c.pii_processed.is_(False),
-        )
-        .distinct()
-    )
+#: The unprocessed attributes of a Term built from a column carrying
+#: ``$tag_id``, by kind. ``HAS_ATTRIBUTE`` only: a ``SEMANTIC_FK`` says the
+#: column references an attribute described elsewhere, which a PII key does
+#: not make PII.
+_CANDIDATES = {
+    TARGET_COLUMN_ATTRIBUTE: (
+        "ColumnAttribute",
+        "MATCH (g:Tag {id: $tag_id})\n"
+        "MATCH (c:Column)-[:TAGGED]->(g)\n"
+        "MATCH (c)-[:HAS_ATTRIBUTE]->(a:ColumnAttribute)\n"
+        "WHERE NOT coalesce(a.pii_processed, false)\n"
+        "  AND EXISTS { (a)-[:PROPERTY_OF]->(:Term) }\n"
+        "RETURN DISTINCT a.id AS id",
+    ),
+    TARGET_SQL_ATTRIBUTE: (
+        "SqlAttribute",
+        "MATCH (g:Tag {id: $tag_id})\n"
+        "MATCH (c:Column)-[:TAGGED]->(g)\n"
+        "MATCH (q:Sql)-[:SQL]->(c)\n"
+        "MATCH (a:SqlAttribute)-[:HAS_SQL]->(q)\n"
+        "WHERE NOT coalesce(a.pii_processed, false)\n"
+        "  AND EXISTS { (a)-[:PROPERTY_OF]->(:Term) }\n"
+        "RETURN DISTINCT a.id AS id",
+    ),
+}
 
 
 def tag_attributes_of_tagged_columns(tag_id: str) -> tuple[int, int]:
-    """Copy *tag_id* from tagged columns onto the attributes built from them.
+    """Copy *tag_id* from tagged columns onto the attributes built from them,
+    and return ``(column_attributes, sql_attributes)`` newly labelled.
 
-    Returns ``(column_attributes, sql_attributes)`` newly labelled.
-
-    Each attribute is handled **once**. A candidate is an attribute with
-    ``pii_processed`` false that is built from a column carrying *tag_id*; it is
-    labelled (unless it already is) and then marked processed. It is never a
-    candidate again, so a person who removes the label has overridden it for
-    good -- the same rule ``catalog_column.pii_processed`` gives columns.
-
-    An attribute built from no tagged column is left unprocessed, so it is still
-    picked up if one of its columns is tagged later.
-
-    The source of truth is the label on the column itself, not the detector's
-    verdict. A column a person tagged by hand propagates exactly like one the
-    detector tagged, and this does not depend on the column's own
-    ``pii_processed`` -- which matters because attributes are written by
-    semantic compilation, *after* the ingest that classified the column.
-
-    Additive on ingest/compile. Taking the tag off a column is the other
-    exception -- see :func:`untag_attributes_of_column` -- as is a rewritten
-    SqlAttribute expression that no longer reads a tagged column
-    (:func:`realign_sql_attribute_pii`).
-
-    Labels carry no ``tagged_by`` and no ``rule_id``, which the UI reads as
-    "Auto Generated". A label already on the attribute keeps its source.
-
-    Each batch of :data:`IN_QUERY_BATCH` candidates is labelled and marked
-    processed in one transaction, so a failure keeps the batches before it and
-    the next pass continues with the rest.
+    Each candidate (:data:`_CANDIDATES`) is labelled unless it already is, by
+    nobody and no rule, and marked processed, so it is never a candidate
+    again: a label a person takes off stays off. An attribute built from no
+    tagged column stays unprocessed. Each batch of
+    :data:`~auto_ontology.store.cypher.BATCH` candidates is one unit.
     """
     applied: list[int] = []
-    for kind, attribute, candidates in (
-        (
-            TARGET_COLUMN_ATTRIBUTE,
-            s.column_attribute,
-            _column_attributes_of_tagged_columns,
-        ),
-        (
-            TARGET_SQL_ATTRIBUTE,
-            s.sql_attribute,
-            _sql_attributes_of_tagged_columns,
-        ),
-    ):
-        # Read into Python rather than embedded in the update: MySQL refuses an
-        # UPDATE whose WHERE reads the table it updates, and the candidates are
-        # filtered on the attribute's own `pii_processed`.
-        ids = [row["id"] for row in store().query_read(candidates(tag_id))]
+    for kind, (label, candidates) in _CANDIDATES.items():
+        ids = [row["id"] for row in cypher.read(candidates, tag_id=tag_id)]
         labelled = 0
-        for batch in chunks(ids, IN_QUERY_BATCH):
-            with write_transaction():
+        for batch in cypher.batches(ids):
+            with graph_transaction():
                 labelled += insert_labels(kind, [tag_id], batch)
-                store().query_write(
-                    attribute.update()
-                    .where(attribute.c.id.in_(batch))
-                    .values(pii_processed=True)
+                cypher.write_rows(
+                    "UNWIND $rows AS id\n"
+                    f"MATCH (a:{label} {{id: id}})\n"
+                    + cypher.changing("a", "SET a.pii_processed = true"),
+                    batch,
                 )
         applied.append(labelled)
     return applied[0], applied[1]
 
 
 def _sql_attribute_reads_tagged_column(attr_id: str, tag_id: str) -> bool:
-    """True when any SQL for *attr_id* still reads a column carrying *tag_id*."""
     return bool(
-        store().query_read(
-            select(s.sql_attribute__sql.c.attribute_id)
-            .select_from(
-                s.tag_target.join(
-                    s.sql_query__column,
-                    s.sql_query__column.c.column_id == s.tag_target.c.column_id,
-                ).join(
-                    s.sql_attribute__sql,
-                    s.sql_attribute__sql.c.sql_query_id
-                    == s.sql_query__column.c.sql_query_id,
-                )
-            )
-            .where(
-                s.tag_target.c.tag_id == tag_id,
-                s.sql_attribute__sql.c.attribute_id == attr_id,
-            )
-            .limit(1)
+        cypher.read(
+            "MATCH (a:SqlAttribute {id: $attr_id})\n"
+            "MATCH (g:Tag {id: $tag_id})\n"
+            "MATCH (a)-[:HAS_SQL]->(q:Sql)\n"
+            "MATCH (q)-[:SQL]->(c:Column)\n"
+            "MATCH (c)-[:TAGGED]->(g)\n"
+            "RETURN a.id AS id LIMIT 1",
+            attr_id=attr_id,
+            tag_id=tag_id,
         )
     )
 
 
 def realign_sql_attribute_pii(attr_id: str, tag_id: str | None) -> bool:
-    """Drop *tag_id* after an expression rewrite if the SQL no longer reads it.
+    """Drop *tag_id* from a SQL attribute whose SQL no longer reads a column
+    carrying it.
 
-    Returns True when the SQL does not read a column carrying *tag_id*: the
-    label is taken off (if present) and ``pii_processed`` is cleared so a
-    later tag on one of the new columns can still propagate. Returns False
-    when the SQL still reads a tagged column: the label and the processed
-    flag stay. *tag_id* None means there is no such tag, so no column can
-    carry it.
+    Returns ``True`` when the SQL reads no such column: the label is taken off
+    if present and ``pii_processed`` is cleared, so a later tag on one of its
+    columns can still propagate. Returns ``False``, changing nothing, when it
+    still reads one. *tag_id* ``None`` means there is no such tag.
     """
     if tag_id is not None and _sql_attribute_reads_tagged_column(attr_id, tag_id):
         return False
-    with write_transaction():
+    with graph_transaction():
         if tag_id is not None:
             detach_tag(tag_id=tag_id, kind=TARGET_SQL_ATTRIBUTE, item_id=attr_id)
-        store().query_write(
-            s.sql_attribute.update()
-            .where(s.sql_attribute.c.id == attr_id)
-            .values(pii_processed=False)
+        cypher.write(
+            "MATCH (a:SqlAttribute {id: $attr_id})\n"
+            + cypher.changing("a", "SET a.pii_processed = false"),
+            attr_id=attr_id,
         )
     return True
 
 
 def untag_attributes_of_column(column_id: str, tag_id: str) -> None:
-    """Drop *tag_id* from attributes of *column_id* after the column lost it.
+    """Drop *tag_id* from the attributes of *column_id* after the column lost it.
 
-    Call this *after* the column's own label is gone.
-
-    Every ColumnAttribute this column *is* (``column__has_attribute``, not a
-    semantic FK) loses the label and ``pii_processed`` is cleared so a later
-    tag on the column can still propagate. SQL attributes whose query reads
-    this column are realigned: the label stays if they still read another
-    tagged column.
-
-    One transaction: a later SQL realign must not leave column attributes
-    already untagged if it fails. Nested :func:`write_transaction` calls
-    reuse this one.
+    Call this after the column's own label is gone. Every ColumnAttribute the
+    column has by ``HAS_ATTRIBUTE`` loses the label and its ``pii_processed``;
+    a SQL attribute whose statement reads the column keeps the label only
+    while it still reads another tagged column. One unit.
     """
-    with write_transaction():
+    with graph_transaction():
         column_attr_ids = [
-            row["attribute_id"]
-            for row in store().query_read(
-                select(s.column__has_attribute.c.attribute_id).where(
-                    s.column__has_attribute.c.column_id == column_id
-                )
+            row["id"]
+            for row in cypher.read(
+                "MATCH (c:Column {id: $column_id})\n"
+                "MATCH (c)-[:HAS_ATTRIBUTE]->(a:ColumnAttribute)\n"
+                "RETURN a.id AS id",
+                column_id=column_id,
             )
         ]
         sql_attr_ids = [
-            row["attribute_id"]
-            for row in store().query_read(
-                select(s.sql_attribute__sql.c.attribute_id)
-                .select_from(
-                    s.sql_attribute__sql.join(
-                        s.sql_query__column,
-                        s.sql_query__column.c.sql_query_id
-                        == s.sql_attribute__sql.c.sql_query_id,
-                    )
-                )
-                .where(s.sql_query__column.c.column_id == column_id)
-                .distinct()
+            row["id"]
+            for row in cypher.read(
+                "MATCH (c:Column {id: $column_id})\n"
+                "MATCH (q:Sql)-[:SQL]->(c)\n"
+                "MATCH (a:SqlAttribute)-[:HAS_SQL]->(q)\n"
+                "RETURN DISTINCT a.id AS id",
+                column_id=column_id,
             )
         ]
-        if column_attr_ids:
-            for attr_id in column_attr_ids:
-                detach_tag(
-                    tag_id=tag_id,
-                    kind=TARGET_COLUMN_ATTRIBUTE,
-                    item_id=attr_id,
-                )
-            store().query_write(
-                s.column_attribute.update()
-                .where(s.column_attribute.c.id.in_(column_attr_ids))
-                .values(pii_processed=False)
-            )
+        for attr_id in column_attr_ids:
+            detach_tag(tag_id=tag_id, kind=TARGET_COLUMN_ATTRIBUTE, item_id=attr_id)
+        cypher.write_rows(
+            "UNWIND $rows AS id\n"
+            "MATCH (a:ColumnAttribute {id: id})\n"
+            + cypher.changing("a", "SET a.pii_processed = false"),
+            column_attr_ids,
+        )
         for attr_id in sql_attr_ids:
             realign_sql_attribute_pii(attr_id, tag_id)
 
@@ -465,12 +270,9 @@ def untag_attributes_of_column(column_id: str, tag_id: str) -> None:
 def untag_attributes_of_columns_being_deleted(column_ids: list[str]) -> None:
     """Drop PII from attributes before *column_ids* leave the catalog.
 
-    Ingest deletes dropped columns (and whole tables/schemas) without going
-    through the tags API. The database then cascades the column's own label and
-    the SQL / HAS_ATTRIBUTE edges, which would leave PII on the attributes.
-    Take PII off the columns first so SQL realign does not still see them as
-    tagged, then reuse :func:`untag_attributes_of_column`. One transaction
-    covers every detach and every untag; nested scopes reuse it.
+    PII comes off the columns first, so a SQL attribute is not kept labelled
+    by a column that is about to go. One unit. Nothing happens when there is
+    no ``PII`` tag.
     """
     ids = list(dict.fromkeys(column_id for column_id in column_ids if column_id))
     if not ids:
@@ -479,7 +281,7 @@ def untag_attributes_of_columns_being_deleted(column_ids: list[str]) -> None:
     if pii_tag is None:
         return
     pii_id = str(pii_tag["id"])
-    with write_transaction():
+    with graph_transaction():
         for column_id in ids:
             detach_tag(tag_id=pii_id, kind=TARGET_COLUMN, item_id=column_id)
         for column_id in ids:

@@ -2,36 +2,55 @@
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Write an extracted catalog into the store, diffing against what is there."""
+"""Write an extracted catalog into the store, diffing against what is there.
 
-from datetime import datetime, timezone
+The storage-agnostic steps it calls (``parse_df``, ``add_schema``,
+``populate_queries`` and the diff) import their store functions from
+``auto_ontology.catalog.store`` and hand work to thread pools without the
+graph binding. Until those imports are switched to this package and their
+submissions wrapped in ``carry()``, this module only works where both have
+been arranged from outside, as the tests of this package do.
+"""
+
 import logging
 import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from typing import Any
 
+import pandas as pd
+
+from auto_ontology.catalog.model.schema import Schema
+from auto_ontology.catalog.parsers import schemas_parser
+from auto_ontology.catalog.services.schema import add_schema
+from auto_ontology.catalog.sql_parse import populate_queries
 from auto_ontology.catalog.store.db import (
     db_exists,
-    update_node_property,
     delete_schema,
     update_diff_from_existing_schema,
+    update_node_property,
 )
 from auto_ontology.catalog.store.indexes import add_indices
-from concurrent.futures import ThreadPoolExecutor
-from auto_ontology.catalog.parsers import schemas_parser
-from auto_ontology.catalog.sql_parse import populate_queries
 from auto_ontology.catalog.store.schemas import (
-    get_schemas_ids_and_names,
+    _replace_pks,
     add_fks,
-    add_pks,
     delete_old_fks,
-    reset_pks,
+    get_schemas_ids_and_names,
 )
-from auto_ontology.catalog.services.schema import add_schema
-from auto_ontology.dal.session import write_transaction
+from auto_ontology.store.context import carry, graph_transaction
 
 logger = logging.getLogger(__name__)
 
 
-def populate_tabular_data(data, num_workers, dialect):
+def populate_tabular_data(
+    data: dict[str, Any], num_workers: int, dialect: str
+) -> dict[str, Schema]:
+    """Write one database's extracted catalog and return its schemas by
+    lowered name; ``{}`` when the source has no table.
+
+    *data* holds ``tables``, ``columns`` and ``database_name``, and optionally
+    ``fks``, ``pks`` and ``queries``.
+    """
     logger.info("Using Dialect: " + dialect)
 
     add_indices()
@@ -60,7 +79,15 @@ def populate_tabular_data(data, num_workers, dialect):
     return all_schemas
 
 
-def populate_db(tables_df, columns_df, database, num_workers):
+def populate_db(
+    tables_df: pd.DataFrame, columns_df: pd.DataFrame, database: str, num_workers: int
+) -> dict[str, Schema]:
+    """Write the schemas, tables and columns of *database*.
+
+    A database not stored yet, or stored without a schema, is loaded whole. A
+    stored one is diffed schema by schema: new schemas added, schemas the
+    source lost deleted, the rest updated. ``pulled`` is stamped at the end.
+    """
     schemas, db_node = schemas_parser.parse_df(
         tables_df, columns_df, database_name=database
     )
@@ -105,19 +132,15 @@ def populate_db(tables_df, columns_df, database, num_workers):
     for schema in schemas_to_update:
         schema.get_db_node().replace_id(existing_db_id)
     with ThreadPoolExecutor(num_workers) as executor:
-        # list() is load-bearing: executor.map returns a lazy iterator, and an
-        # exception raised in a worker is stored in its future and re-raised
-        # only when that future is consumed. Left unconsumed, every failure to
-        # update a schema was discarded in silence -- which is how the column
-        # diff could raise on every single re-ingest without anyone noticing.
+        # list() is load-bearing: an exception raised in a worker is re-raised
+        # only when its result is consumed.
         list(
             executor.map(
-                lambda schema: _update_schema(schema, latest_timestamp),
+                carry(lambda schema: _update_schema(schema, latest_timestamp)),
                 schemas_to_update,
             )
         )
 
-    # delete existing - new
     schemas_to_delete = [
         schema_name.lower()
         for schema_name in existing_schema_names
@@ -143,30 +166,24 @@ def populate_db(tables_df, columns_df, database, num_workers):
     return schemas
 
 
-def populate_fks(fks, database_name: str):
+def populate_fks(fks: pd.DataFrame | None, database_name: str) -> None:
+    """Record the source's foreign keys and drop the ones it no longer has,
+    as one unit."""
     logger.info("Adding FKs.")
     last_seen = datetime.now(timezone.utc)
-    # One unit: between the insert and the sweep, the catalog holds both the
-    # new FKs and the superseded ones. Failing there is less destructive than
-    # the pk case below -- a re-ingest corrects it -- but the window is the
-    # same and so is the fix.
-    with write_transaction():
+    with graph_transaction():
         add_fks(fks, last_seen, database_name)
         delete_old_fks(last_seen, database_name)
 
 
-def populate_pks(pks, database_name: str):
+def populate_pks(pks: pd.DataFrame | None, database_name: str) -> None:
+    """Replace every table's primary key in *database_name*, as one unit: a
+    failure in between would leave every table without one."""
     logger.info("Adding PKs.")
-    # `reset_pks` NULLs the pk of every table in the database before `add_pks`
-    # writes the new ones. Autocommitted separately, a failure in between --
-    # a dropped connection, a bad row -- leaves *every* table with pk = NULL
-    # and nothing to recover it but a full re-ingest. The prediction graph keys
-    # its entities on pk, so those tables silently stop being usable.
-    with write_transaction():
-        reset_pks(database_name)
-        add_pks(pks, database_name)
+    with graph_transaction():
+        _replace_pks(pks, database_name)
 
 
-def _update_schema(schema, latest_timestamp):
+def _update_schema(schema: Schema, latest_timestamp: datetime) -> None:
     update_diff_from_existing_schema(schema, latest_timestamp)
     logger.info(f"Updated schema {schema.get_schema_name()} to db.")

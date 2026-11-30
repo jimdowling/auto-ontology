@@ -2,87 +2,84 @@
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Zone CRUD.
+"""Zones: named grants of catalog databases, schemas and tables.
 
-Two things are less obvious than they look, and both are load-bearing:
+A zone is a ``Zone`` node with a ``ZONE_OF`` relationship to each database,
+schema or table it grants. Deleting a catalog node takes its ``ZONE_OF``
+relationships with it, as the cascade on ``zone_target`` did, and leaves the
+zone.
 
-**Zone targets are polymorphic.** A zone can point at a database, a schema or a
-table, and callers hand over a flat list of ids without saying which is which —
-the graph did not need to know. Here each id has to be classified before it can
-be written to the right column of ``zone_target``, so
-:func:`_classify_items` resolves them in one query per tier.
+Two rules of ``auto_ontology.dal.zones`` hold here:
 
-**Zone names are unique in a way no column constraint expresses**:
-case-insensitively on the trimmed name, and only among zones sharing a database
-with the zone's own items. Enforced in application code because a ``UNIQUE``
-column would be wrong in both directions at once — see the comment on
-``zone.name`` in ``auto_ontology/dal/schema.py``.
+* **Targets are polymorphic.** Callers pass a flat list of ids; each is looked
+  up under the three labels, and an id that names none of them is dropped.
+* **Names are unique per database.** Case-insensitively on the trimmed name,
+  among the zones that share a database with the zone's items; with no item in
+  any database, among all zones. No constraint can state it, so the DAL checks
+  it, inside the write's transaction.
+
+``zone_covers_table`` of ``auto_ontology.dal.zones`` is a SQL predicate for
+another module's query and has no counterpart here: a caller that needs the
+zones covering some tables passes them to :func:`fetch_table_zones_map`.
 """
 
 from __future__ import annotations
 
-import logging
 from typing import Any
 
-from sqlalchemy import distinct, func, or_, select
-
-from auto_ontology.dal import schema as s
-from auto_ontology.dal.ops import delete_returning, insert_returning, update_returning
-from auto_ontology.dal.session import store, write_transaction
+from auto_ontology.dal.users import resolve_accessible_catalog_ids
 from auto_ontology.server.zones.utils import format_zone
+from auto_ontology.store import cypher, graph_schema
+from auto_ontology.store.context import graph_transaction
 
-logger = logging.getLogger(__name__)
-
-#: API label for each tier, as callers expect to receive it.
-_API_LABEL = {"database": "database", "schema": "schema", "table": "table"}
+#: The API's name for each tier, with its label, in the order items are listed.
+_TIERS = (
+    ("database", graph_schema.DATABASE),
+    ("schema", graph_schema.SCHEMA),
+    ("table", graph_schema.TABLE),
+)
+_TIER_OF = {label: tier for tier, label in _TIERS}
+_EDITABLE = ("name", "description", "color")
 
 
 def _classify_items(item_ids: list[str]) -> dict[str, list[str]]:
-    """Sort a flat list of ids into the tier each belongs to.
-
-    Ids that match nothing are dropped: linking a zone to something that no
-    longer exists is a no-op, not an error.
-    """
-    if not item_ids:
-        return {"database": [], "schema": [], "table": []}
-
-    ids = list(item_ids)
-    found: dict[str, list[str]] = {}
-    for tier, table in (
-        ("database", s.catalog_database),
-        ("schema", s.catalog_schema),
-        ("table", s.catalog_table),
-    ):
-        rows = store().query_read(select(table.c.id).where(table.c.id.in_(ids)))
-        found[tier] = [r["id"] for r in rows]
+    """The ids of *item_ids* that name a database, a schema or a table, by
+    tier, each once. An id that names none is dropped."""
+    found: dict[str, list[str]] = {tier: [] for tier, _ in _TIERS}
+    ids = list(dict.fromkeys(item_ids))
+    if not ids:
+        return found
+    for tier, label in _TIERS:
+        found[tier] = [
+            row["id"]
+            for row in cypher.read_rows(
+                f"UNWIND $rows AS id MATCH (n:{label} {{id: id}}) RETURN n.id AS id",
+                ids,
+            )
+        ]
     return found
 
 
-def _databases_for_items(item_ids: list[str]) -> list[str]:
+def _databases_for_items(item_ids: list[str]) -> set[str]:
     """The databases the given items belong to, at whatever tier they sit."""
-    if not item_ids:
-        return []
-
-    rows = store().query_read(
-        select(distinct(s.catalog_database.c.id).label("id"))
-        .select_from(
-            s.catalog_database.outerjoin(
-                s.catalog_schema,
-                s.catalog_schema.c.database_id == s.catalog_database.c.id,
-            ).outerjoin(
-                s.catalog_table,
-                s.catalog_table.c.schema_id == s.catalog_schema.c.id,
-            )
-        )
-        .where(
-            or_(
-                s.catalog_database.c.id.in_(item_ids),
-                s.catalog_schema.c.id.in_(item_ids),
-                s.catalog_table.c.id.in_(item_ids),
-            )
-        )
-    )
-    return [r["id"] for r in rows]
+    ids = list(dict.fromkeys(item_ids))
+    found: set[str] = set()
+    if not ids:
+        return found
+    for statement in (
+        "UNWIND $rows AS id\nMATCH (d:Database {id: id})\nRETURN d.id AS id",
+        "UNWIND $rows AS id\n"
+        "MATCH (s:Schema {id: id})\n"
+        "MATCH (d:Database {id: s.database_id})\n"
+        "RETURN d.id AS id",
+        "UNWIND $rows AS id\n"
+        "MATCH (t:Table {id: id})\n"
+        "MATCH (s:Schema {id: t.schema_id})\n"
+        "MATCH (d:Database {id: s.database_id})\n"
+        "RETURN d.id AS id",
+    ):
+        found.update(row["id"] for row in cypher.read_rows(statement, ids))
+    return found
 
 
 def _zone_name_exists(
@@ -93,71 +90,27 @@ def _zone_name_exists(
 ) -> bool:
     """Whether a conflicting zone name already exists.
 
-    Case-insensitive on the trimmed name. When *item_ids* is given, the check is
-    narrowed to zones that share a database with those items — two unrelated
-    databases may each have a zone called "Sales".
+    Case-insensitive on the trimmed name. When *item_ids* reach a database,
+    only zones with an item in one of those databases conflict; otherwise any
+    zone of that name does.
     """
-    statement = select(s.zone.c.id).where(
-        func.lower(func.trim(s.zone.c.name)) == name.strip().lower()
-    )
-    if exclude_id is not None:
-        statement = statement.where(s.zone.c.id != exclude_id)
-
+    same_name = [
+        row["id"]
+        for row in cypher.read(
+            "MATCH (z:Zone {name_key: $key}) RETURN z.id AS id",
+            key=name.strip().lower(),
+        )
+        if row["id"] != exclude_id
+    ]
+    if not same_name:
+        return False
     database_ids = _databases_for_items(item_ids or [])
-    if database_ids:
-        statement = statement.where(s.zone.c.id.in_(_zones_touching(database_ids)))
-
-    return bool(store().query_read(statement))
-
-
-def _zones_touching(database_ids: list[str]) -> list[str]:
-    """Zones with a target in any of *database_ids*, at any tier.
-
-    Three plain lookups rather than one join with two aliases of
-    ``catalog_schema`` — a table reached once directly and once through
-    ``catalog_table``. The join is easy to write and easy to get silently wrong,
-    and this runs on a handful of zones.
-    """
-    zone_ids: set[str] = set()
-
-    zone_ids.update(
-        r["zone_id"]
-        for r in store().query_read(
-            select(s.zone_target.c.zone_id).where(
-                s.zone_target.c.database_id.in_(database_ids)
-            )
-        )
+    if not database_ids:
+        return True
+    return any(
+        _databases_for_items(_current_item_ids(zone_id)) & database_ids
+        for zone_id in same_name
     )
-    zone_ids.update(
-        r["zone_id"]
-        for r in store().query_read(
-            select(s.zone_target.c.zone_id)
-            .select_from(
-                s.zone_target.join(
-                    s.catalog_schema,
-                    s.catalog_schema.c.id == s.zone_target.c.schema_id,
-                )
-            )
-            .where(s.catalog_schema.c.database_id.in_(database_ids))
-        )
-    )
-    zone_ids.update(
-        r["zone_id"]
-        for r in store().query_read(
-            select(s.zone_target.c.zone_id)
-            .select_from(
-                s.zone_target.join(
-                    s.catalog_table,
-                    s.catalog_table.c.id == s.zone_target.c.table_id,
-                ).join(
-                    s.catalog_schema,
-                    s.catalog_schema.c.id == s.catalog_table.c.schema_id,
-                )
-            )
-            .where(s.catalog_schema.c.database_id.in_(database_ids))
-        )
-    )
-    return list(zone_ids)
 
 
 def _zone_row(row: dict[str, Any]) -> dict[str, Any]:
@@ -170,48 +123,41 @@ def _zone_row(row: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+_ZONE_COLUMNS = (
+    "z.id AS id, z.name AS name, z.description AS description, "
+    "z.color AS color, z.enabled AS enabled"
+)
+
+
 def list_zones() -> list[dict[str, Any]]:
-    """Every zone, enabled or not, regardless of the caller's role."""
-    rows = store().query_read(
-        select(
-            s.zone.c.id,
-            s.zone.c.name,
-            s.zone.c.description,
-            s.zone.c.color,
-            s.zone.c.enabled,
-        ).order_by(s.zone.c.name)
-    )
+    """Every zone, enabled or not, regardless of the caller's role, ordered by
+    name, then id."""
+    rows = cypher.read(f"MATCH (z:Zone)\nRETURN {_ZONE_COLUMNS}\nORDER BY z.name, z.id")
     return [format_zone(_zone_row(r)) for r in rows]
 
 
 def _zone_items(zone_id: str) -> list[dict[str, Any]]:
-    """The catalog items a zone points at, with the tier each came from."""
-    items: list[dict[str, Any]] = []
-    for tier, table, column in (
-        ("database", s.catalog_database, s.zone_target.c.database_id),
-        ("schema", s.catalog_schema, s.zone_target.c.schema_id),
-        ("table", s.catalog_table, s.zone_target.c.table_id),
-    ):
-        rows = store().query_read(
-            select(table.c.id, table.c.name)
-            .select_from(s.zone_target.join(table, column == table.c.id))
-            .where(s.zone_target.c.zone_id == zone_id)
-        )
-        items.extend(
-            {"id": r["id"], "name": r["name"], "label": _API_LABEL[tier]} for r in rows
-        )
-    return items
+    """The catalog items a zone points at, databases first, then schemas, then
+    tables; by name, then id, within a tier."""
+    rows = cypher.read(
+        "MATCH (z:Zone {id: $id})\n"
+        "MATCH (z)-[:ZONE_OF]->(n)\n"
+        "RETURN labels(n)[0] AS label, n.id AS id, n.name AS name",
+        id=zone_id,
+    )
+    order = {tier: position for position, (tier, _) in enumerate(_TIERS)}
+    items = [
+        {"id": row["id"], "name": row["name"], "label": _TIER_OF[row["label"]]}
+        for row in rows
+        if row["label"] in _TIER_OF
+    ]
+    return sorted(items, key=lambda i: (order[i["label"]], i["name"], i["id"]))
 
 
 def get_zone_by_id(zone_id: str) -> dict[str, Any] | None:
-    rows = store().query_read(
-        select(
-            s.zone.c.id,
-            s.zone.c.name,
-            s.zone.c.description,
-            s.zone.c.color,
-            s.zone.c.enabled,
-        ).where(s.zone.c.id == zone_id)
+    """One zone with its items, or ``None`` when no zone has the id."""
+    rows = cypher.read(
+        f"MATCH (z:Zone {{id: $id}})\nRETURN {_ZONE_COLUMNS}", id=zone_id
     )
     if not rows:
         return None
@@ -220,50 +166,37 @@ def get_zone_by_id(zone_id: str) -> dict[str, Any] | None:
 
 def _current_item_ids(zone_id: str) -> list[str]:
     """Every catalog id this zone currently grants, across all three tiers."""
-    rows = store().query_read(
-        select(
-            s.zone_target.c.database_id,
-            s.zone_target.c.schema_id,
-            s.zone_target.c.table_id,
-        ).where(s.zone_target.c.zone_id == zone_id)
-    )
     return [
-        value
-        for row in rows
-        for value in (row["database_id"], row["schema_id"], row["table_id"])
-        if value is not None
+        row["id"]
+        for row in cypher.read(
+            "MATCH (z:Zone {id: $id})\n"
+            "MATCH (z)-[:ZONE_OF]->(n)\n"
+            "WHERE n:Database OR n:Schema OR n:Table\n"
+            "RETURN n.id AS id",
+            id=zone_id,
+        )
     ]
 
 
 def _link_items(zone_id: str, item_ids: list[str]) -> list[str]:
-    """Point a zone at each item, returning the ids actually linked, in order.
+    """Point a zone at each item, returning the ids it now points at, in the
+    order of *item_ids*, each once.
 
-    Order is preserved from *item_ids* because the API returns it and the UI
-    renders it; a set would lose it.
+    A relationship the zone already has is left as it is, stamp included.
     """
-    classified = _classify_items(item_ids)
-    column_for = {
-        "database": "database_id",
-        "schema": "schema_id",
-        "table": "table_id",
-    }
     linked: set[str] = set()
-    for tier, ids in classified.items():
-        for item_id in ids:
-            store().query_write(
-                s.zone_target.insert().values(
-                    zone_id=zone_id, **{column_for[tier]: item_id}
-                )
-            )
-            linked.add(item_id)
-
-    ordered: list[str] = []
-    seen: set[str] = set()
-    for item_id in item_ids:
-        if item_id in linked and item_id not in seen:
-            seen.add(item_id)
-            ordered.append(item_id)
-    return ordered
+    classified = _classify_items(item_ids)
+    for tier, label in _TIERS:
+        cypher.write_rows(
+            "MATCH (z:Zone {id: $zone_id})\n"
+            "UNWIND $rows AS id\n"
+            f"MATCH (n:{label} {{id: id}})\n"
+            f"MERGE (z)-[r:{graph_schema.ZONE_OF}]->(n) ON CREATE SET r += $prov",
+            classified[tier],
+            zone_id=zone_id,
+        )
+        linked.update(classified[tier])
+    return [item_id for item_id in dict.fromkeys(item_ids) if item_id in linked]
 
 
 def create_zone(
@@ -273,28 +206,21 @@ def create_zone(
     color: str,
     item_ids: list[str],
 ) -> dict[str, Any]:
-    """Create a zone and point it at catalog items.
+    """Create a zone, enabled, and point it at catalog items. One unit.
 
-    Raises ``ValueError`` when a zone of the same name already exists in the
-    same databases as those items.
+    Returns the zone with ``items`` holding the ids it was linked to, in the
+    order given. Raises ``ValueError`` when a zone of the same name already
+    exists in the same databases as those items.
     """
-    if _zone_name_exists(name, item_ids=item_ids):
-        raise ValueError(f"Zone with name {name!r} already exists")
-
-    with write_transaction():
-        rows = insert_returning(
-            s.zone,
-            {"name": name, "description": description, "color": color},
-            [
-                s.zone.c.id,
-                s.zone.c.name,
-                s.zone.c.description,
-                s.zone.c.color,
-                s.zone.c.enabled,
-            ],
+    model = graph_schema.node(graph_schema.ZONE)
+    with graph_transaction():
+        if _zone_name_exists(name, item_ids=item_ids):
+            raise ValueError(f"Zone with name {name!r} already exists")
+        props = model.created(
+            {"name": name, "description": description, "color": color}
         )
-        zone = format_zone(_zone_row(rows[0]), items=[], enabled=True)
-
+        cypher.write("CREATE (z:Zone) SET z = $props SET z += $prov", props=props)
+        zone = format_zone(_zone_row(model.row(props)), items=[], enabled=True)
         if item_ids:
             zone["items"] = _link_items(zone["id"], item_ids)
     return zone
@@ -306,65 +232,63 @@ def update_zone(
     updates: dict[str, Any],
     item_ids: list[str] | None,
 ) -> dict[str, Any] | None:
-    """Update a zone's fields and/or replace its items. ``None`` if absent."""
-    existing = store().query_read(select(s.zone.c.id).where(s.zone.c.id == zone_id))
-    if not existing:
-        return None
+    """Update a zone's name, description and color, and replace its items.
+    One unit. ``None`` when no zone has the id.
 
-    if "name" in updates and updates["name"] is not None:
-        # Fall back to the zone's *current* items. Zone names are unique per
-        # database, not globally; with `item_ids` None -- a metadata-only edit --
-        # the check would find no databases to scope by and reject any name used
-        # anywhere, including ones `create_zone` accepts.
-        scope_ids = item_ids if item_ids is not None else _current_item_ids(zone_id)
-        if _zone_name_exists(updates["name"], exclude_id=zone_id, item_ids=scope_ids):
-            raise ValueError(f"Zone with name {updates['name']!r} already exists")
-
-    fields = {
-        key: value
-        for key, value in updates.items()
-        if key in {"name", "description", "color"}
-    }
-    if fields:
-        store().query_write(
-            s.zone.update().where(s.zone.c.id == zone_id).values(**fields)
-        )
-
-    # None leaves membership alone; an empty list clears it. The distinction
-    # is deliberate, and collapsing the two would silently strip a zone's
-    # items on any metadata-only edit.
-    #
-    # A supplied list is the zone's **complete** membership, not a delta: it
-    # replaces every grant, across every database. That is what makes removal
-    # expressible at all, and the UI honours it by hydrating the full item set
-    # before it opens the editor. A client that PUT only the database it happens
-    # to be looking at would silently revoke the rest.
-    if item_ids is not None:
-        # One transaction: split across two autocommits, a failure after the
-        # delete leaves the zone granting nothing, and every user scoped to it
-        # loses catalog access with no error surfaced to the caller.
-        with write_transaction():
-            store().query_write(
-                s.zone_target.delete().where(s.zone_target.c.zone_id == zone_id)
+    Other keys of *updates* are ignored. *item_ids* ``None`` leaves the items
+    alone; a list, the empty one too, is the zone's whole membership. A name
+    is checked against the zones of the databases of *item_ids*, or of the
+    zone's current items when *item_ids* is ``None``, and raises ``ValueError``
+    when taken.
+    """
+    model = graph_schema.node(graph_schema.ZONE)
+    with graph_transaction():
+        if not cypher.read("MATCH (z:Zone {id: $id}) RETURN z.id AS id", id=zone_id):
+            return None
+        if "name" in updates and updates["name"] is not None:
+            scope_ids = item_ids if item_ids is not None else _current_item_ids(zone_id)
+            if _zone_name_exists(
+                updates["name"], exclude_id=zone_id, item_ids=scope_ids
+            ):
+                raise ValueError(f"Zone with name {updates['name']!r} already exists")
+        fields = {key: value for key, value in updates.items() if key in _EDITABLE}
+        if fields:
+            cypher.write(
+                "MATCH (z:Zone {id: $id})\n" + cypher.changing("z", "SET z += $values"),
+                id=zone_id,
+                values=model.stored(fields),
             )
-            _link_items(zone_id, item_ids)
-
+        if item_ids is not None:
+            linked = _link_items(zone_id, item_ids)
+            cypher.write(
+                "MATCH (z:Zone {id: $id})\n"
+                "MATCH (z)-[r:ZONE_OF]->(n)\n"
+                "WHERE NOT n.id IN $linked\n"
+                "DELETE r",
+                id=zone_id,
+                linked=linked,
+            )
     return get_zone_by_id(zone_id)
 
 
 def delete_zone(zone_id: str) -> bool:
-    """Delete a zone. Its memberships go by cascade."""
-    return bool(delete_returning(s.zone, s.zone.c.id == zone_id, [s.zone.c.id]))
+    """Delete a zone with its ``ZONE_OF`` relationships; ``False`` when no
+    zone has the id. What it granted stays."""
+    return bool(cypher.delete_nodes(graph_schema.ZONE, [zone_id]))
 
 
 def set_zone_enabled(zone_id: str, enabled: bool) -> dict[str, Any] | None:
-    """Enable or disable a zone.
-
-    Here it is a boolean column, which is the same fact without the relabelling
-    that every read site had to spell as ``:Zone|disableZone``.
-    """
-    rows = update_returning(
-        s.zone, s.zone.c.id == zone_id, {"enabled": enabled}, [s.zone.c.id]
+    """Enable or disable a zone and return it, or ``None`` when no zone has
+    the id. A disabled zone still lists, and :func:`fetch_table_zones_map`
+    shows its chip to an admin only. What it grants is the caller's to leave
+    out: zone scoping takes the zone ids it is given."""
+    model = graph_schema.node(graph_schema.ZONE)
+    rows = cypher.write(
+        "MATCH (z:Zone {id: $id})\n"
+        + cypher.changing("z", "SET z += $values")
+        + "\nRETURN z.id AS id",
+        id=zone_id,
+        values=model.stored({"enabled": enabled}),
     )
     if not rows:
         return None
@@ -376,20 +300,91 @@ def set_zone_enabled(zone_id: str, enabled: bool) -> dict[str, Any] | None:
 # ---------------------------------------------------------------------------
 
 
-def zone_covers_table():
-    """A zone target covering a table, at any of the three grains it can name.
+def _tables_of(targets: list[tuple[str, str]]) -> dict[str, set[str]]:
+    """``{target id: table ids}`` for ``(label, id)`` targets: a table is its
+    own, a schema has its tables, a database its schemas' tables."""
+    found: dict[str, set[str]] = {}
+    by_label: dict[str, list[str]] = {}
+    for label, target_id in targets:
+        by_label.setdefault(label, []).append(target_id)
+    for target_id in by_label.get(graph_schema.TABLE, []):
+        found.setdefault(target_id, set()).add(target_id)
+    for label, statement in (
+        (
+            graph_schema.SCHEMA,
+            "UNWIND $rows AS id\n"
+            "MATCH (s:Schema {id: id})\n"
+            "MATCH (s)-[:CONTAINS]->(t:Table)\n"
+            "RETURN id AS target, t.id AS table_id",
+        ),
+        (
+            graph_schema.DATABASE,
+            "UNWIND $rows AS id\n"
+            "MATCH (d:Database {id: id})\n"
+            "MATCH (d)-[:CONTAINS]->(s:Schema)\n"
+            "MATCH (s)-[:CONTAINS]->(t:Table)\n"
+            "RETURN id AS target, t.id AS table_id",
+        ),
+    ):
+        for row in cypher.read_rows(statement, sorted(set(by_label.get(label, [])))):
+            found.setdefault(row["target"], set()).add(row["table_id"])
+    return found
 
-    A zone may name the table itself, its schema, or its database — three
-    explicit branches, one per grain.
 
-    Expects ``catalog_table`` and ``catalog_schema`` in the enclosing query, so
-    a caller joining differently still gets one definition of "covered".
+#: The zones covering each table of ``$rows``: naming it, its schema, its database.
+_COVERING = (
+    "UNWIND $rows AS id\n"
+    "MATCH (t:Table {id: id})\n"
+    "MATCH (z:Zone)-[:ZONE_OF]->(t)\n"
+    "RETURN id AS table_id, z.id AS zone_id",
+    "UNWIND $rows AS id\n"
+    "MATCH (t:Table {id: id})\n"
+    "MATCH (s:Schema {id: t.schema_id})\n"
+    "MATCH (z:Zone)-[:ZONE_OF]->(s)\n"
+    "RETURN id AS table_id, z.id AS zone_id",
+    "UNWIND $rows AS id\n"
+    "MATCH (t:Table {id: id})\n"
+    "MATCH (s:Schema {id: t.schema_id})\n"
+    "MATCH (d:Database {id: s.database_id})\n"
+    "MATCH (z:Zone)-[:ZONE_OF]->(d)\n"
+    "RETURN id AS table_id, z.id AS zone_id",
+)
+
+
+def _covering(
+    table_ids: set[str] | None, zone_ids: list[str] | None
+) -> dict[str, set[str]]:
+    """``{table id: ids of the zones covering it}``.
+
+    With *table_ids*, for those tables, looked up from each table. Otherwise
+    for every table a zone of *zone_ids* (``None``: any zone) covers, looked up
+    from the zones, which are few where tables are many.
     """
-    return or_(
-        s.zone_target.c.table_id == s.catalog_table.c.id,
-        s.zone_target.c.schema_id == s.catalog_table.c.schema_id,
-        s.zone_target.c.database_id == s.catalog_schema.c.database_id,
-    )
+    covering: dict[str, set[str]] = {}
+    if table_ids is not None:
+        for statement in _COVERING:
+            for row in cypher.read_rows(statement, sorted(table_ids)):
+                covering.setdefault(row["table_id"], set()).add(row["zone_id"])
+        return covering
+    if zone_ids is None:
+        targets = cypher.read(
+            "MATCH (z:Zone)\n"
+            "MATCH (z)-[:ZONE_OF]->(n)\n"
+            "RETURN z.id AS zone_id, labels(n)[0] AS label, n.id AS target"
+        )
+    else:
+        targets = cypher.read_rows(
+            "UNWIND $rows AS id\n"
+            "MATCH (z:Zone {id: id})\n"
+            "MATCH (z)-[:ZONE_OF]->(n)\n"
+            "RETURN id AS zone_id, labels(n)[0] AS label, n.id AS target",
+            sorted(set(zone_ids)),
+        )
+    tables = _tables_of([(row["label"], row["target"]) for row in targets])
+    for row in targets:
+        for table_id in tables.get(row["target"], ()):
+            covering.setdefault(table_id, set()).add(row["zone_id"])
+    return covering
 
 
 def fetch_table_zones_map(
@@ -397,23 +392,18 @@ def fetch_table_zones_map(
     data_ids_by_zone: dict[str, set[str]] | None = None,
     table_ids: list[str] | None = None,
 ) -> dict[str, list[dict[str, Any]]]:
-    """``{table_id: [zone, ...]}`` for every visible table.
+    """``{table_id: [zone, ...]}`` for every visible table with a zone.
 
-    Lives here rather than in ``exploration``, which also needs it: two copies
-    of a zone-resolution rule is exactly how a viewer ends up seeing a chip on
-    one screen and not another. ``exploration`` re-exports this one.
+    A zone covers a table it names, or whose schema or database it names;
+    each zone is listed once per table, ``{id, name, color, enabled}``, by
+    name then id. The keys are in table id order.
 
-    **A viewer never sees a disabled zone's chip**, even when its id is in
-    *zone_ids* — access may have been granted before the zone was retired.
-    Admins (``zone_ids=None``) do see them, with ``enabled: False``, so they can
-    be managed; that grants nothing, since *zone_ids* is itself computed from
-    enabled zones only.
-
-    *table_ids* narrows the scan and is **intersected** with what the zones
-    already allow, so it can never widen access.
+    A viewer (*zone_ids* given) sees only the tables those zones reach and,
+    on them, only the enabled zones among *zone_ids*. An admin (``None``)
+    sees every zone, disabled ones too. *table_ids* is intersected with what
+    the zones allow, so it can never widen access. *data_ids_by_zone* is the
+    zones' ids as resolved earlier in the request.
     """
-    from auto_ontology.dal.users import resolve_accessible_catalog_ids
-
     resolved = resolve_accessible_catalog_ids(zone_ids, data_ids_by_zone)
 
     filter_ids: set[str] | None = None
@@ -426,39 +416,37 @@ def fetch_table_zones_map(
     if filter_ids is not None and not filter_ids:
         return {}
 
-    statement = (
-        select(
-            s.catalog_table.c.id.label("table_id"),
-            s.zone.c.id,
-            s.zone.c.name,
-            s.zone.c.color,
-            s.zone.c.enabled,
-        )
-        .select_from(
-            s.catalog_table.join(
-                s.catalog_schema, s.catalog_schema.c.id == s.catalog_table.c.schema_id
-            )
-            .join(s.zone_target, zone_covers_table())
-            .join(s.zone, s.zone.c.id == s.zone_target.c.zone_id)
-        )
-        .distinct()
-        .order_by(s.catalog_table.c.id, s.zone.c.name)
-    )
+    covering = _covering(filter_ids if table_ids is not None else None, zone_ids)
     if filter_ids is not None:
-        statement = statement.where(s.catalog_table.c.id.in_(list(filter_ids)))
-    if zone_ids is not None:
-        statement = statement.where(
-            s.zone.c.id.in_(list(zone_ids)), s.zone.c.enabled.is_(True)
+        covering = {t: z for t, z in covering.items() if t in filter_ids}
+    found = set().union(*covering.values())
+    if zone_ids is None:
+        shown = sorted(found)
+        enabled_only = ""
+    else:
+        shown = sorted(found & set(zone_ids))
+        enabled_only = " AND z.enabled = true"
+    zones = {
+        zone["id"]: zone
+        for zone in cypher.read_rows(
+            "UNWIND $rows AS id\n"
+            # Not ``{id: id}`` beside a WHERE: relate 1.4.0 then scans the label.
+            f"MATCH (z:Zone) WHERE z.id = id{enabled_only}\n"
+            "RETURN z.id AS id, z.name AS name, z.color AS color, z.enabled AS enabled",
+            shown,
         )
+    }
 
     result: dict[str, list[dict[str, Any]]] = {}
-    for row in store().query_read(statement):
-        result.setdefault(row["table_id"], []).append(
-            {
-                "id": row["id"],
-                "name": row["name"],
-                "color": row["color"],
-                "enabled": row["enabled"],
-            }
+    for table_id in sorted(covering):
+        chips = sorted(
+            (
+                dict(zones[zone_id])
+                for zone_id in covering[table_id]
+                if zone_id in zones
+            ),
+            key=lambda zone: (zone["name"], zone["id"]),
         )
+        if chips:
+            result[table_id] = chips
     return result

@@ -735,7 +735,7 @@ class RelateOverlay:
         return attribute_id
 
     def tag(self, name: str) -> str:
-        from auto_ontology.dal_graph.tags import get_tag_by_name
+        from auto_ontology.dal.tags import get_tag_by_name
 
         found = get_tag_by_name(name)
         if found is not None:
@@ -745,7 +745,7 @@ class RelateOverlay:
         return tag_id
 
     def tagged(self, tag_id: str, kind: str, item_id: str) -> None:
-        from auto_ontology.dal_graph.tags import _TARGET_LABELS
+        from auto_ontology.dal.tags import _TARGET_LABELS
 
         self._link((_TARGET_LABELS[kind], item_id), "TAGGED", ("Tag", tag_id))
 
@@ -835,7 +835,7 @@ class ProvenanceGate:
 
 
 def relate() -> Implementation:
-    from auto_ontology.dal_graph import datasources
+    from auto_ontology.dal import datasources
     from auto_ontology.dal_graph.tests import support
     from auto_ontology.store.context import graph_transaction
 

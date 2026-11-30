@@ -4,92 +4,31 @@
 
 """Zone scoping: which catalog a set of zones lets you see.
 
-This is the access-control boundary. Nearly every read in the DAL takes a
-``zone_ids`` argument and narrows itself through here, so a mistake does not
-show up as a wrong answer — it shows up as one user seeing another's data.
-Treated accordingly: the expansion rules are spelled out, and the tests cover
-each one separately rather than in aggregate.
+This is the access-control boundary: a mistake shows up as one user seeing
+another's data. A zone covers what it has a ``ZONE_OF`` relationship to: a
+database, a schema or a table.
 
-Two entry points: :func:`resolve_accessible_catalog_ids` returns the id sets a
-caller can see, and :func:`resolve_table_filter` turns those into a predicate to
-hand to ``.where()``.
+``resolve_table_filter`` of ``auto_ontology.dal.users`` returns a SQL
+predicate and has no counterpart here. Nothing but its own tests calls it; a
+read scoped to zones takes ``table_ids`` from
+:func:`resolve_accessible_catalog_ids` and filters with ``IN $ids``, where
+``None`` is no filter and an empty set denies.
 """
 
 from __future__ import annotations
 
-from typing import Any
-
-from sqlalchemy import literal, select, union
-
-from auto_ontology.dal import schema as s
-from auto_ontology.dal.session import store
-
-
-def _accessible_ids_statement(zone_ids: list[str]) -> Any:
-    """``(kind, id)`` rows for every catalog id *zone_ids* reach, in one query,
-    where ``kind`` is ``db_ids``, ``schema_ids`` or ``table_ids``.
-
-    Expansion runs **one level from each direct grant**, and not transitively:
-    granting a table admits its schema, but not that schema's other tables.
-    Every branch reads from ``granted`` rather than from another branch, which
-    is what keeps it non-recursive.
-    """
-    target, table, schema = s.zone_target, s.catalog_table, s.catalog_schema
-    granted = (
-        select(target.c.database_id, target.c.schema_id, target.c.table_id)
-        .where(target.c.zone_id.in_(zone_ids))
-        .cte("granted")
-    )
-
-    def rows(kind: str, column: Any) -> Any:
-        return select(literal(kind).label("kind"), column.label("id"))
-
-    return union(
-        # Tables: granted directly, under a granted schema, under a granted database.
-        rows("table_ids", granted.c.table_id).where(granted.c.table_id.isnot(None)),
-        rows("table_ids", table.c.id).select_from(
-            table.join(granted, granted.c.schema_id == table.c.schema_id)
-        ),
-        rows("table_ids", table.c.id).select_from(
-            table.join(schema, schema.c.id == table.c.schema_id).join(
-                granted, granted.c.database_id == schema.c.database_id
-            )
-        ),
-        # Schemas: granted directly, under a granted database, the parent of a
-        # granted table.
-        rows("schema_ids", granted.c.schema_id).where(granted.c.schema_id.isnot(None)),
-        rows("schema_ids", schema.c.id).select_from(
-            schema.join(granted, granted.c.database_id == schema.c.database_id)
-        ),
-        rows("schema_ids", table.c.schema_id).select_from(
-            table.join(granted, granted.c.table_id == table.c.id)
-        ),
-        # Databases: granted directly, the parent of a granted schema, the
-        # grandparent of a granted table.
-        rows("db_ids", granted.c.database_id).where(granted.c.database_id.isnot(None)),
-        rows("db_ids", schema.c.database_id).select_from(
-            schema.join(granted, granted.c.schema_id == schema.c.id)
-        ),
-        rows("db_ids", schema.c.database_id).select_from(
-            schema.join(table, table.c.schema_id == schema.c.id).join(
-                granted, granted.c.table_id == table.c.id
-            )
-        ),
-    )
+from auto_ontology.store import cypher
 
 
 def get_accessible_catalog_ids_for_zones(
     zone_ids: list[str],
 ) -> dict[str, set[str]]:
-    """Return the catalog ids reachable through *zone_ids*.
+    """``{db_ids, schema_ids, table_ids}`` reachable through *zone_ids*.
 
-    Receives zones already scoped to the requesting user; it does not consult
-    the user itself.
-
-    Parents are included so the catalog tree can be rendered: a zone granting a
-    table also admits that table's schema and database. Children are included
-    the other way: a zone granting a database admits its schemas and their
-    tables. Neither direction is transitive.
+    A granted table admits its schema and database, so the tree to it can be
+    drawn; a granted database or schema admits everything under it. Neither
+    direction continues from what the other admitted: a granted table does
+    not admit its schema's other tables. No zones, no ids.
     """
     found: dict[str, set[str]] = {
         "db_ids": set(),
@@ -99,9 +38,53 @@ def get_accessible_catalog_ids_for_zones(
     if not zone_ids:
         return found
 
-    for row in store().query_read(_accessible_ids_statement(list(zone_ids))):
-        if row["id"]:
-            found[row["kind"]].add(row["id"])
+    granted: dict[str, set[str]] = {"Database": set(), "Schema": set(), "Table": set()}
+    for row in cypher.read_rows(
+        "UNWIND $rows AS zone_id\n"
+        "MATCH (z:Zone {id: zone_id})\n"
+        "MATCH (z)-[:ZONE_OF]->(n)\n"
+        "RETURN labels(n)[0] AS label, n.id AS id",
+        list(zone_ids),
+    ):
+        if row["label"] in granted and row["id"]:
+            granted[row["label"]].add(row["id"])
+
+    found["db_ids"] |= granted["Database"]
+    found["schema_ids"] |= granted["Schema"]
+    found["table_ids"] |= granted["Table"]
+
+    for row in cypher.read_rows(
+        "UNWIND $rows AS id\n"
+        "MATCH (d:Database {id: id})\n"
+        "MATCH (d)-[:CONTAINS]->(s:Schema)\n"
+        "OPTIONAL MATCH (s)-[:CONTAINS]->(t:Table)\n"
+        "RETURN s.id AS schema_id, t.id AS table_id",
+        sorted(granted["Database"]),
+    ):
+        found["schema_ids"].add(row["schema_id"])
+        if row["table_id"]:
+            found["table_ids"].add(row["table_id"])
+
+    for row in cypher.read_rows(
+        "UNWIND $rows AS id\n"
+        "MATCH (s:Schema {id: id})\n"
+        "OPTIONAL MATCH (s)-[:CONTAINS]->(t:Table)\n"
+        "RETURN s.database_id AS database_id, t.id AS table_id",
+        sorted(granted["Schema"]),
+    ):
+        found["db_ids"].add(row["database_id"])
+        if row["table_id"]:
+            found["table_ids"].add(row["table_id"])
+
+    for row in cypher.read_rows(
+        "UNWIND $rows AS id\n"
+        "MATCH (t:Table {id: id})\n"
+        "MATCH (s:Schema {id: t.schema_id})\n"
+        "RETURN s.id AS schema_id, s.database_id AS database_id",
+        sorted(granted["Table"]),
+    ):
+        found["schema_ids"].add(row["schema_id"])
+        found["db_ids"].add(row["database_id"])
     return found
 
 
@@ -111,39 +94,12 @@ def resolve_accessible_catalog_ids(
 ) -> dict[str, set[str]] | None:
     """Resolve *zone_ids* to accessible catalog ids, reusing a prior result.
 
-    ``None`` means no zone scoping at all — an admin or internal caller seeing
-    the whole catalog. That is emphatically not the same as an empty list, which
-    grants nothing, and conflating the two is how an access-control bug gets
-    written.
-
-    Callers needing the ids more than once in a request (the exploration graph
-    builders combine node, zone-map and edge queries) resolve once and thread
-    the result through as *data_ids_by_zone*.
+    ``None`` means no zone scoping at all: the whole catalog. An empty list
+    grants nothing. *data_ids_by_zone*, when given, is returned as resolved
+    earlier in the request.
     """
     if zone_ids is None:
         return None
     if data_ids_by_zone is not None:
         return data_ids_by_zone
     return get_accessible_catalog_ids_for_zones(zone_ids)
-
-
-def resolve_table_filter(
-    zone_ids: list[str] | None,
-    column_ref: Any,
-    *,
-    data_ids_by_zone: dict[str, set[str]] | None = None,
-) -> Any:
-    """A predicate restricting *column_ref* to the tables *zone_ids* can see.
-
-    *column_ref* is a SQLAlchemy column — ``catalog_table.c.id``,
-    ``column_attribute.c.table_id`` — and the result goes to ``.where()``.
-
-    ``zone_ids is None`` yields ``None``: no filter, full catalog. An **empty
-    list** yields a predicate matching nothing, because "scoped to no zones" has
-    to deny rather than permit. Conflating the two is how an access-control bug
-    gets written.
-    """
-    if zone_ids is None:
-        return None
-    resolved = resolve_accessible_catalog_ids(zone_ids, data_ids_by_zone)
-    return column_ref.in_(list(resolved["table_ids"]))

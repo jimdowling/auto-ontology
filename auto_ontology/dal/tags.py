@@ -4,90 +4,40 @@
 
 """Tag CRUD, and the objects a tag labels.
 
-One thing here is less obvious than it looks: **a tag name is unique
-case-insensitively on the trimmed name**, and unlike ``zone.name`` that rule is
-a real database constraint — ``uq_tag_name_lower`` over the stored
-``name_key`` in ``auto_ontology/dal/schema.py``.
+A label is a ``TAGGED`` relationship from the labelled node to its ``Tag``,
+carrying ``tagged`` (when), ``tagged_by`` (the account that applied it) and
+``rule_id`` (the rule that applied it instead). There is at most one per
+object and tag: a second attach is absorbed, and whichever source labelled
+the object first keeps the label.
 
-The duplicate checks in :func:`create_tag` and :func:`update_tag` therefore
-exist for their error message rather than for correctness. The index is what
-holds when two requests take the same name at once, and the check is what turns
-the ordinary case into a readable 409 instead of a driver error. Both raise the
-same ``ValueError``, so a caller has one behaviour to handle rather than two.
+A tag name is unique on ``name_key``, its lowered name with surrounding spaces
+trimmed (:func:`auto_ontology.store.graph_schema.name_key`). A search is a
+case-insensitive substring of the name in which ``%`` and ``_`` are plain
+characters, where SQL's ``LIKE`` took them as wildcards.
 
-The tag list is paged, and :func:`list_tags` and :func:`count_tags` take the
-same *search* so a page and its total describe one list. Paging is optional
-there, unlike on a rule: the tag picker reads the whole vocabulary to filter it
-in the browser, so an unpaged read is a first-class call rather than a fallback.
+A write a rule makes is stamped :attr:`~auto_ontology.store.provenance.Source.RULE`
+with the rule's id. Every other write takes its source from the caller's
+binding and :func:`~auto_ontology.store.provenance.source` block: the PII
+classifier names itself there as a model.
 
-Membership is read in both directions, and the two reads are shaped for their
-callers rather than for each other. :func:`list_tag_targets` unions the five
-kinds of taggable object into *one* list of uniform rows — id, name, path, type,
-tagged, and the ancestor ids below — so a tag's page renders a single table
-rather than five, and can say "nothing is tagged" once. :func:`fetch_tags_map`
-goes the other way, from a set of objects of *one* kind to the tags on each,
-because that is what a detail page asks for.
-
-The write side is :func:`attach_tag` and :func:`detach_tag`, and both return the
-object's tags *after* the change rather than a bare success flag. That is what
-lets a caller redraw from one answer instead of re-reading, and it is also how
-each reports the case it cannot perform: ``None`` for an object or a tag that is
-not there, which the router owes a 404 rather than a silent success.
-
-A label also records **where it came from**: the account that applied it, or the
-rule that matched. :func:`attach_tags_by_rule` is the second of those, writing a
-whole rule's worth of labels in one statement per kind, and both reads carry the
-source back so a tag's page can say who tagged each object. Whichever source
-wrote a label first keeps it — the duplicate insert is absorbed rather than
-overwriting — so a rule re-applying itself never claims a hand-applied label.
-
-Every label written here sets exactly one target column -- a row built by
-:func:`_label_row`, or one kind's ``INSERT ... SELECT`` in a replay. That is
-the only place the rule holds: the store has no CHECK constraint for it.
+A rule is replayed on ingest by :func:`remove_labels_no_longer_matched` and
+:func:`apply_labels_now_matched`, which take the ids its search matches now
+(:func:`auto_ontology.dal.search.matching_ids`).
 """
 
 from __future__ import annotations
 
+import contextlib
+from collections.abc import Iterable, Iterator
 from typing import Any
 
-from sqlalchemy import (
-    Column,
-    ColumnElement,
-    FromClause,
-    Select,
-    Subquery,
-    Table,
-    Text,
-    and_,
-    exists,
-    func,
-    literal,
-    not_,
-    null,
-    select,
-    true,
-    type_coerce,
-    union_all,
-)
-from sqlalchemy.dialects.mysql import insert
-from sqlalchemy.exc import IntegrityError
-
-from auto_ontology.dal import schema as s
-from auto_ontology.dal.ops import (
-    NO_REFERENCED_ROW,
-    chunks,
-    delete_returning,
-    insert_returning,
-    mysql_errno,
-    update_returning,
-    upsert,
-)
-from auto_ontology.dal.session import IN_QUERY_BATCH, store, write_transaction
-from auto_ontology.dal.types import new_id
+from auto_ontology.dal.types import utcnow
+from auto_ontology.store import cypher, graph_schema, provenance
+from auto_ontology.store.context import graph_transaction
+from auto_ontology.store.graph_schema import TAG
 
 #: The tag automatic PII detection attaches. Ingestion finds it by name, so it
-#: may be neither deleted nor renamed: either would silently fork PII labels
-#: across two tags. Mirrored by ``PII_TAG_NAME`` in ``frontend/constants/tags.ts``.
+#: may be neither deleted nor renamed.
 PII_TAG_NAME = "PII"
 
 
@@ -96,466 +46,208 @@ def is_protected_tag(tag: dict[str, Any]) -> bool:
     return str(tag["name"]).strip().lower() == PII_TAG_NAME.lower()
 
 
-#: Every column the API returns for a tag, in one place so the list and the
-#: create path cannot drift into returning different shapes.
-_COLUMNS = (
-    s.tag.c.id,
-    s.tag.c.name,
-    s.tag.c.created,
-    s.tag.c.modified,
-    s.tag.c.created_by,
-    s.tag.c.modified_by,
-)
-
-#: ``type`` on a tagged item: which of the five things the row points at.
-#:
-#: Spelled again by ``TagTargetType`` in ``auto_ontology/server/models.py``, which is the
-#: enum an API caller sends, and by ``TagItemType`` in the frontend, which
-#: labels the row from it. The API's copy is pinned to these by
-#: ``auto_ontology/server/tests/test_tag_target_type.py``.
+#: ``type`` on a tagged item: which of the five things the label points at.
 TARGET_TERM = "term"
 TARGET_TABLE = "table"
 TARGET_COLUMN = "column"
 TARGET_COLUMN_ATTRIBUTE = "column_attribute"
 TARGET_SQL_ATTRIBUTE = "sql_attribute"
 
-#: The one ``tag_target`` column each kind fills. Every function here that takes
-#: a *kind* resolves it through this, so the mapping between the name an API
-#: caller uses and the one column a label sets exists once.
-_TARGET_COLUMNS: dict[str, Column] = {
-    TARGET_TERM: s.tag_target.c.term_id,
-    TARGET_TABLE: s.tag_target.c.table_id,
-    TARGET_COLUMN: s.tag_target.c.column_id,
-    TARGET_COLUMN_ATTRIBUTE: s.tag_target.c.column_attribute_id,
-    TARGET_SQL_ATTRIBUTE: s.tag_target.c.sql_attribute_id,
+#: The label of the node each kind names.
+_TARGET_LABELS: dict[str, str] = {
+    TARGET_TERM: "Term",
+    TARGET_TABLE: "Table",
+    TARGET_COLUMN: "Column",
+    TARGET_COLUMN_ATTRIBUTE: "ColumnAttribute",
+    TARGET_SQL_ATTRIBUTE: "SqlAttribute",
 }
 
-#: Joins the ``path`` of a tagged item — where the object sits, as one string.
-#: A dot rather than a prettier separator because these are qualified SQL
-#: names, and that is the form a reader will type back into a query.
-_PATH_SEPARATOR = "."
+#: The kinds that are a property of a Term, and taggable only as one.
+_ATTRIBUTE_KINDS = frozenset({TARGET_COLUMN_ATTRIBUTE, TARGET_SQL_ATTRIBUTE})
 
-#: ``path`` for the kinds that have nowhere to point. Typed because this is one
-#: branch of a ``UNION``, and SQLAlchemy takes a union column's type from its
-#: first branch, which is the Term one.
-_NO_PATH = type_coerce(null(), Text).label("path")
+_TAG = graph_schema.node(TAG)
 
-#: The ancestors a tagged item is *addressed* through, as ids.
-#:
-#: ``path`` is the same relationship spelled for a reader; these are the same
-#: relationship spelled for a URL, because the pages an item lives on are keyed
-#: by id: a Table and a Column by their whole catalog chain, an attribute by the
-#: Term whose page lists it. Deriving them on the client is not open to it — the
-#: names in ``path`` are not unique, so there is nothing to look an id up by.
-#:
-#: Every branch of the union selects all four and fills only the ones its kind
-#: has, so the columns line up and a caller has one shape to read.
-_PARENT_ID_FIELDS = ("database_id", "schema_id", "table_id", "term_id")
-
-#: The two attribute kinds and the link table each reaches its Term through.
-#:
-#: **Both are properties of at most one Term**, and that is the rule the rest of
-#: this module leans on. ``uq_column_attribute__term_attribute_id`` and its
-#: SqlAttribute twin are what hold it, which is why the reads here can join
-#: rather than defend against a second Term that cannot exist.
-#:
-#: The consequence that matters here is that neither kind is taggable without a
-#: Term, which :func:`attach_tag` enforces: every read that lists an attribute
-#: joins through this link, so an unlinked one is invisible app-wide and its
-#: page — a section of the Term's — has no address to open.
-_ATTRIBUTE_TERM_LINKS: dict[str, tuple[Table, Table]] = {
-    TARGET_COLUMN_ATTRIBUTE: (s.column_attribute, s.column_attribute__term),
-    TARGET_SQL_ATTRIBUTE: (s.sql_attribute, s.sql_attribute__term),
-}
+Row = dict[str, Any]
 
 
-#: The table of the objects each kind names, which a rule replay reads the
-#: matched ids from: an id that names no object any more is skipped there.
-_TARGET_TABLES: dict[str, Table] = {
-    TARGET_TERM: s.term,
-    TARGET_TABLE: s.catalog_table,
-    TARGET_COLUMN: s.catalog_column,
-    TARGET_COLUMN_ATTRIBUTE: s.column_attribute,
-    TARGET_SQL_ATTRIBUTE: s.sql_attribute,
-}
-
-
-def _target_column(kind: str) -> Column:
-    """The ``tag_target`` column *kind* fills.
-
-    Raises ``ValueError`` for a kind this table has no column for. That is a
-    caller passing something the API never offered, not a missing object, which
-    is why it is not the ``None`` the attach and detach paths return.
-    """
+def _target_label(kind: str) -> str:
+    """The label *kind* names. Raises ``ValueError`` for a kind that is none
+    of the five: a caller's mistake, not a missing object."""
     try:
-        return _TARGET_COLUMNS[kind]
+        return _TARGET_LABELS[kind]
     except KeyError:
-        known = ", ".join(sorted(_TARGET_COLUMNS))
+        known = ", ".join(sorted(_TARGET_LABELS))
         raise ValueError(
             f"Unknown tag target {kind!r}; expected one of {known}"
         ) from None
 
 
-def _name_taken(name: str, *, exclude_id: str | None = None) -> bool:
-    """Whether a tag already folds to *name* under ``uq_tag_name_lower``.
+def _name_taken(name: str, *, exclude_id: str | None = None, label: str = TAG) -> bool:
+    """Whether a *label* node other than *exclude_id* already holds the key of
+    *name*.
 
-    *exclude_id* leaves one tag out, which is what a rename passes: a tag
-    always collides with its own row, and the index would let the same write
-    through for the same reason. Without it, re-typing a tag's own name -- or
-    changing only its case -- would be reported as a name somebody else holds.
+    Two keys are asked for: the name stripped of all whitespace, as the SQL
+    looked it up, and stripped of spaces only, as its unique key held it.
     """
-    statement = select(s.tag.c.id).where(s.tag.c.name_key == name.strip().lower())
-    if exclude_id is not None:
-        statement = statement.where(s.tag.c.id != exclude_id)
-    return bool(store().query_read(statement))
+    rows = cypher.read(
+        "UNWIND $keys AS key\n"
+        f"MATCH (n:{label} {{name_key: key}})\n"
+        "WHERE $exclude IS NULL OR n.id <> $exclude\n"
+        "RETURN n.id AS id LIMIT 1",
+        keys=sorted({name.strip().lower(), graph_schema.name_key(name)}),
+        exclude=exclude_id,
+    )
+    return bool(rows)
 
 
-def _matching(search: str | None) -> list[ColumnElement[bool]]:
-    """The WHERE for *search*, or nothing at all when there is none.
-
-    A tag matches on its name, which is the whole of what a tag is -- the
-    settings list shows nothing else to search by, so there is nothing else a
-    query could match without hiding rows for a reason nothing on screen
-    explains.
-
-    Case-insensitive substring, as the rule list's ``query`` is. One function so
-    :func:`list_tags` and :func:`count_tags` cannot come to disagree about what
-    matches -- a page and a total taken from different filters would leave the
-    list asking for rows that are not there.
-    """
+def _search(variable: str, search: str | None) -> tuple[str, Row]:
+    """The ``WHERE`` of a name search on *variable*, and its parameters;
+    nothing for no search or a blank one."""
     if search is None or search.strip() == "":
-        return []
-    return [s.tag.c.name.ilike(f"%{search.strip()}%")]
+        return "", {}
+    return (
+        f"WHERE toLower({variable}.name) CONTAINS toLower($search)\n",
+        {"search": search.strip()},
+    )
 
 
 def list_tags(
     *, search: str | None = None, skip: int = 0, limit: int | None = None
 ) -> list[dict[str, Any]]:
-    """One page of tags, ordered as the settings page renders them.
+    """One page of tags whose name contains *search*, ignoring case.
 
-    Sorted case-insensitively with the id as a tie-break, so the order is total
-    and two pages of one list cannot repeat or skip a tag because the database
-    reshuffled equal names between the requests.
-
-    *skip* and *limit* select a window of that order, and :func:`count_tags` is
-    the size of the whole match, which is what tells a caller when to stop
-    asking. *limit* omitted returns every matching tag: the tag picker offers
-    the whole vocabulary and filters it in the browser, so an unpaged read is
-    its ordinary call rather than a special case.
+    Ordered by lowered name, then id. *limit* ``None`` reads to the end;
+    :func:`count_tags` is the size of the whole match.
     """
-    statement = (
-        select(*_COLUMNS)
-        .where(*_matching(search))
-        .order_by(func.lower(s.tag.c.name), s.tag.c.id)
-        .offset(skip or None)
+    where, parameters = _search("g", search)
+    order, paging = cypher.page(["toLower(g.name)"], "g.id", skip=skip, limit=limit)
+    rows = cypher.read(
+        f"MATCH (g:Tag)\n{where}RETURN properties(g) AS p\n{order}",
+        **parameters,
+        **paging,
     )
-    if limit is not None:
-        statement = statement.limit(limit)
-
-    return store().query_read(statement)
+    return [_TAG.row(row["p"]) for row in rows]
 
 
 def count_tags(*, search: str | None = None) -> int:
     """The unpaged size of :func:`list_tags`, from the same filter."""
-    rows = store().query_read(
-        select(func.count(s.tag.c.id).label("total")).where(*_matching(search))
-    )
+    where, parameters = _search("g", search)
+    rows = cypher.read(f"MATCH (g:Tag)\n{where}RETURN count(g) AS total", **parameters)
     return int(rows[0]["total"]) if rows else 0
 
 
 def get_tag(tag_id: str) -> dict[str, Any] | None:
-    """One tag by id, or ``None`` when no tag has that id.
-
-    The same four columns the list returns, so the detail page and the row it
-    was opened from show one tag rather than two projections of it.
-    """
-    rows = store().query_read(select(*_COLUMNS).where(s.tag.c.id == tag_id))
-    return rows[0] if rows else None
+    """One tag by id, in the shape the list returns, or ``None``."""
+    rows = cypher.read("MATCH (g:Tag {id: $id}) RETURN properties(g) AS p", id=tag_id)
+    return _TAG.row(rows[0]["p"]) if rows else None
 
 
 def get_tag_by_name(name: str) -> dict[str, Any] | None:
-    """One tag by its case-insensitive, trimmed name."""
-
-    rows = store().query_read(
-        select(*_COLUMNS).where(s.tag.c.name_key == name.strip().lower())
+    """One tag by its case-insensitive, trimmed name, or ``None``."""
+    rows = cypher.read(
+        "MATCH (g:Tag {name_key: $key}) RETURN properties(g) AS p",
+        key=name.strip().lower(),
     )
-    return rows[0] if rows else None
+    return _TAG.row(rows[0]["p"]) if rows else None
+
+
+def _new_tag(name: str, created_by: str | None) -> dict[str, Any]:
+    now = utcnow()
+    tag_id = cypher.merge_node(
+        _TAG,
+        {"name": name, "created_by": created_by, "created": now, "modified": now},
+    )
+    created = get_tag(tag_id)
+    assert created is not None
+    return created
 
 
 def get_or_create_tag(*, name: str, created_by: str | None = None) -> dict[str, Any]:
-    """Return the named tag, creating it safely when it does not exist.
+    """The tag named *name*, trimmed, created when there is none.
 
-    The unique index remains the concurrency guard. If another worker creates
-    the same tag after our initial read, :func:`create_tag` reports the
-    collision and this function re-reads the winning row.
+    The lookup and the create are a read and a ``MERGE`` on the name key, so
+    a tag that exists is returned without a write.
     """
-
     normalized_name = name.strip()
     existing = get_tag_by_name(normalized_name)
     if existing is not None:
         return existing
-    try:
-        return create_tag(name=normalized_name, created_by=created_by)
-    except ValueError:
-        existing = get_tag_by_name(normalized_name)
-        if existing is None:
-            raise
-        return existing
+    return _new_tag(normalized_name, created_by)
 
 
 def existing_tag_ids(tag_ids: list[str]) -> set[str]:
-    """Which of *tag_ids* name a tag, as a set.
-
-    For a caller holding ids that have to be checked before it acts on them --
-    saving a rule is the one -- so ids are all that comes back: a name or a
-    timestamp would be read to be thrown away.
-
-    Ids only, *and only the ones asked about*. Reading the vocabulary whole
-    answers the same question, and did, but it ties the cost of checking three
-    ids to how many tags a deployment has curated; this reads three rows by
-    primary key whatever that number grows to.
-
-    An empty list asks nothing and reads nothing: ``IN ()`` is not a query, and
-    the answer is already in hand.
-    """
+    """Which of *tag_ids* name a tag. An empty list reads nothing."""
     if not tag_ids:
         return set()
-    rows = store().query_read(select(s.tag.c.id).where(s.tag.c.id.in_(tag_ids)))
+    rows = cypher.read_rows(
+        "UNWIND $rows AS id MATCH (g:Tag {id: id}) RETURN g.id AS id", tag_ids
+    )
     return {row["id"] for row in rows}
 
 
-def _parent_ids(parents: dict[str, ColumnElement]) -> list[ColumnElement]:
-    """The four ``_PARENT_ID_FIELDS`` columns, in order, nulled where absent.
-
-    Typed for the reason :data:`_NO_PATH` is.
-    """
-    return [
-        parents.get(field, type_coerce(null(), Text)).label(field)
-        for field in _PARENT_ID_FIELDS
-    ]
-
-
-def _attribute_term(
-    joined: FromClause, link_table: Table, attribute_id: ColumnElement
-) -> tuple[FromClause, ColumnElement, ColumnElement]:
-    """*joined* reaching through to the Term an attribute is a property of.
-
-    Returns the extended join and the Term's ``(path, term_id)``. Used by
-    **both** attribute kinds, so a ColumnAttribute and a SqlAttribute are the
-    same row shape on a tag's page — the Term names where the attribute sits,
-    and its id is what opens it. They are properties of a Term in exactly the
-    same sense, and the page had no reason to tell them apart.
-
-    A plain join, which ``uq_..._attribute_id`` on
-    :data:`_ATTRIBUTE_TERM_LINKS` is what makes safe: at most one Term per
-    attribute means at most one row out, and one tag on one object is one row.
-
-    Outer, so an attribute with no Term is still listed — inert, with a null
-    path and nowhere to open, which is what a row it cannot navigate should
-    look like. :func:`attach_tag` refuses to create one, but a tag applied
-    before that rule existed would otherwise vanish from its own tag's page
-    with nothing to remove it by.
-
-    A ColumnAttribute's own denormalised ``term_name`` would spare this join,
-    but only by letting ``path`` name a Term that ``term_id`` does not — a row
-    that says where it lives and then refuses to go there.
-    """
-    return (
-        joined.outerjoin(
-            link_table, link_table.c.attribute_id == attribute_id
-        ).outerjoin(s.term, s.term.c.id == link_table.c.term_id),
-        s.term.c.name.label("path"),
-        s.term.c.id,
+#: Every label on tag ``$tag_id``, one row per object of the five kinds as
+#: ``n``, ``r`` and its ``type``, which the page and its total both read.
+#: Where each object sits is resolved for the page only (:func:`_places`): a
+#: Table and a Column always have their ``CONTAINS`` chain, as the foreign
+#: keys under them gave RonDB.
+_ALL_TARGETS = (
+    "MATCH (g:Tag {id: $tag_id})\n"
+    "MATCH (n)-[r:TAGGED]->(g)\n"
+    "WITH n, r, CASE\n"
+    + "".join(
+        f"  WHEN n:{label} THEN '{kind}'\n" for kind, label in _TARGET_LABELS.items()
     )
+    + "END AS type\n"
+    "WHERE type IS NOT NULL\n"
+)
 
-
-def _targets(
-    tag_id: str,
-    item_id: ColumnElement,
-    kind: str,
-    name: ColumnElement,
-    path: ColumnElement,
-    joins: FromClause,
-    parents: dict[str, ColumnElement] | None = None,
-) -> Select:
-    """One branch of :func:`list_tag_targets`, as the four share a shape.
-
-    Each branch selects only its own rows without filtering for them: *joins*
-    starts at the one ``tag_target`` column this kind fills, and a row of
-    another kind has that column null — which every write in this module
-    guarantees, and why no ``WHERE`` on the kind is needed.
-
-    *parents* names whichever of :data:`_PARENT_ID_FIELDS` this kind has;
-    omitting it means none, which is a Term.
-
-    ``tagged_by`` and ``rule_id``/``rule_name`` are the source of the label, for
-    the "Tagged By" column: the account that applied it by hand, or the rule
-    that matched. The rule is joined outer here rather than resolved by the
-    caller, so one read answers the whole column -- a name per row fetched
-    separately would be a query per tagged object.
-    """
-    return (
-        select(
-            item_id.label("id"),
-            name.label("name"),
-            path,
-            literal(kind, Text).label("type"),
-            s.tag_target.c.tagged.label("tagged"),
-            s.tag_target.c.tagged_by.label("tagged_by"),
-            s.tag_target.c.rule_id.label("rule_id"),
-            s.rule.c.name.label("rule_name"),
-            *_parent_ids(parents or {}),
+#: Where an object of each kind sits, by ``id`` from ``$rows``: its ``path``
+#: and the ancestor ids of :data:`_ANCESTORS` it has. An attribute sits under
+#: the Term it is a property of, and under nothing when it is one of none.
+_PLACES = {
+    TARGET_TABLE: (
+        "UNWIND $rows AS id\n"
+        "MATCH (n:Table {id: id})\n"
+        "MATCH (s:Schema)-[:CONTAINS]->(n)\n"
+        "MATCH (d:Database)-[:CONTAINS]->(s)\n"
+        "RETURN id, d.name + '.' + s.name AS path, d.id AS database_id,\n"
+        "  s.id AS schema_id"
+    ),
+    TARGET_COLUMN: (
+        "UNWIND $rows AS id\n"
+        "MATCH (n:Column {id: id})\n"
+        "MATCH (t:Table)-[:CONTAINS]->(n)\n"
+        "MATCH (s:Schema)-[:CONTAINS]->(t)\n"
+        "MATCH (d:Database)-[:CONTAINS]->(s)\n"
+        "RETURN id, d.name + '.' + s.name + '.' + t.name AS path,\n"
+        "  d.id AS database_id, s.id AS schema_id, t.id AS table_id"
+    ),
+    **{
+        kind: (
+            "UNWIND $rows AS id\n"
+            f"MATCH (n:{_TARGET_LABELS[kind]} {{id: id}})\n"
+            "OPTIONAL MATCH (n)-[:PROPERTY_OF]->(m:Term)\n"
+            "RETURN id, m.name AS path, m.id AS term_id"
         )
-        .select_from(joins.outerjoin(s.rule, s.rule.c.id == s.tag_target.c.rule_id))
-        .where(s.tag_target.c.tag_id == tag_id)
-    )
+        for kind in (TARGET_COLUMN_ATTRIBUTE, TARGET_SQL_ATTRIBUTE)
+    },
+}
+
+_ANCESTORS = ("database_id", "schema_id", "table_id", "term_id")
 
 
-def _term_targets(tag_id: str) -> Select:
-    """Tagged Terms.
-
-    No path and no ancestors: a Term is a glossary entry rather than a catalog
-    object, so it sits under nothing there is a qualified name for, and its own
-    page is addressed by its own id.
-    """
-    return _targets(
-        tag_id,
-        s.term.c.id,
-        TARGET_TERM,
-        s.term.c.name,
-        _NO_PATH,
-        s.tag_target.join(s.term, s.tag_target.c.term_id == s.term.c.id),
-    )
-
-
-def _table_targets(tag_id: str) -> Select:
-    """Tagged Tables, under the ``database.schema`` that contains them."""
-    return _targets(
-        tag_id,
-        s.catalog_table.c.id,
-        TARGET_TABLE,
-        s.catalog_table.c.name,
-        (
-            s.catalog_database.c.name
-            + literal(_PATH_SEPARATOR, Text)
-            + s.catalog_schema.c.name
-        ).label("path"),
-        s.tag_target.join(
-            s.catalog_table, s.tag_target.c.table_id == s.catalog_table.c.id
-        )
-        .join(s.catalog_schema, s.catalog_table.c.schema_id == s.catalog_schema.c.id)
-        .join(
-            s.catalog_database,
-            s.catalog_schema.c.database_id == s.catalog_database.c.id,
-        ),
-        {
-            "database_id": s.catalog_database.c.id,
-            "schema_id": s.catalog_schema.c.id,
-        },
-    )
-
-
-def _column_targets(tag_id: str) -> Select:
-    """Tagged Columns, under the ``database.schema.table`` that contains them."""
-    separator = literal(_PATH_SEPARATOR, Text)
-    return _targets(
-        tag_id,
-        s.catalog_column.c.id,
-        TARGET_COLUMN,
-        s.catalog_column.c.name,
-        (
-            s.catalog_database.c.name
-            + separator
-            + s.catalog_schema.c.name
-            + separator
-            + s.catalog_table.c.name
-        ).label("path"),
-        s.tag_target.join(
-            s.catalog_column, s.tag_target.c.column_id == s.catalog_column.c.id
-        )
-        .join(s.catalog_table, s.catalog_column.c.table_id == s.catalog_table.c.id)
-        .join(s.catalog_schema, s.catalog_table.c.schema_id == s.catalog_schema.c.id)
-        .join(
-            s.catalog_database,
-            s.catalog_schema.c.database_id == s.catalog_database.c.id,
-        ),
-        {
-            "database_id": s.catalog_database.c.id,
-            "schema_id": s.catalog_schema.c.id,
-            "table_id": s.catalog_table.c.id,
-        },
-    )
-
-
-def _column_attribute_targets(tag_id: str) -> Select:
-    """Tagged ColumnAttributes, under the Term they are a property of.
-
-    Identical in shape to :func:`_sql_attribute_targets` — see
-    :func:`_attribute_term`, which both call.
-    """
-    joins, path, term_id = _attribute_term(
-        s.tag_target.join(
-            s.column_attribute,
-            s.tag_target.c.column_attribute_id == s.column_attribute.c.id,
-        ),
-        s.column_attribute__term,
-        s.column_attribute.c.id,
-    )
-    return _targets(
-        tag_id,
-        s.column_attribute.c.id,
-        TARGET_COLUMN_ATTRIBUTE,
-        s.column_attribute.c.name,
-        path,
-        joins,
-        {"term_id": term_id},
-    )
-
-
-def _sql_attribute_targets(tag_id: str) -> Select:
-    """Tagged SqlAttributes.
-
-    Qualified by its Term, exactly as a ColumnAttribute is: the two are
-    properties of a Term in the same sense, so a tag's page had no reason to
-    show them differently. A SqlAttribute reached through a CustomAnalysis
-    rather than a Term cannot be tagged at all — see :func:`attach_tag` — so
-    this never has to render one with nothing above it.
-    """
-    joins, path, term_id = _attribute_term(
-        s.tag_target.join(
-            s.sql_attribute, s.tag_target.c.sql_attribute_id == s.sql_attribute.c.id
-        ),
-        s.sql_attribute__term,
-        s.sql_attribute.c.id,
-    )
-    return _targets(
-        tag_id,
-        s.sql_attribute.c.id,
-        TARGET_SQL_ATTRIBUTE,
-        s.sql_attribute.c.name,
-        path,
-        joins,
-        {"term_id": term_id},
-    )
-
-
-def _all_targets(tag_id: str) -> Subquery:
-    """The five kinds as one relation, which both the page and its total read.
-
-    One function so :func:`list_tag_targets` and :func:`count_tag_targets`
-    cannot come to disagree about which rows exist. They must agree exactly: a
-    total larger than the rows a page can reach would have a caller asking for
-    a next page forever, and the union is where a row can go missing -- each
-    branch joins through to the object's name and its path, so an object whose
-    chain is broken is absent from both halves rather than counted in one.
-    """
-    return union_all(
-        _term_targets(tag_id),
-        _table_targets(tag_id),
-        _column_targets(tag_id),
-        _column_attribute_targets(tag_id),
-        _sql_attribute_targets(tag_id),
-    ).subquery()
+def _places(rows: list[Row]) -> dict[str, Row]:
+    """``{id: {path, ancestor ids}}`` for the objects of *rows*; a Term, which
+    sits under nothing, is absent."""
+    by_kind: dict[str, list[str]] = {}
+    for row in rows:
+        if row["type"] in _PLACES:
+            by_kind.setdefault(row["type"], []).append(row["id"])
+    places: dict[str, Row] = {}
+    for kind, ids in by_kind.items():
+        for place in cypher.read_rows(_PLACES[kind], ids):
+            places[place["id"]] = dict(place)
+    return places
 
 
 def list_tag_targets(
@@ -563,238 +255,155 @@ def list_tag_targets(
 ) -> list[dict[str, Any]]:
     """One page of the objects carrying *tag_id*, across the five kinds.
 
-    Ordered by name case-insensitively with the id as a tie-break, matching
-    :func:`list_tags`, so the order is total and does not depend on which
-    branch of the union a row came from -- which is what makes it pageable at
-    all: two requests for two windows of an order the database was free to
-    reshuffle would repeat rows and skip others.
-
-    *skip* and *limit* select a window of that order, and *limit* omitted
-    returns every object. :func:`count_tag_targets` is the size of the whole
-    list, which is what tells a caller when to stop asking.
-
-    Each row carries the source of its label: ``tagged_by``, the account that
-    applied it by hand, and ``rule``, the rule that applied it instead. Exactly
-    one of the two is set on a row written since the columns existed; both are
-    null on an older one, which reads as a label of unknown origin.
-
-    An unknown *tag_id* yields ``[]`` rather than an error — the caller
-    distinguishes a missing tag with :func:`get_tag`, which is the only read
-    that can tell "no such tag" from "a tag with nothing tagged".
+    Each row is ``id``, ``name``, ``path``, ``type``, ``tagged``,
+    ``tagged_by``, the four ancestor ids (``None`` where the kind has none)
+    and ``rule``: ``{id, name}`` of the rule that applied the label, or
+    ``None``. Ordered by lowered name, then id; *limit* ``None`` reads to the
+    end. An unknown *tag_id* yields ``[]``.
     """
-    items = _all_targets(tag_id)
-    statement = (
-        select(items)
-        .order_by(func.lower(items.c.name), items.c.id)
-        .offset(skip or None)
+    order, paging = cypher.page(["toLower(name)"], "id", skip=skip, limit=limit)
+    rows = cypher.read(
+        f"{_ALL_TARGETS}RETURN n.id AS id, n.name AS name, type, r.tagged AS tagged,\n"
+        f"  r.tagged_by AS tagged_by, r.rule_id AS rule_id\n{order}",
+        tag_id=tag_id,
+        **paging,
     )
-    if limit is not None:
-        statement = statement.limit(limit)
-
-    return [_with_rule(row) for row in store().query_read(statement)]
+    places = _places(rows)
+    rule_ids = sorted({row["rule_id"] for row in rows if row["rule_id"] is not None})
+    rule_names = {
+        rule["id"]: rule["name"]
+        for rule in cypher.read_rows(
+            "UNWIND $rows AS id MATCH (r:Rule {id: id}) RETURN r.id AS id, r.name AS name",
+            rule_ids,
+        )
+    }
+    found = []
+    for row in rows:
+        place = places.get(row["id"], {})
+        rule_id = row["rule_id"]
+        found.append(
+            {
+                "id": row["id"],
+                "name": row["name"],
+                "path": place.get("path"),
+                "type": row["type"],
+                "tagged": row["tagged"],
+                "tagged_by": row["tagged_by"],
+                **{name: place.get(name) for name in _ANCESTORS},
+                "rule": None
+                if rule_id is None
+                else {"id": rule_id, "name": rule_names.get(rule_id)},
+            }
+        )
+    return found
 
 
 def count_tag_targets(tag_id: str) -> int:
-    """How many objects carry *tag_id*, which is the unpaged size of the list.
-
-    Counted over the same union the page is taken from rather than over
-    ``tag_target`` directly: a label whose object cannot be joined through is
-    not a row the list can show, and counting it would leave a caller a page
-    short of a total it can never reach.
-    """
-    rows = store().query_read(
-        select(func.count().label("total")).select_from(_all_targets(tag_id))
-    )
+    """How many rows :func:`list_tag_targets` holds for *tag_id* unpaged."""
+    rows = cypher.read(f"{_ALL_TARGETS}RETURN count(*) AS total", tag_id=tag_id)
     return int(rows[0]["total"]) if rows else 0
 
 
-def _with_rule(row: dict[str, Any]) -> dict[str, Any]:
-    """*row* with its two rule columns folded into one nested rule, or null.
-
-    Nested rather than left as ``rule_id``/``rule_name`` because "no rule
-    applied this" is one fact, and two columns to check for it is two ways for
-    a reader to get it half right.
-    """
-    rule_id = row.pop("rule_id")
-    rule_name = row.pop("rule_name")
-    row["rule"] = None if rule_id is None else {"id": rule_id, "name": rule_name}
-    return row
-
-
 def fetch_tags_map(kind: str, item_ids: list[str]) -> dict[str, list[dict[str, Any]]]:
-    """``{item_id: [tag, ...]}`` for objects of one *kind*.
+    """``{item_id: [{id, name}, ...]}`` for objects of one *kind*.
 
-    One query for the whole set when it fits, so a page listing a term's
-    attributes reads their tags once rather than once per row. Larger id lists
-    are split into batches of :data:`IN_QUERY_BATCH`, so one statement's ``IN``
-    stays bounded however large a first ingest's catalog is.
-
-    Only id and name: this is the chip a detail page draws beside the object,
-    and the timestamps :func:`list_tags` returns describe the tag rather than
-    the labelling. Objects with no tags are absent from the map rather than
-    present with an empty list, which is what makes ``.get(id, [])`` at the call
-    site the same expression whether the object was queried for or not.
+    Each list is ordered by lowered tag name, then tag id. An object with no
+    tag is absent from the map, and an id given twice is read once. Raises
+    ``ValueError`` for an unknown *kind*.
     """
-    column = _target_column(kind)
+    label = _target_label(kind)
     if not item_ids:
         return {}
 
     tags: dict[str, list[dict[str, Any]]] = {}
-    for offset in range(0, len(item_ids), IN_QUERY_BATCH):
-        chunk = item_ids[offset : offset + IN_QUERY_BATCH]
-        rows = store().query_read(
-            select(column.label("item_id"), s.tag.c.id, s.tag.c.name)
-            .select_from(s.tag_target.join(s.tag, s.tag.c.id == s.tag_target.c.tag_id))
-            .where(column.in_(chunk))
-            .order_by(func.lower(s.tag.c.name), s.tag.c.id)
+    for row in cypher.read_rows(
+        "UNWIND $rows AS item_id\n"
+        f"MATCH (n:{label} {{id: item_id}})\n"
+        "MATCH (n)-[:TAGGED]->(g:Tag)\n"
+        "RETURN item_id, g.id AS id, g.name AS name\n"
+        "ORDER BY toLower(g.name), g.id",
+        dict.fromkeys(item_ids),
+    ):
+        tags.setdefault(row["item_id"], []).append(
+            {"id": row["id"], "name": row["name"]}
         )
-        for row in rows:
-            tags.setdefault(row["item_id"], []).append(
-                {"id": row["id"], "name": row["name"]}
-            )
     return tags
 
 
 def create_tag(*, name: str, created_by: str | None = None) -> dict[str, Any]:
-    """Create a tag and return it.
+    """Create a tag named *name*, as given, and return it.
 
-    *name* is stored as given; the caller is expected to have trimmed it. Raises
-    ``ValueError`` when the name is already taken, whether that is caught by the
-    check or by the unique index underneath it.
-
-    *created_by* is the caller's Hopsworks username, from the proxy's signed
-    identity. It is optional because jobs create tags with no caller identity
-    (PII detection, rule replays), and ``None`` records that nobody was named
-    rather than failing the create over an audit field. The pages read that as
-    "Auto Generated": with no account to name, the deployment is what is left.
-
-    ``modified_by`` is deliberately *not* set alongside it. It answers "who last
-    edited this", and a tag that has only ever been created has not been edited
-    -- the same reason ``modified`` equalling ``created`` reads as "Never".
+    *created_by* ``None`` records nobody, as a job's tag does. Raises
+    ``ValueError`` when another tag holds the name's key.
     """
     if _name_taken(name):
         raise ValueError(f"Tag with name {name!r} already exists")
-
-    try:
-        rows = insert_returning(
-            s.tag, {"name": name, "created_by": created_by}, _COLUMNS
-        )
-    except IntegrityError as exc:
-        # Only the name rule is translated. A different constraint failing means
-        # something this function does not model, and hiding it behind "already
-        # exists" would send the caller after the wrong bug.
-        if "uq_tag_name_lower" not in str(exc.orig):
-            raise
-        raise ValueError(f"Tag with name {name!r} already exists") from exc
-
-    return rows[0]
+    return _new_tag(name, created_by)
 
 
 def update_tag(
     *, tag_id: str, name: str, modified_by: str | None = None
 ) -> dict[str, Any] | None:
-    """Rename a tag and return it. ``None`` when no tag has that id.
+    """Rename a tag and return it; ``None`` when no tag has that id.
 
-    The name is a tag's only editable part, so this takes it as a plain
-    argument rather than a dict of updates: there is no second field for a
-    caller to leave out, and no distinction between "not provided" and "set to
-    nothing" to model. *name* is stored as given, as on :func:`create_tag` --
-    the caller is expected to have trimmed it.
-
-    Raises ``ValueError`` when **another** tag holds the name, from the check or
-    from ``uq_tag_name_lower`` underneath it. A tag's own name is not a
-    collision: :func:`_name_taken` is asked to leave this row out, so re-typing
-    it, or changing only its case, is an ordinary rename rather than a 409.
-
-    ``modified`` is not written here. ``onupdate`` on the column advances it for
-    any UPDATE the DAL issues, which is what makes it the *last edit* rather
-    than the last edit somebody remembered to record, and ``created`` is left
-    alone -- so the two differing is exactly "this tag has been renamed", which
-    is what the settings page renders.
-
-    ``modified_by`` has no such mechanism and so is written explicitly, from the
-    identity the gateway forwarded. It is optional for the reason ``created_by``
-    is on :func:`create_tag`, and it is set on *every* rename including one that
-    names nobody: leaving the previous editor in place would credit this edit to
-    whoever made the last one.
-
-    The rows it labels are untouched: membership is keyed by id, so a rename
-    reaches every object carrying the tag without a single ``tag_target`` row
-    being written.
+    ``modified`` advances and ``modified_by`` is replaced on every rename,
+    ``None`` included; ``created`` stays. Raises ``ValueError`` when another
+    tag holds the name's key: the tag's own name, recased, is not taken.
     """
     if _name_taken(name, exclude_id=tag_id):
         raise ValueError(f"Tag with name {name!r} already exists")
-
-    try:
-        rows = update_returning(
-            s.tag,
-            s.tag.c.id == tag_id,
-            {"name": name, "modified_by": modified_by},
-            _COLUMNS,
-        )
-    except IntegrityError as exc:
-        # Translated for the reason `create_tag` translates it, and only the
-        # name rule: nothing else this statement writes is constrained, so
-        # nothing else here can fail on a rule this function models.
-        if "uq_tag_name_lower" not in str(exc.orig):
-            raise
-        raise ValueError(f"Tag with name {name!r} already exists") from exc
-
-    return rows[0] if rows else None
+    rows = cypher.write(
+        "MATCH (g:Tag {id: $id})\n"
+        + cypher.changing("g", "SET g += $values")
+        + "\nRETURN properties(g) AS p",
+        id=tag_id,
+        values=_TAG.stored(
+            {"name": name, "modified": utcnow(), "modified_by": modified_by}
+        ),
+    )
+    return _TAG.row(rows[0]["p"]) if rows else None
 
 
 def delete_tag(tag_id: str) -> bool:
-    """Delete a tag. ``False`` when no tag has that id.
-
-    The boolean is what separates "deleted" from "was never there" for the
-    router, which owes the caller a 404 rather than a silent 204 for the second.
-
-    Its ``tag_target`` rows go with it by cascade, so deleting a tag unlabels
-    everything it labelled rather than leaving rows pointing at nothing.
-    """
-    return bool(delete_returning(s.tag, s.tag.c.id == tag_id, [s.tag.c.id]))
+    """Delete a tag with its labels and its place on every rule applying it.
+    ``False`` when no tag has that id."""
+    return cypher.delete_nodes(TAG, [tag_id]) > 0
 
 
 def _attribute_without_a_term(kind: str, item_id: str) -> bool:
-    """Whether *item_id* is an attribute of that *kind* that no Term claims.
-
-    ``False`` for an attribute that is **not there at all**, which is a
-    different answer the caller owes a 404 for: the insert in
-    :func:`attach_tag` reports that one through its foreign key, and reporting
-    it from here instead would call a missing object ineligible.
-
-    One extra read, and only for the two attribute kinds. The alternative is a
-    label on an object nothing can display, which no read would ever return and
-    no page could ever remove.
-    """
-    tables = _ATTRIBUTE_TERM_LINKS.get(kind)
-    if tables is None:
+    """Whether *item_id* is an attribute of *kind* that no Term claims;
+    ``False`` for an attribute that is not there."""
+    if kind not in _ATTRIBUTE_KINDS:
         return False
-    attribute, link = tables
-    rows = store().query_read(
-        select(
-            select(literal(1))
-            .where(link.c.attribute_id == attribute.c.id)
-            .exists()
-            .label("has_term")
-        ).where(attribute.c.id == item_id)
+    rows = cypher.read(
+        f"MATCH (a:{_TARGET_LABELS[kind]} {{id: $id}})\n"
+        "RETURN EXISTS { (a)-[:PROPERTY_OF]->(:Term) } AS has_term",
+        id=item_id,
     )
     return bool(rows) and not rows[0]["has_term"]
 
 
-def _label_row(
-    tag_id: str, kind: str, item_id: str, **source: str | None
-) -> dict[str, Any]:
-    """One ``tag_target`` row labelling the *kind* object *item_id*.
+def _require(label: str, ids: Iterable[str]) -> None:
+    wanted = list(dict.fromkeys(ids))
+    found = {
+        row["id"]
+        for row in cypher.read_rows(
+            f"UNWIND $rows AS id MATCH (n:{label} {{id: id}}) RETURN n.id AS id",
+            wanted,
+        )
+    }
+    missing = [node_id for node_id in wanted if node_id not in found]
+    if missing:
+        raise cypher.MissingNodeError(f"no {label} {missing[0]!r}")
 
-    Sets exactly one target column. Raises ``ValueError`` for an unknown *kind*
-    and for an empty *item_id*, which would leave the row pointing at nothing.
-    *source* is ``tagged_by`` and ``rule_id``.
-    """
-    column = _target_column(kind)
-    if not item_id:
-        raise ValueError(f"A {kind} label needs the id of the object it labels")
-    return {"id": new_id(), "tag_id": tag_id, column.name: item_id, **source}
+
+@contextlib.contextmanager
+def _as_rule(rule_id: str | None) -> Iterator[None]:
+    if rule_id is None:
+        yield
+        return
+    with provenance.source(provenance.Source.RULE, rule_id):
+        yield
 
 
 def insert_labels(
@@ -807,66 +416,54 @@ def insert_labels(
 ) -> int:
     """Label every *kind* object in *item_ids* with every tag in *tag_ids*.
 
-    Returns how many labels are new. A tag already on an object keeps its row
-    and its source, and is not counted; repeated ids count once. Each batch of
-    :data:`IN_QUERY_BATCH` rows is one transaction unless the caller holds one.
+    Returns how many labels are new. A tag already on an object keeps its
+    label and its source, and is not counted; repeated ids count once. With
+    *rule_id* the labels are the rule's, stamped as written by it.
 
-    Raises ``ValueError`` for an unknown *kind* or an empty item id, before
-    anything is written, and the driver's ``IntegrityError`` when a tag or an
-    object does not exist.
+    Raises ``ValueError`` for an unknown *kind* or an empty item id, and
+    :class:`~auto_ontology.store.cypher.MissingNodeError` when a tag or an
+    object does not exist, both before anything is written. Each batch of
+    :data:`~auto_ontology.store.cypher.BATCH` labels is one statement.
     """
-    rows = [
-        _label_row(tag_id, kind, item_id, tagged_by=tagged_by, rule_id=rule_id)
+    pairs = [
+        {"tag": tag_id, "item": item_id}
         for tag_id in dict.fromkeys(tag_ids)
         for item_id in dict.fromkeys(item_ids)
     ]
-    written = 0
-    for batch in chunks(rows, IN_QUERY_BATCH):
-        ids = [row["id"] for row in batch]
-        with write_transaction():
-            upsert(s.tag_target, batch, key=["tag_id"])
-            # An absorbed duplicate keeps the existing row's id, so the ids
-            # generated here that landed are exactly the labels written.
-            written += store().query_read(
-                select(func.count(s.tag_target.c.id).label("written")).where(
-                    s.tag_target.c.id.in_(ids)
-                )
-            )[0]["written"]
-    return written
+    if not pairs:
+        return 0
+    label = _target_label(kind)
+    if any(not pair["item"] for pair in pairs):
+        raise ValueError(f"A {kind} label needs the id of the object it labels")
+    _require(TAG, tag_ids)
+    _require(label, item_ids)
+    with _as_rule(rule_id):
+        rows = cypher.write_rows(
+            "UNWIND $rows AS row\n"
+            f"MATCH (n:{label} {{id: row.item}})\n"
+            "MATCH (g:Tag {id: row.tag})\n"
+            "OPTIONAL MATCH (n)-[was:TAGGED]->(g)\n"
+            "WITH n, g, was IS NULL AS fresh\n"
+            "MERGE (n)-[r:TAGGED]->(g)\n"
+            "ON CREATE SET r += $label, r += $prov\n"
+            "RETURN count(CASE WHEN fresh THEN 1 END) AS written",
+            pairs,
+            label={"tagged": utcnow(), "tagged_by": tagged_by, "rule_id": rule_id},
+        )
+    return sum(int(row["written"]) for row in rows)
 
 
 def attach_tag(
     *, tag_id: str, kind: str, item_id: str, tagged_by: str | None = None
 ) -> list[dict[str, Any]] | None:
-    """Label the *kind* object *item_id* with *tag_id*.
+    """Label the *kind* object *item_id* with *tag_id*, by *tagged_by*.
 
-    Returns the object's tags afterwards, in the order a page renders them, so
-    a caller redraws from this answer rather than reading membership back.
+    Returns the object's tags afterwards, as :func:`fetch_tags_map` orders
+    them; labelling it twice is not an error, and keeps the first label's
+    source. ``None`` when the tag or the object does not exist.
 
-    *tagged_by* is the account doing it, recorded for the "Tagged By" column on
-    the tag's page. Optional, and omitting it stores a null, which with a null
-    ``rule_id`` beside it is what that column reads as "Auto Generated": a
-    label no account and no rule is claiming came from the deployment itself.
-
-    Labelling something twice is not an error: the unique constraint the second
-    insert hits is absorbed, and the answer is the same list either way. That
-    matters because two clicks on the same tag are one user intent, and a 409
-    would ask the page to explain a state it is already in.
-
-    The absorbed write keeps the row already there, so the source of a label is
-    whoever applied it *first*: a person re-applying what a rule matched does
-    not take it over, and a rule matching what a person labelled does not take
-    it from them.
-
-    ``None`` when the tag or the object does not exist. Both are foreign keys,
-    so one round trip establishes it -- no existence check is needed on the path
-    that succeeds, which is the ordinary one.
-
-    Raises ``ValueError`` for an **attribute of no Term**, of either kind. The
-    object exists, so this is not the ``None`` above; it is ineligible, for the
-    reason on :data:`_ATTRIBUTE_TERM_LINKS`. Reachable only by a caller going
-    straight to the API — an attribute with no Term appears in no list the UI
-    can offer a tag picker from.
+    Raises ``ValueError`` for an unknown *kind*, an empty *item_id*, and an
+    attribute of either kind that is a property of no Term.
     """
     if _attribute_without_a_term(kind, item_id):
         raise ValueError(
@@ -874,44 +471,20 @@ def attach_tag(
         )
     try:
         insert_labels(kind, [tag_id], [item_id], tagged_by=tagged_by)
-    except IntegrityError as exc:
-        # A foreign key is the only constraint left to fail here: the unique
-        # ones are absorbed by the insert. Anything else is a bug worth
-        # surfacing.
-        if mysql_errno(exc) != NO_REFERENCED_ROW:
-            raise
+    except cypher.MissingNodeError:
         return None
-
     return fetch_tags_map(kind, [item_id]).get(item_id, [])
 
 
 def attach_tags_by_rule(
     *, rule_id: str, tag_ids: list[str], targets: list[tuple[str, str]]
 ) -> int:
-    """Label every object in *targets* with every tag in *tag_ids*, as a rule.
+    """Label every ``(kind, item_id)`` in *targets* with every tag in
+    *tag_ids*, as rule *rule_id*, and return how many labels are new.
 
-    *targets* is ``(kind, item_id)`` pairs, which is what replaying a rule's
-    search yields once the kinds it cannot label are dropped. Returns how many
-    labels this actually applied: the number a caller can log or report without
-    reading membership back.
-
-    One statement per kind and batch rather than one per label. A rule matching
-    a few hundred objects across a handful of tags is thousands of rows, and a
-    round trip each would make creating a rule a request that visibly hangs.
-
-    Already-labelled objects are skipped, not overwritten -- see
-    :func:`attach_tag` on why the first source of a label keeps it -- so
-    re-applying a rule as the catalog grows costs nothing for what it labelled
-    last time, and never takes a hand-applied label away from the person who
-    applied it.
-
-    ``tagged_by`` is left null: a rule is not an account, and ``rule_id`` is
-    what says a rule did this. The two are read together, so a row is never
-    ambiguous about which it was.
-
-    Attributes of no Term are not defended against, unlike :func:`attach_tag`:
-    every search that could produce one joins through the Term link, so a rule
-    replaying a search cannot see one to pass here.
+    *tag_ids* are the rule's own tags: the rule's labels are found through
+    them when it is deleted. An object already carrying a tag keeps that
+    label and its source. Raises as :func:`insert_labels` does.
     """
     if not tag_ids or not targets:
         return 0
@@ -929,169 +502,139 @@ def attach_tags_by_rule(
 def apply_labels_now_matched(
     *, rule_id: str, tag_ids: list[str], targets: dict[str, set[str]]
 ) -> int:
-    """Label everything a rule's search matches now with the rule's tags.
+    """Label everything rule *rule_id*'s search matches now with its tags, and
+    return how many labels are new.
 
-    The second half of a replay; :func:`remove_labels_no_longer_matched` is the
-    first, and ``auto_ontology.server.rules.service.reapply_rules`` is what runs
-    the two -- every rule's removal before any rule's application, for a reason
-    that is on *that* function rather than here, because neither half can see
-    it on its own.
+    The second half of a replay, after :func:`remove_labels_no_longer_matched`
+    has run for every rule (``auto_ontology.server.rules.service.reapply_rules``
+    says why). *targets* is ``{kind: ids}`` of the kinds of
+    :data:`_TARGET_LABELS`, what :func:`auto_ontology.dal.search.matching_ids`
+    found; *tag_ids* are the rule's own tags, through which its labels are
+    found again. Raises ``ValueError`` for an unknown kind, before anything is
+    written. An id that names no object of its kind, and a tag id that names
+    no tag, are skipped.
 
-    *targets* is ``{kind: ids}`` over the kinds of :data:`_TARGET_COLUMNS`:
-    what :func:`auto_ontology.dal.search.matching_ids` found, its labels
-    mapped to kinds by ``auto_ontology.server.rules.service``. Raises
-    ``ValueError`` for an unknown kind, before anything is written. An id that
-    names no object, and a tag id that names no tag, are skipped: the object
-    was deleted between the match and this write, and the insert reads each
-    id from its kind's table.
+    **Attribution.** A new label carries ``rule_id`` and no ``tagged_by``, and
+    is stamped :attr:`~auto_ontology.store.provenance.Source.RULE` with the
+    rule's id as ``src_ref`` (plan D29).
 
-    **Attribution.** Each label written carries the rule's id as ``rule_id``
-    and no ``tagged_by``: a rule is not an account. On relate the same label
-    is stamped ``Source.RULE`` with the rule's id as ``src_ref`` (plan D29).
+    **The count** is labels created. An object already carrying the tag, from
+    this rule, another rule or a person, keeps its label, its source and its
+    stamp, and is not counted: a replay over an unchanged catalog returns 0
+    and writes nothing. Repeats in *tag_ids* are one label.
 
-    **The count** is labels written, not objects matched: an object already
-    carrying the tag, from this rule, another rule or a person, keeps its label
-    and its source and is not counted. So a run over an unchanged catalog
-    reports zero, and ``tag_target.tagged`` keeps the day a label was really
-    applied. A label a person applies between this statement's read and its
-    write is absorbed by ``ON DUPLICATE KEY UPDATE``, stays theirs, and is
-    counted as written.
-
-    Tags no longer in *tag_ids* are not considered, because they cannot occur:
-    a rule's tags are fixed at creation (see :func:`auto_ontology.dal.rules.update_rule`)
-    and a tag deleted from the vocabulary takes its labels with it by cascade.
-    Repeats in *tag_ids* are one label: two clicks on one tag are one
-    intention, as :func:`attach_tags_by_rule` treats them.
-
-    **Batches.** Each kind's ids are written in batches of at most
-    :data:`IN_QUERY_BATCH` labels (ids times tags), each one ``INSERT ...
-    SELECT`` and its own transaction unless the caller holds one, because
-    RonDB caps a transaction at 32,768 changed rows. The batches end when the
-    ids do. A reader can see a rule applied to part of what it matches while
-    this runs, and a failure keeps the batches already written; the next
-    replay continues from there, since every batch asks afresh what is still
-    unlabelled.
+    **Batches.** Each kind's ids go :data:`~auto_ontology.store.cypher.BATCH`
+    to a statement, every tag at once; the batches end when the ids do.
+    Outside ``graph_transaction()`` each statement commits by itself, and a
+    failure keeps the batches written, which the next replay does not write
+    again.
     """
-    columns = {kind: _target_column(kind) for kind in targets}
+    labels = {kind: _target_label(kind) for kind in targets}
     tags = list(dict.fromkeys(tag_ids))
     if not tags:
         return 0
-
-    per_batch = max(1, IN_QUERY_BATCH // len(tags))
-    stored = s.tag_target.alias("stored")
-    applied = 0
-    for kind, ids in targets.items():
-        column = columns[kind]
-        objects = _TARGET_TABLES[kind]
-        for batch in chunks(sorted(ids), per_batch):
-            statement = (
-                insert(s.tag_target)
-                .from_select(
-                    ["id", "tag_id", "rule_id", column.name],
-                    # ``ON true``: the cross product of the tags and the
-                    # objects *is* what "apply these tags to these objects"
-                    # means.
-                    select(func.uuid(), s.tag.c.id, literal(rule_id), objects.c.id)
-                    .select_from(objects.join(s.tag, true()))
-                    .where(
-                        objects.c.id.in_(batch),
-                        s.tag.c.id.in_(tags),
-                        # Blind to `rule_id`: what the unique keys forbid is
-                        # the tag twice on the object, whoever put it there.
-                        not_(
-                            exists(
-                                select(literal(1)).where(
-                                    stored.c.tag_id == s.tag.c.id,
-                                    stored.c[column.name] == objects.c.id,
-                                )
-                            )
-                        ),
-                    ),
-                )
-                .on_duplicate_key_update(tag_id=s.tag_target.c.tag_id)
+    label = {"tagged": utcnow(), "tagged_by": None, "rule_id": rule_id}
+    written = 0
+    with _as_rule(rule_id):
+        for kind, ids in targets.items():
+            rows = cypher.write_rows(
+                "UNWIND $rows AS id\n"
+                f"MATCH (n:{labels[kind]} {{id: id}})\n"
+                "UNWIND $tags AS tag_id\n"
+                "MATCH (g:Tag {id: tag_id})\n"
+                "WHERE NOT EXISTS { MATCH (n)-[:TAGGED]->(g) }\n"
+                "CREATE (n)-[r:TAGGED]->(g) SET r += $label, r += $prov\n"
+                "RETURN count(r) AS written",
+                sorted(ids),
+                tags=tags,
+                label=label,
             )
-            with write_transaction():
-                store().query_write(statement)
-                # One per row the SELECT produced, absorbed ones included:
-                # SQLAlchemy connects with CLIENT_FOUND_ROWS.
-                counted = store().query_read(select(func.row_count().label("n")))
-            applied += counted[0]["n"]
-    return applied
+            written += sum(int(row["written"]) for row in rows)
+    return written
 
 
-def _still_matched(row: dict[str, Any], targets: dict[str, set[str]]) -> bool:
-    """Whether the label *row* points at an object its kind's ids hold."""
-    for kind, column in _TARGET_COLUMNS.items():
-        if row[column.name] is not None:
-            return row[column.name] in targets.get(kind, ())
-    return False
+#: The labels rule ``$rule_id`` applied, as ``t`` from ``n`` to ``g``, found
+#: through the tags the rule applies, with ``n``'s kind as ``kind``.
+_RULE_LABELS = (
+    "MATCH (rule:Rule {id: $rule_id})\n"
+    "MATCH (rule)-[:APPLIES]->(g:Tag)\n"
+    "MATCH (n)-[t:TAGGED]->(g)\n"
+    "WHERE t.rule_id = $rule_id\n"
+    "WITH n, g, CASE\n"
+    + "".join(
+        f"  WHEN n:{label} THEN '{kind}'\n" for kind, label in _TARGET_LABELS.items()
+    )
+    + "END AS kind\n"
+    "WHERE kind IS NOT NULL\n"
+)
 
 
 def remove_labels_no_longer_matched(
     *, rule_id: str, targets: dict[str, set[str]]
 ) -> int:
-    """Delete the rule's labels on objects its search no longer finds, and
-    return how many went.
+    """Delete rule *rule_id*'s labels on objects its search no longer finds,
+    and return how many went.
 
-    The first half of a replay, and it runs for *every* rule before
-    :func:`apply_labels_now_matched` runs for any -- see
-    ``auto_ontology.server.rules.service.reapply_rules``, which is what orders
-    the two and where the reason lives.
+    The first half of a replay, run for every rule before
+    :func:`apply_labels_now_matched` runs for any. *targets* is ``{kind:
+    ids}`` as that function takes it. Raises ``ValueError`` for an unknown
+    kind, before anything is deleted. A label of the rule stays when its
+    object's id is among its kind's ids; every other label carrying the rule's
+    id goes, an empty *targets* taking them all. A label a person applied, or
+    another rule did, carries no such id and stays.
 
-    *targets* is ``{kind: ids}`` as :func:`apply_labels_now_matched` takes it.
-    Raises ``ValueError`` for an unknown kind, before anything is deleted. A
-    label of the rule stays when its object's id is among its kind's ids;
-    every other label of the rule goes, which covers the three ways a label
-    goes stale: the object stopped matching, its whole kind dropped out of the
-    rule's filters, or the rule now matches nothing at all. An empty *targets*
-    removes every label the rule has.
-
-    **What is removed is this rule's doing and nothing else**: the labels
-    carrying its ``rule_id``. A hand-applied label carries none, so an object a
-    person tagged is not reachable from here, even when the rule also matched
-    it and even when it stops matching.
-
-    Taking the system ``PII`` tag off a column also takes it off that column's
-    attributes -- the same cascade as the tags API. Propagated attribute labels
-    have no ``rule_id``, so the delete alone would leave them behind.
-
-    One transaction for the delete and that cascade: the rule's labels are
-    read with ``FOR UPDATE`` and deleted by id in batches of
-    :data:`IN_QUERY_BATCH`. A failed attribute cleanup rolls the column labels
-    back and the next replay retries, instead of leaving attributes tagged
-    after the column is not.
+    Taking ``PII`` off a column also takes it off the column's attributes, as
+    the tags API does, stamped as the rule's. One unit with the delete.
     """
     for kind in targets:
-        _target_column(kind)
-    with write_transaction():
-        rows = store().query_read(
-            select(s.tag_target.c.id, s.tag_target.c.tag_id, *_TARGET_COLUMNS.values())
-            .where(s.tag_target.c.rule_id == rule_id)
-            .with_for_update()
+        _target_label(kind)
+    with graph_transaction(), _as_rule(rule_id):
+        labels = cypher.read(
+            _RULE_LABELS + "RETURN n.id AS item, g.id AS tag_id, kind",
+            rule_id=rule_id,
         )
-        stale = [row for row in rows if not _still_matched(row, targets)]
-        for batch in chunks([row["id"] for row in stale], IN_QUERY_BATCH):
-            store().query_write(
-                s.tag_target.delete().where(s.tag_target.c.id.in_(batch))
+        stale = [
+            row for row in labels if row["item"] not in targets.get(row["kind"], ())
+        ]
+        by_kind: dict[str, list[Row]] = {}
+        for row in stale:
+            by_kind.setdefault(row["kind"], []).append(
+                {"item": row["item"], "tag": row["tag_id"]}
             )
-        _cascade_pii_off_columns(stale)
-        return len(stale)
+        for kind, rows in by_kind.items():
+            cypher.write_rows(
+                "UNWIND $rows AS row\n"
+                f"MATCH (n:{_TARGET_LABELS[kind]} {{id: row.item}})\n"
+                "MATCH (n)-[t:TAGGED]->(g:Tag)\n"
+                "WHERE g.id = row.tag AND t.rule_id = $rule_id\n"
+                "DELETE t",
+                rows,
+                rule_id=rule_id,
+            )
+        _cascade_pii_off_columns(
+            [
+                {
+                    "tag_id": row["tag_id"],
+                    "column_id": row["item"] if row["kind"] == TARGET_COLUMN else None,
+                }
+                for row in stale
+            ]
+        )
+    return len(stale)
 
 
 def _cascade_pii_off_columns(deleted: list[dict[str, Any]]) -> None:
-    """Drop ``PII`` from attributes of columns a rule just unlabelled.
+    """Drop ``PII`` from the attributes of columns whose ``PII`` label, among
+    *deleted* (rows of ``tag_id`` and ``column_id``), a rule just took back.
 
-    Call after those column labels are gone -- a replay DELETE, or
-    ``delete_rule``'s ``rule_id`` cascade. Propagated attribute labels have
-    no ``rule_id``, so neither statement would take them on its own.
-
-    Imported lazily: :mod:`auto_ontology.dal.pii` imports this module, so a
-    top-level import would cycle.
+    Propagated attribute labels carry no ``rule_id``, so nothing that takes
+    back a rule's labels reaches them by itself.
     """
     pii_tag = get_tag_by_name(PII_TAG_NAME)
     if pii_tag is None:
         return
     pii_id = str(pii_tag["id"])
+    # dal.pii imports this module.
     from auto_ontology.dal.pii import untag_attributes_of_column
 
     seen: set[str] = set()
@@ -1106,20 +649,20 @@ def _cascade_pii_off_columns(deleted: list[dict[str, Any]]) -> None:
 def detach_tag(*, tag_id: str, kind: str, item_id: str) -> list[dict[str, Any]] | None:
     """Take *tag_id* off the *kind* object *item_id*.
 
-    Returns the object's remaining tags, as :func:`attach_tag` does, so removing
-    a chip and adding one are the same shape for the caller.
-
-    ``None`` when there was no such label to remove -- an unknown tag, an
-    unknown object, and a pair that was never linked are one case here, and all
-    three mean the page acted on a chip that is no longer there.
+    Returns the object's remaining tags, or ``None`` when there was no such
+    label to remove: an unknown tag, an unknown object and a pair that was
+    never linked are one case. Raises ``ValueError`` for an unknown *kind*.
     """
-    column = _target_column(kind)
-    rows = delete_returning(
-        s.tag_target,
-        and_(s.tag_target.c.tag_id == tag_id, column == item_id),
-        [s.tag_target.c.id],
+    label = _target_label(kind)
+    rows = cypher.write(
+        f"MATCH (n:{label} {{id: $item_id}})\n"
+        "MATCH (g:Tag {id: $tag_id})\n"
+        "MATCH (n)-[r:TAGGED]->(g)\n"
+        "DELETE r\n"
+        "RETURN count(r) AS removed",
+        item_id=item_id,
+        tag_id=tag_id,
     )
-    if not rows:
+    if not rows or not rows[0]["removed"]:
         return None
-
     return fetch_tags_map(kind, [item_id]).get(item_id, [])

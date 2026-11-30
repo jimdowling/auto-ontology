@@ -4,9 +4,14 @@
 
 """Instance settings: configuration flags, acronyms and custom prompts.
 
-Upstream the frontend owned these tables through Prisma; on Hopsworks they are
-app tables and the API serves them. Configuration values are strings: flags
-are ``"true"``/``"false"``, numbers are decimal integer strings.
+Configurations, prompts and the questions' analytics are RonDB tables, which
+any member writes at any moment: upstream the frontend owned them through
+Prisma, on Hopsworks they are app tables and the API serves them.
+Configuration values are strings: flags are ``"true"``/``"false"``, numbers
+are decimal integer strings.
+
+Acronyms are part of the ontology, on the relate store: an acronym is a name,
+unique and exact, and its expansion.
 """
 
 from __future__ import annotations
@@ -19,13 +24,15 @@ from auto_ontology.dal import ops
 from auto_ontology.dal import schema as s
 from auto_ontology.dal.session import store, write_transaction
 from auto_ontology.dal.types import new_id, utcnow
+from auto_ontology.store import cypher, graph_schema
 
-_ACRONYM_COLUMNS = (
-    s.acronyms.c.id,
-    s.acronyms.c.name,
-    s.acronyms.c.description,
-    s.acronyms.c.created_at,
-    s.acronyms.c.updated_at,
+_ACRONYM = graph_schema.node(graph_schema.ACRONYM)
+#: What :func:`update_acronym` changes.
+_EDITABLE = frozenset({"name", "description"})
+
+_ACRONYM_FIELDS = (
+    "a.id AS id, a.name AS name, a.description AS description,\n"
+    "  a.created_at AS created_at, a.updated_at AS updated_at"
 )
 
 
@@ -55,39 +62,60 @@ def seed_configuration(key: str, value: str) -> bool:
 
 
 def list_acronyms(*, newest_first: bool = False) -> list[dict[str, Any]]:
-    """Every acronym, oldest first unless ``newest_first``."""
-    order = s.acronyms.c.created_at.desc() if newest_first else s.acronyms.c.created_at
-    return store().query_read(select(*_ACRONYM_COLUMNS).order_by(order))
+    """Every acronym, oldest first unless ``newest_first``; of two created at
+    the same time, the lower id first, or last when newest first."""
+    direction = " DESC" if newest_first else ""
+    return cypher.read(
+        f"MATCH (a:Acronym)\nRETURN {_ACRONYM_FIELDS}\n"
+        f"ORDER BY created_at{direction}, id{direction}"
+    )
 
 
 def find_acronym(name: str) -> dict[str, Any] | None:
-    rows = store().query_read(
-        select(*_ACRONYM_COLUMNS).where(s.acronyms.c.name == name)
+    """The acronym named exactly *name*, or ``None``."""
+    rows = cypher.read(
+        f"MATCH (a:Acronym {{name: $name}})\nRETURN {_ACRONYM_FIELDS}", name=name
     )
     return rows[0] if rows else None
 
 
 def create_acronym(name: str, description: str = "") -> dict[str, Any]:
-    """Raises the driver's integrity error when the name already exists."""
-    return ops.insert_returning(
-        s.acronyms, {"name": name, "description": description}, _ACRONYM_COLUMNS
-    )[0]
+    """Create an acronym and return it, created and updated at one instant.
+    Raises ``relate.IntegrityError`` when the name already exists."""
+    rows = cypher.write(
+        f"CREATE (a:Acronym) SET a = $props SET a += $prov\nRETURN {_ACRONYM_FIELDS}",
+        props=_ACRONYM.created({"name": name, "description": description}),
+    )
+    return rows[0]
 
 
 def update_acronym(acronym_id: str, **values: Any) -> dict[str, Any] | None:
-    """Update ``name`` and/or ``description``; ``None`` when the id is unknown."""
-    rows = ops.update_returning(
-        s.acronyms, s.acronyms.c.id == acronym_id, values, _ACRONYM_COLUMNS
+    """Update ``name`` and/or ``description`` and set ``updated_at``, and
+    return the acronym; ``None`` when the id is unknown. Raises
+    ``relate.IntegrityError`` when the new name is another acronym's, and
+    ``ValueError`` for another field, when the acronym exists."""
+    unknown = sorted(set(values) - _EDITABLE)
+    if unknown and _acronym_exists(acronym_id):
+        raise ValueError(f"an acronym has no editable {', '.join(unknown)}")
+    rows = cypher.write(
+        "MATCH (a:Acronym {id: $id})\n"
+        + cypher.changing("a", "SET a += $values")
+        + f"\nRETURN {_ACRONYM_FIELDS}",
+        id=acronym_id,
+        values=_ACRONYM.stored({**values, "updated_at": utcnow()}),
     )
     return rows[0] if rows else None
 
 
-def delete_acronym(acronym_id: str) -> bool:
+def _acronym_exists(acronym_id: str) -> bool:
     return bool(
-        ops.delete_returning(
-            s.acronyms, s.acronyms.c.id == acronym_id, [s.acronyms.c.id]
-        )
+        cypher.read("MATCH (a:Acronym {id: $id}) RETURN a.id AS id", id=acronym_id)
     )
+
+
+def delete_acronym(acronym_id: str) -> bool:
+    """Delete the acronym; whether there was one."""
+    return bool(cypher.delete_nodes(graph_schema.ACRONYM, [acronym_id]))
 
 
 def list_prompts() -> list[dict[str, Any]]:

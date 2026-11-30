@@ -681,7 +681,7 @@ _TERMS_STEPS = (
 # None of the four owns a node. A Sql is shared with the query history and
 # survives a SqlAttribute, a reset and an import; only the delete route of a
 # CustomAnalysis takes its Sql with it, by name
-# (``dal_graph.custom_analyses.delete_custom_analysis_node``).
+# (``dal.custom_analyses.delete_custom_analysis_node``).
 # ---------------------------------------------------------------------------
 
 SQL_ATTRIBUTE = "SqlAttribute"

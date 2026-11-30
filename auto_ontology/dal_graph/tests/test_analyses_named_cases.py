@@ -23,14 +23,14 @@ import pytest
 import relate
 
 from auto_ontology.catalog.model import CatalogNode
-from auto_ontology.dal_graph import (
-    acronyms,
+from auto_ontology.dal import (
     candidates,
     custom_analyses,
     pql_analyses,
     sql_attributes,
 )
-from auto_ontology.dal_graph.catalog.store import queries
+from auto_ontology.dal import settings as acronyms
+from auto_ontology.catalog.store import queries
 from auto_ontology.dal_graph.tests import support
 from auto_ontology.store import cypher, graph_schema, provenance
 from auto_ontology.store.context import graph, graph_transaction

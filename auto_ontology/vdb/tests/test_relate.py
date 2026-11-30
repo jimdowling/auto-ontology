@@ -16,7 +16,7 @@ from typing import Any
 import numpy as np
 import pytest
 
-from auto_ontology.dal_graph.datasources import store_column_uniqueness
+from auto_ontology.dal.datasources import store_column_uniqueness
 from auto_ontology.retrieval.data_access.semantic_search import (
     _build_metadata_where_clause,
     search_semantic_index,

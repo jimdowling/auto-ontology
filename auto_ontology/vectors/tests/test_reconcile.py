@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from auto_ontology.dal_graph.datasources import store_column_uniqueness
+from auto_ontology.dal.datasources import store_column_uniqueness
 from auto_ontology.store import context
 from auto_ontology.store.checkout import checkout
 from auto_ontology.store.history import Head

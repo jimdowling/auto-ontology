@@ -219,7 +219,7 @@ def test_a_question_naming_no_entity_gets_no_anchors(monkeypatch: MonkeyPatch) -
 def test_a_pinned_worker_reads_its_generation_after_a_newer_one_is_served(
     monkeypatch: MonkeyPatch, app_graph: AppGraph
 ) -> None:
-    from auto_ontology.dal_graph import acronyms
+    from auto_ontology.dal import settings as acronyms
 
     monkeypatch.setenv(_dal_switch.VARIABLE, _dal_switch.GRAPH)
     # The graph's acronyms on the SQL leg too.
@@ -499,7 +499,7 @@ class _Unspawned(_PrewarmedWorker):
 def test_the_pool_hands_out_and_keeps_only_workers_of_the_generation_served(
     monkeypatch: MonkeyPatch, app_graph: AppGraph
 ) -> None:
-    from auto_ontology.dal_graph import acronyms
+    from auto_ontology.dal import settings as acronyms
     from auto_ontology.store.tests.support import wait_for
 
     monkeypatch.setattr(worker_module, "PrewarmedWorker", _Unspawned)

@@ -256,7 +256,7 @@ def semantic_reset(
     """A store whose semantic layer is an old ``Customer``; the reset deletes
     it, and compiling ``retail`` makes a new one, which ``sales`` then links
     to. Returns what the steps record."""
-    from auto_ontology.dal_graph import reset as graph_reset
+    from auto_ontology.dal import reset as graph_reset
 
     with runtime.pipeline("ingest") as run:
         mark("catalog")
@@ -366,7 +366,7 @@ def test_a_semantic_reset_whose_compile_fails_publishes_nothing(
 def test_removing_a_database_publishes_before_its_vectors_go(
     local_store: JobStore, started: list[object], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from auto_ontology.dal_graph import reset as graph_reset
+    from auto_ontology.dal import reset as graph_reset
 
     seed("sales", "crm")
     seen: list[object] = []

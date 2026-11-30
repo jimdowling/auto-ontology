@@ -21,7 +21,7 @@ from typing import Any
 import pytest
 import relate
 
-from auto_ontology.dal_graph import model_interchange as mi
+from auto_ontology.dal import model_interchange as mi
 from auto_ontology.dal_graph.tests import layers, support
 from auto_ontology.server.model_interchange import schemas as m
 from auto_ontology.server.model_interchange.embed import ImportEmbedBuffer

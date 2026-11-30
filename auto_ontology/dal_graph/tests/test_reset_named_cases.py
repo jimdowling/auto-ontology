@@ -23,8 +23,8 @@ from unittest import mock
 import pytest
 
 from auto_ontology.catalog.model import CatalogNode
-from auto_ontology.dal_graph import custom_analyses, pql_analyses, reset
-from auto_ontology.dal_graph.catalog.store import queries
+from auto_ontology.dal import custom_analyses, pql_analyses, reset
+from auto_ontology.catalog.store import queries
 from auto_ontology.dal_graph.tests import support
 from auto_ontology.store import cypher, graph_schema
 from auto_ontology.store.context import graph, graph_transaction
@@ -328,7 +328,7 @@ def test_a_scoped_reset_misses_pql_analyses_an_unscoped_one_takes_them(
 ) -> None:
     """Nothing connects a PqlAnalysis to a database. An Acronym is a setting:
     no reset takes it."""
-    from auto_ontology.dal_graph import acronyms
+    from auto_ontology.dal import settings as acronyms
 
     _world()
     pql_analyses.upsert_pql_analysis_node("p", "churn", None, "PREDICT x")

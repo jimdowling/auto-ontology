@@ -19,7 +19,7 @@ from typing import Any
 import numpy as np
 import relate
 
-from auto_ontology.dal_graph import attributes, terms
+from auto_ontology.dal import attributes, terms
 from auto_ontology.store import context, cypher, graph_schema, history
 from auto_ontology.store.files import LocalFileStore
 from auto_ontology.store.lineage import Lineage

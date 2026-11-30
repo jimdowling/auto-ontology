@@ -1,40 +1,54 @@
-# SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES.
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""SqlAttribute reads and writes.
+"""SqlAttribute reads and writes on the relate store.
 
-Orchestration — SQL validation, connector resolution, VDB lifecycle — stays in
-``auto_ontology/server/sql_attributes/service.py``. This module only touches the store.
+A SqlAttribute is a property of one Term (``PROPERTY_OF``) computed by a SQL
+snippet, whose parsed statement it has by ``HAS_SQL``. Creating one goes
+through ``add_query`` (:mod:`auto_ontology.catalog.store.queries`),
+which writes the attribute, its statement and the tables and columns the
+statement reads; this module reads it and changes it.
 
-Two rules run through every read here and are the easiest things to lose:
+Two rules run through every read here:
 
-* **A SqlAttribute is scoped by the tables its own SQL references**, not by its
-  parent Term's tables. The two genuinely differ, and using the Term's would
-  show a viewer an attribute querying data they cannot see.
-* **The scope check is all-or-nothing.** One out-of-zone table hides the whole
-  attribute. Partial visibility would mean rendering SQL a viewer is not
-  allowed to run.
+* **An attribute is scoped by the tables its own statement reads**, not by its
+  Term's tables.
+* **The scope check is all-or-nothing.** One table outside the zones hides the
+  whole attribute.
+
+An attribute with no statement, or with no Term, is invisible to every read
+but :func:`find_attr_by_expression`, :func:`find_attr_by_name` and
+:func:`get_sql_attribute_by_id`.
+
+The reads that feed retrieval answer empty when the store fails, as on RonDB;
+one called with no graph bound still raises
+:class:`~auto_ontology.store.context.GraphContextError`: that is a thread
+started without ``carry()``, a programming error.
 """
 
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterable
 from typing import Any
 
-from sqlalchemy import delete, func, literal, or_, select, update
+import relate
 
-from auto_ontology.dal import schema as s
-from auto_ontology.dal.ops import upsert
-from auto_ontology.dal.session import store, write_transaction
-from auto_ontology.dal.sql_fragments import column_description_expr
-from auto_ontology.dal.tags import TARGET_SQL_ATTRIBUTE, fetch_tags_map
 from auto_ontology.dal.types import utcnow
+from auto_ontology.dal import zones
+from auto_ontology.dal.datasources import _column_description
+from auto_ontology.dal.tags import TARGET_SQL_ATTRIBUTE, fetch_tags_map
 from auto_ontology.dal.users import resolve_accessible_catalog_ids
 from auto_ontology.server.sql_utils import SqlParseError
+from auto_ontology.store import cypher, graph_schema
+from auto_ontology.store.context import GraphContextError
 from auto_ontology.utils.sql_equivalence import sql_equivalence_key
 
 logger = logging.getLogger(__name__)
+
+_LABEL = graph_schema.SQL_ATTRIBUTE
+_MODEL = graph_schema.node(_LABEL)
 
 
 # ---------------------------------------------------------------------------
@@ -57,143 +71,100 @@ SqlAttributeSqlError = SqlParseError
 # Shared traversal
 # ---------------------------------------------------------------------------
 
-
-def _out_of_zone(table_ids: list[str]):
-    """True for an attribute whose SQL touches a table outside *table_ids*.
-
-    The all-or-nothing check, phrased in the negative on purpose: not "does it
-    touch an allowed table" but "does it touch a disallowed one". The difference
-    matters for an attribute joining an in-zone table to an out-of-zone one,
-    which the positive form would happily show.
-    """
-    return (
-        select(literal(1))
-        .select_from(
-            s.sql_attribute__sql.join(
-                s.sql_query__table,
-                s.sql_query__table.c.sql_query_id
-                == s.sql_attribute__sql.c.sql_query_id,
-            )
-        )
-        .where(
-            s.sql_attribute__sql.c.attribute_id == s.sql_attribute.c.id,
-            s.sql_query__table.c.table_id.notin_(table_ids),
-        )
-        .correlate(s.sql_attribute)
-        .exists()
-    )
+#: The attribute ``q`` has a statement.
+_HAS_SQL = "EXISTS { MATCH (q)-[:HAS_SQL]->(:Sql) }"
+#: No statement of ``q`` reads a table outside ``$scope_table_ids``.
+_IN_SCOPE = (
+    "NOT EXISTS { MATCH (q)-[:HAS_SQL]->(:Sql)-[:SQL]->(x:Table)"
+    " WHERE NOT x.id IN $scope_table_ids }"
+)
+#: The statements of ``q`` as ``[id, text]`` pairs.
+_STATEMENTS = "[(q)-[:HAS_SQL]->(s:Sql) | [s.id, s.sql_full_query]]"
 
 
-def _zone_scope(
+def _scope_table_ids(
     zone_ids: list[str] | None,
     data_ids_by_zone: dict[str, set[str]] | None = None,
-):
-    """The zone predicate for a SqlAttribute read, or ``None`` for unscoped."""
-    if zone_ids is None:
-        return None
+) -> list[str] | None:
     resolved = resolve_accessible_catalog_ids(zone_ids, data_ids_by_zone)
-    return ~_out_of_zone(list(resolved["table_ids"]))
+    return None if resolved is None else sorted(resolved["table_ids"])
 
 
-#: The SQL text of an attribute, taken from its lowest-id statement.
-#:
-#: An attribute can be linked to several statements, so this collapses them to
-#: one. Without the collapse the rows outnumber the count the pager is given,
-#: and the last attributes of a term become unreachable — the page ends before
-#: they do.
-_SQL_TEXT = (
-    select(s.sql_query.c.sql_full_query)
-    .select_from(
-        s.sql_attribute__sql.join(
-            s.sql_query, s.sql_query.c.id == s.sql_attribute__sql.c.sql_query_id
-        )
-    )
-    .where(s.sql_attribute__sql.c.attribute_id == s.sql_attribute.c.id)
-    .order_by(s.sql_query.c.id)
-    .limit(1)
-    .correlate(s.sql_attribute)
-    .scalar_subquery()
+def _sql_text(statements: Iterable[list[Any]]) -> str | None:
+    """The text of the lowest-id statement among ``[id, text]`` pairs, or
+    ``None``: one row per owner however many statements it has."""
+    pairs = list(statements)
+    return min(pairs, key=lambda pair: pair[0])[1] if pairs else None
+
+
+def _visible(
+    anchor: str,
+    zone_ids: list[str] | None,
+    data_ids_by_zone: dict[str, set[str]] | None = None,
+) -> tuple[str, dict[str, Any]]:
+    """``MATCH ... WHERE`` binding the visible attributes as ``q`` and their
+    Term as ``t``, from *anchor*'s ``MATCH`` lines, and its parameters."""
+    parameters: dict[str, Any] = {}
+    conditions = [_HAS_SQL]
+    table_ids = _scope_table_ids(zone_ids, data_ids_by_zone)
+    if table_ids is not None:
+        conditions.append(_IN_SCOPE)
+        parameters["scope_table_ids"] = table_ids
+    return f"{anchor}WHERE {' AND '.join(conditions)}\n", parameters
+
+
+_ALL = "MATCH (q:SqlAttribute)\nMATCH (q)-[:PROPERTY_OF]->(t:Term)\n"
+_ONE = "MATCH (q:SqlAttribute {id: $attr_id})\nMATCH (q)-[:PROPERTY_OF]->(t:Term)\n"
+_OF_TERM = "MATCH (t:Term {id: $term_id})\nMATCH (q:SqlAttribute)-[:PROPERTY_OF]->(t)\n"
+
+_FIELDS = (
+    "q.id AS id, q.name AS name, q.description AS description,\n"
+    "  q.description_suggestion AS description_suggestion,\n"
+    "  q.expression AS expression, q.source AS source,\n"
+    f"  {_STATEMENTS} AS statements,\n"
+    "  q.certified AS certified, q.owner_id AS owner_id, q.created AS created,\n"
+    "  q.modified AS modified, q.created_by AS created_by,\n"
+    "  q.modified_by AS modified_by, t.id AS term_id, t.name AS term_name"
 )
 
 
-def _has_sql():
-    """An attribute with no statement is invisible to every read here.
-
-    The statement join is inner, so such an attribute never appears in a list —
-    and the counts repeat the condition, so a badge cannot promise more rows
-    than the list can show.
-    """
-    return (
-        select(literal(1))
-        .where(s.sql_attribute__sql.c.attribute_id == s.sql_attribute.c.id)
-        .correlate(s.sql_attribute)
-        .exists()
-    )
-
-
-def _attribute_select():
-    """The shared projection: attribute, its Term, and its SQL text."""
-    return (
-        select(
-            s.sql_attribute.c.id,
-            s.sql_attribute.c.name,
-            s.sql_attribute.c.description,
-            s.sql_attribute.c.description_suggestion,
-            s.sql_attribute.c.expression,
-            s.sql_attribute.c.source,
-            _SQL_TEXT.label("sql"),
-            s.sql_attribute.c.certified,
-            s.sql_attribute.c.owner_id,
-            s.sql_attribute.c.created,
-            s.sql_attribute.c.modified,
-            s.sql_attribute.c.created_by,
-            s.sql_attribute.c.modified_by,
-            s.term.c.id.label("term_id"),
-            s.term.c.name.label("term_name"),
-        )
-        .select_from(
-            s.sql_attribute.join(
-                s.sql_attribute__term,
-                s.sql_attribute__term.c.attribute_id == s.sql_attribute.c.id,
-            ).join(s.term, s.term.c.id == s.sql_attribute__term.c.term_id)
-        )
-        .where(_has_sql())
-    )
+def _attribute(row: dict[str, Any]) -> dict[str, Any]:
+    """The shared projection: the attribute, its SQL text and its Term."""
+    return {
+        "id": row["id"],
+        "name": row["name"],
+        "description": row["description"],
+        "description_suggestion": row["description_suggestion"],
+        "expression": row["expression"],
+        "source": row["source"],
+        "sql": _sql_text(row["statements"]),
+        "certified": bool(row["certified"]),
+        "owner_id": row["owner_id"],
+        "created": row["created"],
+        "modified": row["modified"],
+        "created_by": row["created_by"],
+        "modified_by": row["modified_by"],
+        "term_id": row["term_id"],
+        "term_name": row["term_name"],
+    }
 
 
 def _query_sql_attributes(
+    anchor: str,
+    zone_ids: list[str] | None,
     *,
-    attr_id: str | None = None,
-    term_id: str | None = None,
-    zone_ids: list[str] | None = None,
-    order_by: Any = None,
     skip: int = 0,
     limit: int | None = None,
+    **parameters: Any,
 ) -> list[dict[str, Any]]:
-    """Every SqlAttribute read goes through here.
-
-    Anchor on *attr_id* or *term_id* — mutually exclusive — or neither for all
-    of them. *skip* and *limit* page *order_by*; only pass them with an
-    *order_by* that fully determines row order, or a page's contents shift
-    between requests.
-    """
-    statement = _attribute_select()
-    if attr_id is not None:
-        statement = statement.where(s.sql_attribute.c.id == attr_id)
-    if term_id is not None:
-        statement = statement.where(s.term.c.id == term_id)
-
-    scope = _zone_scope(zone_ids)
-    if scope is not None:
-        statement = statement.where(scope)
-    if order_by is not None:
-        statement = statement.order_by(*order_by)
-    if skip:
-        statement = statement.offset(skip)
-    if limit is not None:
-        statement = statement.limit(limit)
-
-    return [dict(r) for r in store().query_read(statement)]
+    """Every SqlAttribute read goes through here: the visible attributes from
+    *anchor*, by name then id, *skip* and *limit* a window of that order."""
+    match, scope = _visible(anchor, zone_ids)
+    order, paging = cypher.page(["q.name"], "q.id", skip=skip, limit=limit)
+    rows = cypher.read(
+        f"{match}RETURN {_FIELDS}\n{order}", **parameters, **scope, **paging
+    )
+    return [_attribute(row) for row in rows]
 
 
 # ---------------------------------------------------------------------------
@@ -202,8 +173,8 @@ def _query_sql_attributes(
 
 
 def list_sql_attributes() -> list[dict[str, Any]]:
-    """Every SqlAttribute, with its Term and SQL text."""
-    return _query_sql_attributes(order_by=(s.sql_attribute.c.name,))
+    """Every SqlAttribute with a statement and a Term, with both, by name."""
+    return _query_sql_attributes(_ALL, None)
 
 
 def fetch_sql_attribute_counts(
@@ -211,103 +182,66 @@ def fetch_sql_attribute_counts(
     data_ids_by_zone: dict[str, set[str]] | None = None,
     term_ids: list[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """``[{term_id, count}]``, under the same zone scoping as every read.
-
-    *term_ids* narrows the scan — the paged Terms list passes the ids on the
-    page it is about to render, so the response does not carry counts for the
-    rest of the glossary. ``None`` counts every term.
-
-    Terms with no SqlAttributes are omitted, and the ``_has_sql`` condition is
-    repeated deliberately: a count including statement-less attributes would
-    render a badge larger than the list behind it.
-    """
-    statement = (
-        select(
-            s.term.c.id.label("term_id"),
-            func.count(func.distinct(s.sql_attribute.c.id)).label("count"),
-        )
-        .select_from(
-            s.sql_attribute.join(
-                s.sql_attribute__term,
-                s.sql_attribute__term.c.attribute_id == s.sql_attribute.c.id,
-            ).join(s.term, s.term.c.id == s.sql_attribute__term.c.term_id)
-        )
-        .where(_has_sql())
-        .group_by(s.term.c.id)
+    """``[{term_id, count}]`` by Term id, under the same zone scoping as every
+    read. *term_ids* narrows the count to those Terms; ``None`` counts every
+    Term. A Term with no visible attribute is left out."""
+    if term_ids is not None and not term_ids:
+        return []
+    match, scope = _visible(
+        _ALL
+        if term_ids is None
+        else "MATCH (t:Term) WHERE t.id = term_id\n"
+        "MATCH (q:SqlAttribute)-[:PROPERTY_OF]->(t)\n",
+        zone_ids,
+        data_ids_by_zone,
     )
-    scope = _zone_scope(zone_ids, data_ids_by_zone)
-    if scope is not None:
-        statement = statement.where(scope)
-    if term_ids is not None:
-        statement = statement.where(s.term.c.id.in_(list(term_ids)))
+    returned = "RETURN t.id AS term_id, count(DISTINCT q) AS count\n"
+    if term_ids is None:
+        rows = cypher.read(f"{match}{returned}", **scope)
+    else:
+        rows = cypher.read_rows(
+            f"UNWIND $rows AS term_id\n{match}{returned}",
+            list(dict.fromkeys(term_ids)),
+            **scope,
+        )
+    return sorted(
+        ({"term_id": row["term_id"], "count": int(row["count"])} for row in rows),
+        key=lambda row: row["term_id"],
+    )
 
-    return [
-        {"term_id": r["term_id"], "count": int(r["count"])}
-        for r in store().query_read(statement)
-    ]
+
+def _attribute_table_ids(attr_id: str) -> list[str]:
+    rows = cypher.read(
+        "MATCH (q:SqlAttribute {id: $attr_id})\n"
+        "MATCH (q)-[:HAS_SQL]->(:Sql)-[:SQL]->(x:Table)\n"
+        "RETURN DISTINCT x.id AS table_id",
+        attr_id=attr_id,
+    )
+    return sorted(row["table_id"] for row in rows)
 
 
 def get_full_sql_attribute_by_id(
     attr_id: str,
     zone_ids: list[str] | None = None,
 ) -> dict[str, Any] | None:
-    """One SqlAttribute with its Term, SQL text, and the zones covering it.
+    """One SqlAttribute with its Term, SQL text, zones and tags.
 
-    The zone chips come from the tables the attribute's **own SQL** references,
-    reached either directly or through their schema or database — matching how
-    the scope check resolves them, and not the parent Term's tables.
-
-    With *zone_ids* supplied the attribute must pass the scope check (``None``
-    otherwise, so a viewer cannot read an out-of-zone attribute) and disabled
-    zones are dropped from the chips entirely. Pass ``None`` to skip both, which
-    is how an admin sees a disabled zone at all — with ``enabled: False`` so the
-    UI can render it as retired rather than active.
+    The zones are those covering a table the attribute's **own statement**
+    reads, through the table, its schema or its database, each once, by name
+    then id. With *zone_ids* the attribute must pass the scope check
+    (``None`` otherwise) and only the enabled zones among *zone_ids* are
+    shown; ``None`` shows every zone, a disabled one with ``enabled`` false.
     """
-    rows = _query_sql_attributes(attr_id=attr_id, zone_ids=zone_ids)
+    rows = _query_sql_attributes(_ONE, zone_ids, attr_id=attr_id)
     if not rows:
         return None
     result = rows[0]
-
-    # Zone -> the tables it covers, at any of the three grain levels a zone
-    # target can name -- table, schema or database -- as three explicit
-    # branches over the containment keys.
-    covered = or_(
-        s.zone_target.c.table_id == s.sql_query__table.c.table_id,
-        s.zone_target.c.schema_id == s.catalog_table.c.schema_id,
-        s.zone_target.c.database_id == s.catalog_schema.c.database_id,
+    table_ids = _attribute_table_ids(attr_id)
+    covering = (
+        zones.fetch_table_zones_map(zone_ids, table_ids=table_ids) if table_ids else {}
     )
-    statement = (
-        select(
-            s.zone.c.id,
-            s.zone.c.name,
-            s.zone.c.color,
-            s.zone.c.enabled,
-        )
-        .select_from(
-            s.sql_attribute__sql.join(
-                s.sql_query__table,
-                s.sql_query__table.c.sql_query_id
-                == s.sql_attribute__sql.c.sql_query_id,
-            )
-            .join(
-                s.catalog_table, s.catalog_table.c.id == s.sql_query__table.c.table_id
-            )
-            .join(
-                s.catalog_schema, s.catalog_schema.c.id == s.catalog_table.c.schema_id
-            )
-            .join(s.zone_target, covered)
-            .join(s.zone, s.zone.c.id == s.zone_target.c.zone_id)
-        )
-        .where(s.sql_attribute__sql.c.attribute_id == attr_id)
-        .distinct()
-        .order_by(s.zone.c.name)
-    )
-    if zone_ids is not None:
-        statement = statement.where(
-            s.zone.c.id.in_(list(zone_ids)), s.zone.c.enabled.is_(True)
-        )
-
-    result["zones"] = [dict(r) for r in store().query_read(statement)]
+    found = {zone["id"]: zone for chips in covering.values() for zone in chips}
+    result["zones"] = sorted(found.values(), key=lambda z: (z["name"], z["id"]))
     result["tags"] = fetch_tags_map(TARGET_SQL_ATTRIBUTE, [attr_id]).get(attr_id, [])
     return result
 
@@ -319,21 +253,11 @@ def fetch_sql_attributes_by_term_id(
     skip: int = 0,
     limit: int | None = None,
 ) -> list[dict[str, Any]]:
-    """One Term's SqlAttributes, each scoped independently.
-
-    An attribute of an otherwise-visible term is still hidden when its own SQL
-    touches a table outside *zone_ids*.
-
-    Ordered by name then id — the id breaks ties between same-named attributes,
-    without which a page boundary could repeat one and skip another. Pair with
-    ``count_sql_attributes_by_term_id`` for the total.
-    """
+    """One Term's SqlAttributes with their tags, each scoped by its own
+    statement, by name then id; *skip* and *limit* page that order. Pair with
+    :func:`count_sql_attributes_by_term_id` for the total."""
     rows = _query_sql_attributes(
-        term_id=term_id,
-        zone_ids=zone_ids,
-        order_by=(s.sql_attribute.c.name, s.sql_attribute.c.id),
-        skip=skip,
-        limit=limit,
+        _OF_TERM, zone_ids, skip=skip, limit=limit, term_id=term_id
     )
     tags = fetch_tags_map(TARGET_SQL_ATTRIBUTE, [row["id"] for row in rows])
     return [{**row, "tags": tags.get(row["id"], [])} for row in rows]
@@ -343,41 +267,24 @@ def count_sql_attributes_by_term_id(
     term_id: str,
     zone_ids: list[str] | None = None,
 ) -> int:
-    """The unpaged size of :func:`fetch_sql_attributes_by_term_id`.
-
-    Applies the same ``_has_sql`` condition for the same reason: a total that
-    counted statement-less attributes would exceed the rows the pager can reach.
-    """
-    statement = (
-        select(func.count(func.distinct(s.sql_attribute.c.id)).label("total"))
-        .select_from(
-            s.sql_attribute.join(
-                s.sql_attribute__term,
-                s.sql_attribute__term.c.attribute_id == s.sql_attribute.c.id,
-            )
-        )
-        .where(s.sql_attribute__term.c.term_id == term_id, _has_sql())
+    """The unpaged size of :func:`fetch_sql_attributes_by_term_id`."""
+    match, scope = _visible(_OF_TERM, zone_ids)
+    rows = cypher.read(
+        f"{match}RETURN count(DISTINCT q) AS total", term_id=term_id, **scope
     )
-    scope = _zone_scope(zone_ids)
-    if scope is not None:
-        statement = statement.where(scope)
-
-    rows = store().query_read(statement)
     return int(rows[0]["total"]) if rows else 0
 
 
 def find_attr_by_name(name: str, exclude_id: str | None) -> dict[str, str] | None:
-    """Another SqlAttribute already using *name*, or ``None``.
-
-    *exclude_id* is the attribute being edited — without it, renaming an
-    attribute to its own name reports a conflict with itself.
-    """
-    statement = select(s.sql_attribute.c.id, s.sql_attribute.c.name).where(
-        s.sql_attribute.c.name == name
+    """Another SqlAttribute named exactly *name*, or ``None``. *exclude_id* is
+    the attribute being edited."""
+    rows = cypher.read(
+        "MATCH (q:SqlAttribute {name: $name})\n"
+        "WHERE $exclude_id IS NULL OR q.id <> $exclude_id\n"
+        "RETURN q.id AS id, q.name AS name ORDER BY id LIMIT 1",
+        name=name,
+        exclude_id=exclude_id,
     )
-    if exclude_id is not None:
-        statement = statement.where(s.sql_attribute.c.id != exclude_id)
-    rows = store().query_read(statement.order_by(s.sql_attribute.c.id).limit(1))
     return {"id": rows[0]["id"], "name": rows[0]["name"]} if rows else None
 
 
@@ -387,32 +294,20 @@ def find_attr_by_expression(
     expression: str,
     exclude_id: str | None,
 ) -> dict[str, str] | None:
-    """A same-term SqlAttribute with equivalent SQL, or ``None``.
-
-    Equivalence is :func:`sql_equivalence_key`: formatting and keyword or
-    identifier case are ignored, string literals are not. Compared in Python
-    because the key comes from parsing the SQL, which costs one full scan of a
-    single term's attributes.
-    """
+    """A SqlAttribute of the Term whose expression is equivalent to
+    *expression* (:func:`sql_equivalence_key`), the lowest id of several, or
+    ``None``. An attribute with no statement counts."""
     normalized = sql_equivalence_key(expression)
-    statement = (
-        select(
-            s.sql_attribute.c.id,
-            s.sql_attribute.c.name,
-            s.sql_attribute.c.expression,
-        )
-        .select_from(
-            s.sql_attribute.join(
-                s.sql_attribute__term,
-                s.sql_attribute__term.c.attribute_id == s.sql_attribute.c.id,
-            )
-        )
-        .where(s.sql_attribute__term.c.term_id == term_id)
+    rows = cypher.read(
+        "MATCH (t:Term {id: $term_id})\n"
+        "MATCH (q:SqlAttribute)-[:PROPERTY_OF]->(t)\n"
+        "WHERE $exclude_id IS NULL OR q.id <> $exclude_id\n"
+        "RETURN q.id AS id, q.name AS name, q.expression AS expression\n"
+        "ORDER BY id",
+        term_id=term_id,
+        exclude_id=exclude_id,
     )
-    if exclude_id is not None:
-        statement = statement.where(s.sql_attribute.c.id != exclude_id)
-
-    for row in store().query_read(statement):
+    for row in rows:
         candidate = row["expression"]
         if not isinstance(candidate, str):
             continue
@@ -422,9 +317,9 @@ def find_attr_by_expression(
 
 
 def get_sql_attribute_by_id(attr_id: str) -> str | None:
-    """The attribute's id if it exists, else ``None`` — an existence check."""
-    rows = store().query_read(
-        select(s.sql_attribute.c.id).where(s.sql_attribute.c.id == attr_id).limit(1)
+    """The attribute's id if it exists, else ``None``."""
+    rows = cypher.read(
+        "MATCH (q:SqlAttribute {id: $attr_id}) RETURN q.id AS id", attr_id=attr_id
     )
     return rows[0]["id"] if rows else None
 
@@ -435,38 +330,40 @@ def get_sql_attribute_by_id(attr_id: str) -> str | None:
 
 
 def detach_existing_sql_edges(attr_id: str) -> None:
-    """Unlink every statement from the attribute, leaving the statements alone.
-
-    The Sql rows survive on purpose — they are shared with query history and
-    with other attributes, so deleting them here would take out rows this
-    attribute does not own.
-    """
-    store().query_write(
-        delete(s.sql_attribute__sql).where(
-            s.sql_attribute__sql.c.attribute_id == attr_id
-        )
+    """Delete the attribute's ``HAS_SQL`` relationships. The statements stay:
+    the query history and other owners share them."""
+    cypher.write(
+        "MATCH (q:SqlAttribute {id: $attr_id})\n"
+        "MATCH (q)-[r:HAS_SQL]->(:Sql)\n"
+        "DELETE r",
+        attr_id=attr_id,
     )
 
 
 def link_to_term(attr_id: str, term_id: str) -> None:
-    """Point the attribute at exactly one Term, replacing any previous link.
+    """Make *term_id* the attribute's one Term, in one statement: its other
+    ``PROPERTY_OF`` relationships go, and the one to *term_id* is made unless
+    it is there.
 
-    Delete and insert in one transaction. Split across two autocommits there is
-    a window in which the attribute belongs to no Term at all, and every read
-    that runs in it sees an unlinked attribute; if the insert then fails, the
-    window never closes.
+    Raises ``relate.IntegrityError``, writing nothing, when the attribute or
+    the Term does not exist, where the link table's foreign keys refused the
+    row.
     """
-    with write_transaction():
-        store().query_write(
-            delete(s.sql_attribute__term).where(
-                s.sql_attribute__term.c.attribute_id == attr_id,
-                s.sql_attribute__term.c.term_id != term_id,
-            )
-        )
-        upsert(
-            s.sql_attribute__term,
-            {"attribute_id": attr_id, "term_id": term_id},
-            key=("attribute_id", "term_id"),
+    rows = cypher.write(
+        "MATCH (q:SqlAttribute {id: $attr_id})\n"
+        "MATCH (t:Term {id: $term_id})\n"
+        "OPTIONAL MATCH (q)-[old:PROPERTY_OF]->(other:Term)\n"
+        "WHERE other.id <> $term_id\n"
+        "DELETE old\n"
+        "WITH DISTINCT q, t\n"
+        "MERGE (q)-[r:PROPERTY_OF]->(t) ON CREATE SET r += $prov\n"
+        "RETURN count(r) AS linked",
+        attr_id=attr_id,
+        term_id=term_id,
+    )
+    if not rows or not rows[0]["linked"]:
+        raise relate.IntegrityError(
+            f"no SqlAttribute {attr_id!r} or no Term {term_id!r} to link"
         )
 
 
@@ -483,11 +380,15 @@ def update_sql_attribute(
     modified_by: str | None = None,
     touch: bool = False,
 ) -> None:
-    """Set properties on an existing attribute; ``None`` leaves a field unchanged.
+    """Set properties on an existing attribute; ``None`` leaves a field
+    unchanged.
 
     ``owner_id`` is written only with ``set_owner``, so ``None`` there clears
-    the owner. ``touch`` stamps ``modified`` and ``modified_by`` in the same
-    UPDATE. With nothing to set, no statement runs.
+    the owner. ``touch`` sets ``modified`` to now and ``modified_by`` in the
+    same write. With nothing to set, nothing runs; a missing attribute is not
+    an error. Raises ``relate.IntegrityError`` when *name* is another
+    attribute's, and ``ValueError`` for a *source* outside the vocabulary the
+    SQL column's CHECK held.
     """
     values: dict[str, Any] = {
         column: value
@@ -507,8 +408,20 @@ def update_sql_attribute(
         values["modified_by"] = modified_by
     if not values:
         return
-    store().query_write(
-        update(s.sql_attribute).where(s.sql_attribute.c.id == attr_id).values(**values)
+    cypher.write(
+        "MATCH (q:SqlAttribute {id: $attr_id})\n"
+        + cypher.changing("q", "SET q += $values"),
+        attr_id=attr_id,
+        values=_MODEL.stored(values),
+    )
+
+
+def _set_suggestion(attr_id: str, suggestion: str | None) -> None:
+    cypher.write(
+        "MATCH (q:SqlAttribute {id: $attr_id})\n"
+        + cypher.changing("q", "SET q.description_suggestion = $suggestion"),
+        attr_id=attr_id,
+        suggestion=suggestion,
     )
 
 
@@ -516,45 +429,29 @@ def set_sql_attribute_description_suggestion(
     attr_id: str,
     description_suggestion: str,
 ) -> None:
-    """Cache an LLM description suggestion on the attribute."""
-    store().query_write(
-        update(s.sql_attribute)
-        .where(s.sql_attribute.c.id == attr_id)
-        .values(description_suggestion=description_suggestion)
-    )
+    """Cache a model's description suggestion on the attribute."""
+    _set_suggestion(attr_id, description_suggestion)
 
 
 def clear_sql_attribute_description_suggestion(attr_id: str) -> None:
     """Drop the cached suggestion."""
-    store().query_write(
-        update(s.sql_attribute)
-        .where(s.sql_attribute.c.id == attr_id)
-        .values(description_suggestion=None)
-    )
+    _set_suggestion(attr_id, None)
 
 
 def clear_sql_attribute_description_suggestions_for_term(term_id: str) -> None:
-    """Drop cached suggestions from every SqlAttribute of a Term."""
-    store().query_write(
-        update(s.sql_attribute)
-        .where(
-            s.sql_attribute.c.id.in_(
-                select(s.sql_attribute__term.c.attribute_id).where(
-                    s.sql_attribute__term.c.term_id == term_id
-                )
-            )
-        )
-        .values(description_suggestion=None)
+    """Drop the cached suggestion of every SqlAttribute of a Term."""
+    cypher.write(
+        "MATCH (t:Term {id: $term_id})\n"
+        "MATCH (q:SqlAttribute)-[:PROPERTY_OF]->(t)\n"
+        + cypher.changing("q", "SET q.description_suggestion = null"),
+        term_id=term_id,
     )
 
 
 def delete_sql_attribute_node(attr_id: str) -> None:
-    """Delete the attribute. Its links go with it, by ``ON DELETE CASCADE``.
-
-    Cascading in the schema rather than deleting links here means a new link
-    table cannot be added later and forgotten.
-    """
-    store().query_write(delete(s.sql_attribute).where(s.sql_attribute.c.id == attr_id))
+    """Delete the attribute with every relationship it has: ``PROPERTY_OF``,
+    ``HAS_SQL`` and ``TAGGED``. Its Term and statements stay."""
+    cypher.delete_nodes(_LABEL, [attr_id])
 
 
 # ---------------------------------------------------------------------------
@@ -563,121 +460,104 @@ def delete_sql_attribute_node(attr_id: str) -> None:
 
 
 def fetch_sql_attributes_with_sql(attr_ids: list[str]) -> list[dict[str, str]]:
-    """``id, name, description, expression, sql, term_name`` per attribute.
+    """``{id, name, description, expression, sql, term_name}`` per attribute
+    with a statement and a Term, by id, missing values as ``""``.
 
-    One row per attribute even when several statements or terms match — the
-    first of each id wins, ordered so "first" is reproducible.
-
-    Returns ``[]`` on failure — this feeds retrieval context, where losing the
+    Returns ``[]`` on failure: this feeds retrieval context, where losing the
     context beats losing the answer.
     """
     if not attr_ids:
         return []
     try:
-        rows = store().query_read(
-            select(
-                s.sql_attribute.c.id.label("attr_id"),
-                s.sql_attribute.c.name,
-                s.sql_attribute.c.description,
-                s.sql_attribute.c.expression,
-                _SQL_TEXT.label("sql_text"),
-                s.term.c.name.label("term_name"),
-            )
-            .select_from(
-                s.sql_attribute.join(
-                    s.sql_attribute__term,
-                    s.sql_attribute__term.c.attribute_id == s.sql_attribute.c.id,
-                ).join(s.term, s.term.c.id == s.sql_attribute__term.c.term_id)
-            )
-            .where(s.sql_attribute.c.id.in_(list(attr_ids)), _has_sql())
-            .order_by(s.sql_attribute.c.id, s.term.c.id)
+        rows = cypher.read_rows(
+            "UNWIND $rows AS attr_id\n"
+            "MATCH (q:SqlAttribute {id: attr_id})\n"
+            f"WHERE {_HAS_SQL}\n"
+            "MATCH (q)-[:PROPERTY_OF]->(t:Term)\n"
+            "RETURN q.id AS id, q.name AS name, q.description AS description,\n"
+            f"  q.expression AS expression, {_STATEMENTS} AS statements,\n"
+            "  t.id AS term_id, t.name AS term_name",
+            list(dict.fromkeys(attr_ids)),
         )
+    except GraphContextError:
+        raise
     except Exception:
         logger.warning("fetch_sql_attributes_with_sql: query failed", exc_info=True)
         return []
 
     result: list[dict[str, str]] = []
     seen: set[str] = set()
-    for row in rows:
-        attr_id = row["attr_id"] or ""
-        if attr_id in seen:
+    for row in sorted(rows, key=lambda row: (row["id"], row["term_id"])):
+        if row["id"] in seen:
             continue
-        seen.add(attr_id)
+        seen.add(row["id"])
         result.append(
             {
-                "id": attr_id,
+                "id": row["id"] or "",
                 "name": row["name"] or "",
                 "description": row["description"] or "",
                 "expression": row["expression"] or "",
-                "sql": row["sql_text"] or "",
+                "sql": _sql_text(row["statements"]) or "",
                 "term_name": row["term_name"] or "",
             }
         )
     return result
 
 
-def fetch_tables_from_sql_attributes(
-    attr_ids: list[str],
-) -> list[dict[str, Any]]:
-    """The tables these attributes' SQL actually references, with column summaries.
-
-    Deduplicated by table id, since several attributes commonly reference the
-    same table. Returns ``[]`` on failure, as above.
-    """
-    if not attr_ids:
+def _tables_read_by(label: str, owner_ids: Iterable[str]) -> list[dict[str, Any]]:
+    """The tables the statements of the *label* nodes *owner_ids* read, each
+    once, by table id: ``{id, name, description, database_name, schema_name,
+    label, pk, columns}``, columns ``{name, data_type, description}`` by
+    ordinal position (none first). A table with no column is left out."""
+    table_ids = sorted(
+        {
+            row["table_id"]
+            for row in cypher.read_rows(
+                "UNWIND $rows AS owner_id\n"
+                f"MATCH (o:{label} {{id: owner_id}})\n"
+                "MATCH (o)-[:HAS_SQL]->(:Sql)-[:SQL]->(x:Table)\n"
+                "RETURN DISTINCT x.id AS table_id",
+                list(dict.fromkeys(owner_ids)),
+            )
+        }
+    )
+    if not table_ids:
         return []
-    try:
-        rows = store().query_read(
-            select(
-                s.catalog_table.c.id,
-                s.catalog_table.c.name,
-                s.catalog_table.c.description,
-                s.catalog_table.c.pk,
-                s.catalog_database.c.name.label("database_name"),
-                s.catalog_schema.c.name.label("schema_name"),
-                s.catalog_column.c.name.label("column_name"),
-                s.catalog_column.c.data_type,
-                # In the select list because `SELECT DISTINCT` requires every
-                # ORDER BY key to be there. Dropped again when the rows are
-                # folded into nested column lists below.
-                s.catalog_column.c.ordinal_position,
-                column_description_expr().label("column_description"),
-            )
-            .select_from(
-                s.sql_attribute__sql.join(
-                    s.sql_query__table,
-                    s.sql_query__table.c.sql_query_id
-                    == s.sql_attribute__sql.c.sql_query_id,
-                )
-                .join(
-                    s.catalog_table,
-                    s.catalog_table.c.id == s.sql_query__table.c.table_id,
-                )
-                .join(
-                    s.catalog_schema,
-                    s.catalog_schema.c.id == s.catalog_table.c.schema_id,
-                )
-                .join(
-                    s.catalog_database,
-                    s.catalog_database.c.id == s.catalog_schema.c.database_id,
-                )
-                .join(
-                    s.catalog_column,
-                    s.catalog_column.c.table_id == s.catalog_table.c.id,
-                )
-            )
-            .where(s.sql_attribute__sql.c.attribute_id.in_(list(attr_ids)))
-            .distinct()
-            .order_by(s.catalog_table.c.id, s.catalog_column.c.ordinal_position)
+    columns: dict[str, list[dict[str, Any]]] = {}
+    for row in cypher.read_rows(
+        "UNWIND $rows AS table_id\n"
+        "MATCH (x:Table {id: table_id})\n"
+        "MATCH (x)-[:CONTAINS]->(c:Column)\n"
+        "RETURN table_id, c.id AS id, c.name AS name, c.data_type AS data_type,\n"
+        "  c.ordinal_position AS position, c.description AS description,\n"
+        "  [(c)-[:HAS_ATTRIBUTE]->(a:ColumnAttribute) | [a.id, a.description]]"
+        " AS attributes,\n"
+        "  [(c)-[:SEMANTIC_FK]->(a:ColumnAttribute) | [a.id, a.description]]"
+        " AS referenced",
+        table_ids,
+    ):
+        columns.setdefault(row["table_id"], []).append(row)
+
+    tables: list[dict[str, Any]] = []
+    for row in sorted(
+        cypher.read_rows(
+            "UNWIND $rows AS table_id\n"
+            "MATCH (x:Table {id: table_id})\n"
+            "MATCH (s:Schema)-[:CONTAINS]->(x)\n"
+            "MATCH (d:Database)-[:CONTAINS]->(s)\n"
+            "RETURN x.id AS id, x.name AS name, x.description AS description,\n"
+            "  x.pk AS pk, s.name AS schema_name, d.name AS database_name",
+            table_ids,
+        ),
+        key=lambda row: row["id"],
+    ):
+        found = sorted(
+            columns.get(row["id"], []),
+            key=lambda c: (c["position"] is not None, c["position"] or 0, c["id"]),
         )
-    except Exception:
-        logger.warning("fetch_tables_from_sql_attributes: query failed", exc_info=True)
-        return []
-
-    tables: dict[str, dict[str, Any]] = {}
-    for row in rows:
-        table = tables.setdefault(
-            row["id"],
+        if not found:
+            continue
+        tables.append(
             {
                 "id": row["id"],
                 "name": row["name"] or "",
@@ -686,22 +566,40 @@ def fetch_tables_from_sql_attributes(
                 "schema_name": row["schema_name"] or "",
                 "label": "Table",
                 # The prediction graph keys its entities on this: a table
-                # that arrives without a pk reaches KumoRFM with no identity,
-                # which costs it every edge and makes it unusable in
-                # `FOR EACH`. It has to survive every path to relevant_tables.
-                "pk": row.get("pk") or [],
-                "columns": [],
-            },
+                # that arrives without a pk reaches KumoRFM with no identity.
+                "pk": row["pk"] or [],
+                "columns": [
+                    {
+                        "name": column["name"],
+                        "data_type": column["data_type"],
+                        "description": _column_description(
+                            column["description"],
+                            column["attributes"],
+                            column["referenced"],
+                        ),
+                    }
+                    for column in found
+                    if column["name"]
+                ],
+            }
         )
-        if row["column_name"]:
-            table["columns"].append(
-                {
-                    "name": row["column_name"],
-                    "data_type": row["data_type"],
-                    "description": row["column_description"],
-                }
-            )
-    return list(tables.values())
+    return tables
+
+
+def fetch_tables_from_sql_attributes(
+    attr_ids: list[str],
+) -> list[dict[str, Any]]:
+    """The tables these attributes' statements read, with their columns
+    (:func:`_tables_read_by`). Returns ``[]`` on failure."""
+    if not attr_ids:
+        return []
+    try:
+        return _tables_read_by(_LABEL, attr_ids)
+    except GraphContextError:
+        raise
+    except Exception:
+        logger.warning("fetch_tables_from_sql_attributes: query failed", exc_info=True)
+        return []
 
 
 # ---------------------------------------------------------------------------
@@ -710,30 +608,21 @@ def fetch_tables_from_sql_attributes(
 
 
 def fetch_sql_attribute_docs(attr_id: str) -> list[dict[str, Any]]:
-    """One attribute as embedding-ready docs, or ``[]`` if it has no statement.
+    """The attribute as an embedding-ready doc, or ``[]`` when it has no
+    statement or no Term.
 
-    The text format is load-bearing — it is what gets embedded, so changing the
-    separators or the order of the parts silently invalidates every stored
-    vector for these attributes. Reproduced literally, including the blank
-    description being omitted rather than rendered as an empty clause.
+    The text is what gets embedded, so its separators and the order of its
+    parts are fixed; a blank description is left out.
     """
-    rows = store().query_read(
-        select(
-            s.sql_attribute.c.id,
-            s.sql_attribute.c.name,
-            s.sql_attribute.c.description,
-            s.sql_attribute.c.source,
-            s.term.c.name.label("term_name"),
-            _SQL_TEXT.label("sql_text"),
-        )
-        .select_from(
-            s.sql_attribute.join(
-                s.sql_attribute__term,
-                s.sql_attribute__term.c.attribute_id == s.sql_attribute.c.id,
-            ).join(s.term, s.term.c.id == s.sql_attribute__term.c.term_id)
-        )
-        .where(s.sql_attribute.c.id == attr_id, _has_sql())
-        .order_by(s.term.c.id)
+    rows = cypher.read(
+        "MATCH (q:SqlAttribute {id: $attr_id})\n"
+        f"WHERE {_HAS_SQL}\n"
+        "MATCH (q)-[:PROPERTY_OF]->(t:Term)\n"
+        "RETURN q.id AS id, q.name AS name, q.description AS description,\n"
+        "  q.source AS source, t.name AS term_name,\n"
+        f"  {_STATEMENTS} AS statements\n"
+        "ORDER BY t.id",
+        attr_id=attr_id,
     )
     docs: list[dict[str, Any]] = []
     for row in rows:
@@ -743,7 +632,7 @@ def fetch_sql_attribute_docs(attr_id: str) -> list[dict[str, Any]]:
             text += f", description: {description}"
         if row["term_name"] is not None:
             text += f", term: {row['term_name']}"
-        text += f", sql: {row['sql_text']}"
+        text += f", sql: {_sql_text(row['statements'])}"
         docs.append(
             {
                 "text": text,
@@ -756,13 +645,8 @@ def fetch_sql_attribute_docs(attr_id: str) -> list[dict[str, Any]]:
     return docs
 
 
-#: The module's contract, spelled out.
-#:
-#: Needed because ``SqlAttributeSqlError`` is an *alias* for ``SqlParseError``,
-#: defined elsewhere — so its ``__module__`` points there and the surface freeze
-#: cannot see it, even though ``router.py`` catches it as
-#: ``dal.SqlAttributeSqlError`` to turn a bad snippet into a 422. The selector
-#: used to carry this list; with the selector gone it belongs here.
+#: ``SqlAttributeSqlError`` is an alias of a class defined elsewhere, so only
+#: this list makes it part of the module's surface.
 __all__ = [
     "SqlAttributeExpressionConflict",
     "SqlAttributeNameConflict",

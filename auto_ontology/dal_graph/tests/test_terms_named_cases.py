@@ -19,8 +19,8 @@ from pathlib import Path
 import pytest
 import relate
 
-from auto_ontology.dal_graph import attributes, candidates, term_families, terms
-from auto_ontology.dal_graph.catalog.store import db as catalog_db
+from auto_ontology.dal import attributes, candidates, term_families, terms
+from auto_ontology.catalog.store import db as catalog_db
 from auto_ontology.dal_graph.tests import support
 from auto_ontology.store import cypher, graph_schema, provenance
 from auto_ontology.store.context import graph, graph_transaction

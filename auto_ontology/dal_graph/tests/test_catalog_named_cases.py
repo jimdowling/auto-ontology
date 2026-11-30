@@ -18,9 +18,9 @@ from pathlib import Path
 import pytest
 import relate
 
-from auto_ontology.dal_graph import datasources as ds
-from auto_ontology.dal_graph.catalog.store import db as catalog_db
-from auto_ontology.dal_graph.catalog.store import queries, schemas
+from auto_ontology.dal import datasources as ds
+from auto_ontology.catalog.store import db as catalog_db
+from auto_ontology.catalog.store import queries, schemas
 from auto_ontology.dal_graph.tests import support
 from auto_ontology.store import cypher, graph_schema, provenance
 from auto_ontology.store.context import graph, graph_transaction
@@ -175,7 +175,7 @@ def test_the_node_key_refuses_a_duplicate_and_a_missing_part(job: Writer) -> Non
 def test_a_statement_is_one_node_per_text_whatever_id_it_arrives_with(
     job: Writer,
 ) -> None:
-    from auto_ontology.dal_graph.catalog.store.rows import upsert_row
+    from auto_ontology.catalog.store.rows import upsert_row
 
     first = upsert_row(
         "Sql", {"id": "parse-1"}, {"id": "parse-1", "sql_full_query": "SELECT 2"}
@@ -193,7 +193,7 @@ def test_a_node_matched_by_its_key_takes_the_new_values_and_keeps_its_id(
 ) -> None:
     """What ``ON DUPLICATE KEY UPDATE`` did for a parser id the store does
     not know while the name is already there."""
-    from auto_ontology.dal_graph.catalog.store.rows import upsert_row
+    from auto_ontology.catalog.store.rows import upsert_row
 
     ids = _shop()
     found = upsert_row(
@@ -569,7 +569,7 @@ def test_an_id_that_names_a_table_or_a_column_is_looked_up_on_both_keys(
 
 def test_a_read_by_id_name_or_key_scans_no_label(job: Writer) -> None:
     from auto_ontology.catalog.model.node import CatalogNode
-    from auto_ontology.dal_graph.catalog.store import rows
+    from auto_ontology.catalog.store import rows
 
     ids = _shop()
     _hang_everything_on(ids)

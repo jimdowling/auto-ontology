@@ -23,8 +23,8 @@ from unittest import mock
 
 import pytest
 
-from auto_ontology.dal_graph import exploration as e
-from auto_ontology.dal_graph import zones
+from auto_ontology.dal import exploration as e
+from auto_ontology.dal import zones
 from auto_ontology.dal_graph.tests import support
 from auto_ontology.store import cypher, graph_schema, provenance
 from auto_ontology.store.writer import Writer

@@ -4,109 +4,112 @@
 
 """Candidate enrichment: turn vector hits into the rows a prompt needs.
 
-Retrieval returns ``(label, id)`` pairs and nothing else. This resolves each one
-into the properties and surrounding context the generator actually reads —
-notably ``relevant_tables``, the tables and columns a candidate implies.
+Retrieval returns ``(label, id)`` pairs and nothing else. This resolves each
+one into the properties and surrounding context the generator reads, notably
+``relevant_tables``, the tables and columns a candidate implies.
 
-Each label gets its own function, dispatched by a dict. The output is a mapping
-of id to a properties dict, with per-label extras merged in.
+**The branches disagree with each other, deliberately.** A SqlAttribute with
+no statement or no Term vanishes; a CustomAnalysis with no statement comes
+back blank.
 
-**The branches disagree with each other, deliberately.** A candidate with no
-statement behind it vanishes if it is a SqlAttribute and comes back blank if it
-is a CustomAnalysis. Which is right is a product question — an attribute with
-nothing to say contributes nothing to a prompt, but a caller that asked about a
-specific id is better served by a visibly blank entry than an absent one. Both
-arms are pinned by tests, so settling it is a deliberate change that fails a
-test rather than a silent one.
+A node's properties are its row as the SQL table had it: every column, absent
+ones ``None``, as its node model reads it.
 """
 
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from typing import Any
 
-from sqlalchemy import literal, select
-
 from auto_ontology.catalog.constants import Labels
-from auto_ontology.dal import schema as s
-from auto_ontology.dal.session import store
-from auto_ontology.dal.sql_fragments import column_description_expr
+from auto_ontology.dal.datasources import _column_description
+from auto_ontology.store import cypher, graph_schema
 from auto_ontology.utils.sample_values import stringify_sample_values
 
 logger = logging.getLogger(__name__)
 
-#: Labels that resolve to a table here. The others in ``Labels.LIST_OF_ALL``
+_SQL_ATTRIBUTE = graph_schema.SQL_ATTRIBUTE
+
+#: Labels that resolve to a node here. The others in ``Labels.LIST_OF_ALL``
 #: are accepted and fall through to the plain-properties branch.
-_NODE_TABLES = {
-    Labels.DB: s.catalog_database,
-    Labels.SCHEMA: s.catalog_schema,
-    Labels.TABLE: s.catalog_table,
-    Labels.COLUMN: s.catalog_column,
-    Labels.SQL: s.sql_query,
-    Labels.CUSTOM_ANALYSIS: s.custom_analysis,
-}
+_NODE_LABELS = (
+    Labels.DB,
+    Labels.SCHEMA,
+    Labels.TABLE,
+    Labels.COLUMN,
+    Labels.SQL,
+    Labels.CUSTOM_ANALYSIS,
+)
+
+
+def _row(label: str, properties: dict[str, Any]) -> dict[str, Any]:
+    """The SQL row of a node of *label* from its stored properties."""
+    row = graph_schema.node(label).row(properties)
+    if label == Labels.SQL:
+        row["sql_hash"] = properties.get("sql_hash")
+    return row
 
 
 def _table_payloads(table_ids: list[str]) -> dict[str, dict[str, Any]]:
-    """``{table_id: table dict with nested columns}``.
+    """``{table_id: table row with schema_name, database_name, label and its
+    columns nested}``, built once for every table the batch needs.
 
-    The shape ``relevant_tables`` entries take, built once for every table any
-    candidate in this batch needs rather than per candidate — several hits
-    routinely land on the same table.
-
-    ``sample_values`` is rendered to display text here, since what this feeds
-    is a prompt. It is emitted only when non-empty, and that matters: an empty
-    list rendered into a prompt reads as "this column has no values", which is
-    a different claim from "we did not profile it".
+    Columns come by ordinal position, none first, ties by id: ``name``,
+    ``data_type`` (``""`` for none: callers concatenate it), ``description``
+    (the column's, else an attribute's), ``format`` and ``sample_values``
+    rendered as text, ``None`` when empty: an empty list in a prompt reads as
+    "this column has no values".
     """
     if not table_ids:
         return {}
 
     tables: dict[str, dict[str, Any]] = {}
-    for row in store().query_read(
-        select(
-            s.catalog_table,
-            s.catalog_schema.c.name.label("schema_name"),
-            s.catalog_database.c.name.label("database_name"),
-        )
-        .select_from(
-            s.catalog_table.join(
-                s.catalog_schema, s.catalog_schema.c.id == s.catalog_table.c.schema_id
-            ).join(
-                s.catalog_database,
-                s.catalog_database.c.id == s.catalog_schema.c.database_id,
-            )
-        )
-        .where(s.catalog_table.c.id.in_(table_ids))
+    for row in cypher.read_rows(
+        "UNWIND $rows AS table_id\n"
+        "MATCH (x:Table {id: table_id})\n"
+        "MATCH (s:Schema)-[:CONTAINS]->(x)\n"
+        "MATCH (d:Database)-[:CONTAINS]->(s)\n"
+        "RETURN properties(x) AS x, s.name AS schema_name, d.name AS database_name",
+        table_ids,
     ):
-        payload = dict(row)
+        payload = _row(Labels.TABLE, row["x"])
+        payload["schema_name"] = row["schema_name"]
+        payload["database_name"] = row["database_name"]
         payload["label"] = Labels.TABLE
         payload["columns"] = []
-        tables[row["id"]] = payload
+        tables[payload["id"]] = payload
 
-    for row in store().query_read(
-        select(
-            s.catalog_column.c.table_id,
-            s.catalog_column.c.name,
-            s.catalog_column.c.data_type,
-            s.catalog_column.c.sample_values,
-            s.catalog_column.c.format,
-            column_description_expr().label("description"),
+    columns = cypher.read_rows(
+        "UNWIND $rows AS table_id\n"
+        "MATCH (x:Table {id: table_id})\n"
+        "MATCH (x)-[:CONTAINS]->(c:Column)\n"
+        "RETURN table_id, c.id AS id, c.name AS name, c.data_type AS data_type,\n"
+        "  c.sample_values AS sample_values, c.format AS format,\n"
+        "  c.description AS description, c.ordinal_position AS position,\n"
+        "  [(c)-[:HAS_ATTRIBUTE]->(a:ColumnAttribute) | [a.id, a.description]]"
+        " AS attributes,\n"
+        "  [(c)-[:SEMANTIC_FK]->(a:ColumnAttribute) | [a.id, a.description]]"
+        " AS referenced",
+        table_ids,
+    )
+    columns.sort(
+        key=lambda c: (
+            c["table_id"],
+            c["position"] is not None,
+            c["position"] or 0,
+            c["id"],
         )
-        .where(s.catalog_column.c.table_id.in_(table_ids))
-        .order_by(s.catalog_column.c.table_id, s.catalog_column.c.ordinal_position)
-    ):
-        table = tables.get(row["table_id"])
-        if table is None:
-            continue
+    )
+    for row in columns:
         sample_values = stringify_sample_values(row["sample_values"])
-        table["columns"].append(
+        tables[row["table_id"]]["columns"].append(
             {
                 "name": row["name"],
-                # `toString(coalesce(c.data_type, ""))` -- callers concatenate
-                # this, so a null must become an empty string, not "None".
                 "data_type": str(row["data_type"] or ""),
-                "description": row["description"],
+                "description": _column_description(
+                    row["description"], row["attributes"], row["referenced"]
+                ),
                 "format": row["format"],
                 "sample_values": sample_values if sample_values else None,
             }
@@ -114,112 +117,92 @@ def _table_payloads(table_ids: list[str]) -> dict[str, dict[str, Any]]:
     return tables
 
 
-def _sql_owned_tables(link_table, owner_column, owner_ids: list[str]):
-    """``{owner_id: [table_id, ...]}`` for owners that reach tables via their SQL."""
-    owned: dict[str, list[str]] = {}
-    for row in store().query_read(
-        select(owner_column, s.sql_query__table.c.table_id)
-        .select_from(
-            link_table.join(
-                s.sql_query__table,
-                s.sql_query__table.c.sql_query_id == link_table.c.sql_query_id,
-            )
-        )
-        .where(owner_column.in_(owner_ids))
-        .distinct()
+def _statements(label: str, owner_ids: list[str]) -> dict[str, list[tuple[str, str]]]:
+    """``{owner_id: [(sql id, text), ...]}`` by statement id, for owners of
+    *label* by ``HAS_SQL``."""
+    found: dict[str, list[tuple[str, str]]] = {}
+    for row in cypher.read_rows(
+        "UNWIND $rows AS owner_id\n"
+        f"MATCH (o:{label} {{id: owner_id}})\n"
+        "MATCH (o)-[:HAS_SQL]->(q:Sql)\n"
+        "RETURN owner_id, q.id AS sql_id, q.sql_full_query AS text",
+        owner_ids,
     ):
-        owned.setdefault(row[owner_column.name], []).append(row["table_id"])
-    return owned
+        found.setdefault(row["owner_id"], []).append((row["sql_id"], row["text"]))
+    return {owner: sorted(sqls) for owner, sqls in found.items()}
 
 
-def _sql_text(link_table, owner_column, owner_ids: list[str]) -> dict[str, str]:
-    """``{owner_id: sql}``, taking the lowest-id statement as every read does."""
-    text: dict[str, str] = {}
-    for row in store().query_read(
-        select(owner_column, s.sql_query.c.id, s.sql_query.c.sql_full_query)
-        .select_from(
-            link_table.join(s.sql_query, s.sql_query.c.id == link_table.c.sql_query_id)
-        )
-        .where(owner_column.in_(owner_ids))
-        .order_by(owner_column, s.sql_query.c.id)
+def _owned_tables(label: str, owner_ids: list[str]) -> dict[str, list[str]]:
+    """``{owner_id: [table_id, ...]}``, sorted, each once, for owners of
+    *label* that reach tables through their SQL."""
+    found: dict[str, set[str]] = {}
+    for row in cypher.read_rows(
+        "UNWIND $rows AS owner_id\n"
+        f"MATCH (o:{label} {{id: owner_id}})\n"
+        "MATCH (o)-[:HAS_SQL]->(:Sql)-[:SQL]->(x:Table)\n"
+        "RETURN owner_id, x.id AS table_id",
+        owner_ids,
     ):
-        text.setdefault(row[owner_column.name], row["sql_full_query"])
-    return text
+        found.setdefault(row["owner_id"], set()).add(row["table_id"])
+    return {owner: sorted(tables) for owner, tables in found.items()}
 
 
 def _expand_custom_analyses(ids: list[str]) -> dict[str, dict[str, Any]]:
-    """Analysis properties plus its SQL and the tables that SQL references.
-
-    Both are optional here, so an analysis with no statement still comes back,
-    with ``sql: ""`` and an empty ``relevant_tables``.
-    """
-    rows = store().query_read(
-        select(s.custom_analysis).where(s.custom_analysis.c.id.in_(ids))
+    """Analysis properties plus its SQL, the lowest-id statement's, and the
+    tables that SQL reads. An analysis with no statement still comes back,
+    with ``sql: ""`` and no ``relevant_tables``."""
+    rows = cypher.read_rows(
+        "UNWIND $rows AS id\n"
+        f"MATCH (n:{Labels.CUSTOM_ANALYSIS} {{id: id}})\n"
+        "RETURN properties(n) AS n",
+        ids,
     )
-    sql = _sql_text(s.custom_analysis__sql, s.custom_analysis__sql.c.analysis_id, ids)
-    owned = _sql_owned_tables(
-        s.custom_analysis__sql, s.custom_analysis__sql.c.analysis_id, ids
-    )
-    tables = _table_payloads(sorted({t for v in owned.values() for t in v}))
-
-    return {
-        row["id"]: {
-            **dict(row),
-            "sql": sql.get(row["id"], ""),
-            "relevant_tables": [
-                tables[t] for t in owned.get(row["id"], []) if t in tables
-            ],
-        }
-        for row in rows
-    }
-
-
-def _expand_sql_attributes(ids: list[str]) -> dict[str, dict[str, Any]]:
-    """Attribute properties plus its SQL, its tables, and its Term.
-
-    Unlike the analysis branch these matches were **not** optional, so an
-    attribute with no statement or no term does not appear at all. Preserved:
-    such an attribute has nothing to contribute to a prompt, and the caller
-    treats a missing id as "no context available".
-    """
-    rows = store().query_read(
-        select(
-            s.sql_attribute,
-            s.term.c.name.label("term_name"),
-            s.term.c.id.label("term_id"),
-        )
-        .select_from(
-            s.sql_attribute.join(
-                s.sql_attribute__term,
-                s.sql_attribute__term.c.attribute_id == s.sql_attribute.c.id,
-            ).join(s.term, s.term.c.id == s.sql_attribute__term.c.term_id)
-        )
-        .where(
-            s.sql_attribute.c.id.in_(ids),
-            select(literal(1))
-            .where(s.sql_attribute__sql.c.attribute_id == s.sql_attribute.c.id)
-            .correlate(s.sql_attribute)
-            .exists(),
-        )
-        .order_by(s.sql_attribute.c.id, s.term.c.id)
-    )
-    sql = _sql_text(s.sql_attribute__sql, s.sql_attribute__sql.c.attribute_id, ids)
-    owned = _sql_owned_tables(
-        s.sql_attribute__sql, s.sql_attribute__sql.c.attribute_id, ids
-    )
+    sql = _statements(Labels.CUSTOM_ANALYSIS, ids)
+    owned = _owned_tables(Labels.CUSTOM_ANALYSIS, ids)
     tables = _table_payloads(sorted({t for v in owned.values() for t in v}))
 
     result: dict[str, dict[str, Any]] = {}
     for row in rows:
-        # An attribute linked to two Terms produced two rows and the map kept
-        # one; the ORDER BY makes that the lowest-id term, every time.
+        analysis = _row(Labels.CUSTOM_ANALYSIS, row["n"])
+        analysis_id = analysis["id"]
+        result[analysis_id] = {
+            **analysis,
+            "sql": sql[analysis_id][0][1] if analysis_id in sql else "",
+            "relevant_tables": [
+                tables[t] for t in owned.get(analysis_id, []) if t in tables
+            ],
+        }
+    return result
+
+
+def _expand_sql_attributes(ids: list[str]) -> dict[str, dict[str, Any]]:
+    """Attribute properties plus its SQL, the lowest-id statement's, the
+    tables it reads, and its Term, the lowest-id one. An attribute with no
+    statement or no Term does not appear: it has nothing to give a prompt."""
+    rows = cypher.read_rows(
+        "UNWIND $rows AS id\n"
+        f"MATCH (n:{_SQL_ATTRIBUTE} {{id: id}})\n"
+        "WHERE EXISTS { MATCH (n)-[:HAS_SQL]->(:Sql) }\n"
+        "MATCH (n)-[:PROPERTY_OF]->(t:Term)\n"
+        "RETURN properties(n) AS n, t.id AS term_id, t.name AS term_name\n"
+        "ORDER BY id, term_id",
+        ids,
+    )
+    sql = _statements(_SQL_ATTRIBUTE, ids)
+    owned = _owned_tables(_SQL_ATTRIBUTE, ids)
+    tables = _table_payloads(sorted({t for v in owned.values() for t in v}))
+
+    result: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        attribute = _row(_SQL_ATTRIBUTE, row["n"])
+        attribute_id = attribute["id"]
         result.setdefault(
-            row["id"],
+            attribute_id,
             {
-                **{k: v for k, v in row.items() if k not in {"term_name", "term_id"}},
-                "sql": sql.get(row["id"], ""),
+                **attribute,
+                "sql": sql[attribute_id][0][1] if attribute_id in sql else "",
                 "relevant_tables": [
-                    tables[t] for t in owned.get(row["id"], []) if t in tables
+                    tables[t] for t in owned.get(attribute_id, []) if t in tables
                 ],
                 "term_name": row["term_name"],
                 "term_id": row["term_id"],
@@ -229,58 +212,52 @@ def _expand_sql_attributes(ids: list[str]) -> dict[str, dict[str, Any]]:
 
 
 def _expand_columns(ids: list[str]) -> dict[str, dict[str, Any]]:
-    """Column properties plus its parent table, as the single relevant table.
-
-    A column hit is really a table hit — the generator needs the whole table to
-    write a query against it — so the parent is merged in with *all* its
-    columns, not just the one that matched.
-    """
-    rows = store().query_read(
-        select(
-            s.catalog_column,
-            s.catalog_table.c.name.label("table_name"),
-            s.catalog_table.c.table_type,
-            s.catalog_table.c.id.label("parent_id"),
-        )
-        .select_from(
-            s.catalog_column.join(
-                s.catalog_table, s.catalog_table.c.id == s.catalog_column.c.table_id
-            )
-        )
-        .where(s.catalog_column.c.id.in_(ids))
+    """Column properties plus its table's name and type, and the whole parent
+    table, with all its columns, as the one relevant table."""
+    rows = cypher.read_rows(
+        "UNWIND $rows AS id\n"
+        "MATCH (c:Column {id: id})\n"
+        "MATCH (x:Table)-[:CONTAINS]->(c)\n"
+        "RETURN properties(c) AS c, x.name AS table_name,\n"
+        "  x.table_type AS table_type, x.id AS parent_id",
+        ids,
     )
     tables = _table_payloads(sorted({row["parent_id"] for row in rows}))
 
     result: dict[str, dict[str, Any]] = {}
     for row in rows:
-        payload = {k: v for k, v in row.items() if k != "parent_id"}
+        payload = _row(Labels.COLUMN, row["c"])
+        payload["table_name"] = row["table_name"]
+        payload["table_type"] = row["table_type"]
         payload["parent_id"] = row["parent_id"]
-        # The whole column row is copied through, so the stored JSON text has
-        # to be rendered here too -- not just in the parent's `columns`.
-        payload["sample_values"] = stringify_sample_values(row["sample_values"])
+        payload["sample_values"] = stringify_sample_values(payload["sample_values"])
         parent = tables.get(row["parent_id"])
-        result[row["id"]] = {
+        result[payload["id"]] = {
             **payload,
             "relevant_tables": [parent] if parent else [],
         }
     return result
 
 
-def _expand_plain(table):
-    """The default branch: the row's properties and nothing else."""
+def _expand_plain(label: str) -> Callable[[list[str]], dict[str, dict[str, Any]]]:
+    """The default branch: the node's row and nothing else."""
 
     def expand(ids: list[str]) -> dict[str, dict[str, Any]]:
-        return {
-            row["id"]: dict(row)
-            for row in store().query_read(select(table).where(table.c.id.in_(ids)))
-        }
+        found: dict[str, dict[str, Any]] = {}
+        for row in cypher.read_rows(
+            f"UNWIND $rows AS id\nMATCH (n:{label} {{id: id}})\nRETURN properties(n) AS n",
+            ids,
+        ):
+            node = _row(label, row["n"])
+            found[node["id"]] = node
+        return found
 
     return expand
 
 
-_EXPANDERS = {
+_EXPANDERS: dict[str, Callable[[list[str]], dict[str, dict[str, Any]]]] = {
     Labels.CUSTOM_ANALYSIS: _expand_custom_analyses,
-    "SqlAttribute": _expand_sql_attributes,
+    _SQL_ATTRIBUTE: _expand_sql_attributes,
     Labels.COLUMN: _expand_columns,
 }
 
@@ -288,9 +265,10 @@ _EXPANDERS = {
 def expand_info(ids_and_labels: list | None) -> dict:
     """``{id: properties}`` for each ``{"id", "label"}`` pair given.
 
-    Malformed entries are dropped rather than raising — these arrive from
+    Malformed entries are dropped rather than raising: these arrive from
     vector-store metadata, where one bad row should not cost the whole
-    retrieval. An unknown label is logged and skipped for the same reason.
+    retrieval. An unknown label is logged and skipped for the same reason. A
+    missing id has no entry.
     """
     by_label: dict[str, list[str]] = {}
     for item in ids_and_labels or []:
@@ -309,10 +287,9 @@ def expand_info(ids_and_labels: list | None) -> dict:
             continue
         expander = _EXPANDERS.get(label)
         if expander is None:
-            table = _NODE_TABLES.get(label)
-            if table is None:
+            if label not in _NODE_LABELS:
                 logger.warning("No table for label %r in expand_info", label)
                 continue
-            expander = _expand_plain(table)
+            expander = _expand_plain(label)
         results |= expander(sorted(set(ids)))
     return results

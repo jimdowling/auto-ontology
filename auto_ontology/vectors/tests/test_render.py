@@ -17,11 +17,11 @@ from typing import Any
 import pandas as pd
 import pytest
 
-from auto_ontology.dal_graph import custom_analyses as graph_analyses
-from auto_ontology.dal_graph import pql_analyses as graph_pql
-from auto_ontology.dal_graph import sql_attributes as graph_sql
-from auto_ontology.dal_graph import terms as graph_terms
-from auto_ontology.dal_graph.datasources import fetch_tables_and_columns_by_node_ids
+from auto_ontology.dal import custom_analyses as graph_analyses
+from auto_ontology.dal import pql_analyses as graph_pql
+from auto_ontology.dal import sql_attributes as graph_sql
+from auto_ontology.dal import terms as graph_terms
+from auto_ontology.dal.datasources import fetch_tables_and_columns_by_node_ids
 from auto_ontology.semantic.embed import _build_rows
 from auto_ontology.server.model_interchange import embed as import_embed
 from auto_ontology.utils import embedding

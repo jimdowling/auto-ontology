@@ -38,7 +38,7 @@ class CarryingExecutor(ThreadPoolExecutor):
 
 
 _STORE = "auto_ontology.catalog.store"
-_GRAPH = "auto_ontology.dal_graph.catalog.store"
+_GRAPH = "auto_ontology.catalog.store"
 
 #: ``(module, attribute, replacement)``: a replacement is ``module:attribute``
 #: or the executor above.
@@ -89,7 +89,7 @@ SEAMS: tuple[tuple[str, str, Any], ...] = (
     (
         "auto_ontology.retrieval.data_access.graph_schemas",
         "fetch_schemas_by_ids",
-        "auto_ontology.dal_graph.datasources:fetch_schemas_by_ids",
+        "auto_ontology.dal.datasources:fetch_schemas_by_ids",
     ),
 )
 

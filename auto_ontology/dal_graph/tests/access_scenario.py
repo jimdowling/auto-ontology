@@ -371,8 +371,8 @@ class RelateOverlay:
 
 
 def relate() -> Implementation:
-    from auto_ontology.dal_graph import datasources, groups, owners, users, zones
-    from auto_ontology.dal_graph.catalog.store import db
+    from auto_ontology.dal import datasources, groups, owners, users, zones
+    from auto_ontology.catalog.store import db
     from auto_ontology.store.context import graph_transaction
 
     return Implementation(

@@ -223,7 +223,7 @@ _PARSING_SEAMS = (
 
 @contextlib.contextmanager
 def _routed_to_relate() -> Iterator[None]:
-    from auto_ontology.dal_graph import datasources
+    from auto_ontology.dal import datasources
 
     with contextlib.ExitStack() as stack:
         stack.enter_context(support.routed())

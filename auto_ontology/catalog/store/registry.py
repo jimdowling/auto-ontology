@@ -2,255 +2,168 @@
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Translation from the callers' graph vocabulary into tables and columns.
+"""What the write path's labels and relationship names mean in the store.
 
-This is a boundary module, and the asymmetry is the point. On the way in it
-speaks the callers' language — a *label* string and a bag of properties, because
-that is what ``write.py`` and the parsers still hand over. On the way out it
-speaks only tables, columns and foreign keys. Nothing behind this module needs
-to know a graph was ever involved.
+``write.py`` and the parsers hand over a *label* string and a bag of
+properties. This module says, per label, which of those properties the store
+keeps and how a node is identified, and per relationship whether it is the
+containment of a child in its parent or a relationship of its own.
 
-The graph words that remain are inputs being translated, not descriptions of how
-anything is stored: ``label`` is the legacy name arriving from a caller, and it
-is the *key* of the lookup, not the thing being described.
+A property the label does not have is dropped, not refused: callers set
+properties opportunistically. Identity differs per label: ``Table`` and
+``Column`` arrive with a generated ``id``, ``Schema`` with
+``(database_name, name)``, ``Database`` with ``name``, and a ``Sql`` is one
+node per statement text.
 
-Three things it has to encode, because none survives the move on its own:
-
-**Which table an incoming label maps to**, and which of the supplied properties
-are real columns. A property with no column is dropped rather than erroring: the
-Callers set properties opportunistically, and refusing them would fail ingests that
-work today.
-
-**How identity is decided**, which differs per entity. ``Table`` and ``Column``
-arrive with a pre-generated ``id``; ``Schema`` arrives with
-``(database_name, name)`` where ``database_name`` is not a column on the row at
-all; ``Database`` arrives with ``name``. Each needs its own predicate, and the
-keys are parent-scoped — ``public`` exists once per database, not once.
-
-**Which relationships are association tables and which are foreign key
-columns.** ``CONTAINS`` is the latter: it is the child's parent FK, so writing
-one is an ``UPDATE`` of the child rather than an ``INSERT``. That parent FK is
-what ``reset.py`` walks to find a database's rows, and getting it wrong would
-silently orphan every table in the catalog.
-
-Note on naming: "link" rather than "relation" for an association, because in
-relational vocabulary a *relation* is a table — the opposite of what is meant.
+Only labels whose group is ported have an entry. ``Conversation`` is added
+with its group's node model.
 """
 
 from __future__ import annotations
 
-import hashlib
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 
-from sqlalchemy import Table
-
 from auto_ontology.catalog.constants import Edges, Labels
-from auto_ontology.dal import schema as s
 from auto_ontology.semantic.constants import LABEL_SQL_ATTRIBUTE
+from auto_ontology.store import graph_schema
+from auto_ontology.store.graph_schema import NodeModel, md5_hex
 
-
-def md5_hex(text: str) -> str:
-    """The value MySQL's ``md5()`` gives for *text* stored as utf8mb4."""
-    return hashlib.md5(text.encode("utf-8"), usedforsecurity=False).hexdigest()
+__all__ = [
+    "ENTITIES",
+    "LINKS",
+    "EntitySpec",
+    "LinkSpec",
+    "UnknownLabel",
+    "UnknownLink",
+    "entity_spec",
+    "link_spec",
+    "md5_hex",
+    "projected",
+]
 
 
 @dataclass(frozen=True)
 class EntitySpec:
-    """Which table an incoming label maps to, and how a row is identified."""
+    """Which node model an incoming label maps to, and how a node is identified."""
 
-    #: The legacy label callers send. The lookup key, not a description of
-    #: how the row is stored.
+    #: The label callers send.
     label: str
-    table: Table
-    #: Supplied property names that are real columns. Anything else is dropped.
+    model: NodeModel
+    #: Supplied property names the node keeps. Anything else is dropped.
     columns: frozenset[str]
-    #: Foreign key column holding the parent's id, for the catalog hierarchy.
+    #: Property holding the parent's id, for the catalog hierarchy.
     parent_column: str | None = None
-    #: Legacy label of the parent this row hangs off.
+    #: Label of the parent this node hangs off.
     parent_label: str | None = None
     #: Natural key used when the caller matches on something other than ``id``.
     #: ``("name",)`` means "unique by name"; ``("parent", "name")`` means
-    #: "unique by name within its parent", which is how ``Schema``, ``Table``
-    #: and ``Column`` are actually unique.
+    #: "unique by name within its parent".
     natural_key: tuple[str, ...] = field(default_factory=tuple)
-    #: Natural-key parts that are unique through a stored md5 of the value
-    #: rather than the value itself, mapped to the generated column holding the
-    #: hash. ``sql_query`` is unique on ``sql_hash``, because statement text can
-    #: exceed what a unique key can hold; matching on the text instead would
-    #: scan the table on every statement upsert.
+    #: Natural-key parts that are unique through a stored md5 of the value,
+    #: mapped to the derived property holding the hash.
     hashed_keys: Mapping[str, str] = field(default_factory=dict)
 
 
-def _cols(table: Table) -> frozenset[str]:
-    """Writable columns: a generated column such as ``sql_hash`` refuses values."""
-    return frozenset(c.name for c in table.columns if c.computed is None)
+def _spec(label: str, **identity: object) -> EntitySpec:
+    model = graph_schema.node(label)
+    parent_label, parent_column = model.parent or (None, None)
+    return EntitySpec(
+        label=label,
+        model=model,
+        columns=frozenset(model.names),
+        parent_column=parent_column,
+        parent_label=parent_label,
+        **identity,
+    )
 
 
 ENTITIES: dict[str, EntitySpec] = {
-    Labels.DB: EntitySpec(
-        label=Labels.DB,
-        table=s.catalog_database,
-        columns=_cols(s.catalog_database),
-        natural_key=("name",),
-    ),
-    Labels.SCHEMA: EntitySpec(
-        label=Labels.SCHEMA,
-        table=s.catalog_schema,
-        columns=_cols(s.catalog_schema),
-        parent_column="database_id",
-        parent_label=Labels.DB,
-        natural_key=("parent", "name"),
-    ),
-    Labels.TABLE: EntitySpec(
-        label=Labels.TABLE,
-        table=s.catalog_table,
-        columns=_cols(s.catalog_table),
-        parent_column="schema_id",
-        parent_label=Labels.SCHEMA,
-        natural_key=("parent", "name"),
-    ),
-    Labels.COLUMN: EntitySpec(
-        label=Labels.COLUMN,
-        table=s.catalog_column,
-        columns=_cols(s.catalog_column),
-        parent_column="table_id",
-        parent_label=Labels.TABLE,
-        natural_key=("parent", "name"),
-    ),
-    Labels.SQL: EntitySpec(
-        label=Labels.SQL,
-        table=s.sql_query,
-        columns=_cols(s.sql_query),
+    Labels.DB: _spec(Labels.DB, natural_key=("name",)),
+    Labels.SCHEMA: _spec(Labels.SCHEMA, natural_key=("parent", "name")),
+    Labels.TABLE: _spec(Labels.TABLE, natural_key=("parent", "name")),
+    Labels.COLUMN: _spec(Labels.COLUMN, natural_key=("parent", "name")),
+    Labels.SQL: _spec(
+        Labels.SQL,
         natural_key=("sql_full_query",),
         hashed_keys={"sql_full_query": "sql_hash"},
     ),
-    Labels.CUSTOM_ANALYSIS: EntitySpec(
-        label=Labels.CUSTOM_ANALYSIS,
-        table=s.custom_analysis,
-        columns=_cols(s.custom_analysis),
-        natural_key=("name",),
-    ),
-    # A turn has no name to be unique by, so its natural key is its position:
-    # the (conversation, turn) pair within the database. That is what makes
-    # re-ingesting a transcript converge on the same rows instead of appending
-    # a second copy of every exchange.
-    Labels.CONVERSATION: EntitySpec(
-        label=Labels.CONVERSATION,
-        table=s.conversation,
-        columns=_cols(s.conversation),
-        parent_column="database_id",
-        parent_label=Labels.DB,
-        natural_key=("parent", "conversation_id", "turn_index"),
-    ),
-    # The semantic write path routes through here too: creating a SqlAttribute
-    # persists its statement with `add_query`, exactly as an ingest does, so
-    # the attribute lands with the same table and column links -- which is what
-    # makes it appear in the exploration graph and pass the zone checks.
-    LABEL_SQL_ATTRIBUTE: EntitySpec(
-        label=LABEL_SQL_ATTRIBUTE,
-        table=s.sql_attribute,
-        columns=_cols(s.sql_attribute),
-        natural_key=("name",),
-    ),
+    Labels.CUSTOM_ANALYSIS: _spec(Labels.CUSTOM_ANALYSIS, natural_key=("name",)),
+    # Creating a SqlAttribute stores its statement with `add_query`, as an
+    # ingest does, so the attribute reaches the same tables and columns.
+    LABEL_SQL_ATTRIBUTE: _spec(LABEL_SQL_ATTRIBUTE, natural_key=("name",)),
 }
 
 
 @dataclass(frozen=True)
 class LinkSpec:
-    """How one relationship is stored: association table, or foreign key.
+    """How one relationship is stored.
 
-    ``table is None`` means it is a foreign key column on the child row rather
-    than an association table — see the module docstring.
+    ``is_parent_link`` means it is the containment of the target in the
+    source, which the child's node key carries too: writing it is part of
+    writing the child, not a relationship written by itself.
     """
 
-    #: The legacy relationship name callers send.
+    #: The relationship name callers send, and the relationship's type.
     edge_label: str
-    table: Table | None
-    source_column: str | None = None
-    target_column: str | None = None
-    #: Supplied properties that are real columns on the association table.
+    from_label: str
+    to_label: str
+    is_parent_link: bool = False
+    #: Supplied properties the relationship keeps.
     property_columns: frozenset[str] = field(default_factory=frozenset)
 
-    @property
-    def is_parent_link(self) -> bool:
-        return self.table is None
+
+def _links(*specs: LinkSpec) -> dict[tuple[str, str, str], LinkSpec]:
+    return {(spec.edge_label, spec.from_label, spec.to_label): spec for spec in specs}
 
 
-LINKS: dict[tuple[str, str, str], LinkSpec] = {
-    # CONTAINS is a foreign key column on the child, at all three levels --
-    # not an association table.
-    (Edges.CONTAINS, Labels.DB, Labels.SCHEMA): LinkSpec(Edges.CONTAINS, None),
-    (Edges.CONTAINS, Labels.SCHEMA, Labels.TABLE): LinkSpec(Edges.CONTAINS, None),
-    (Edges.CONTAINS, Labels.TABLE, Labels.COLUMN): LinkSpec(Edges.CONTAINS, None),
-    (Edges.FOREIGN_KEY, Labels.COLUMN, Labels.COLUMN): LinkSpec(
-        Edges.FOREIGN_KEY,
-        s.column__foreign_key,
-        "source_column_id",
-        "target_column_id",
-    ),
-    (Edges.JOIN, Labels.TABLE, Labels.TABLE): LinkSpec(
+LINKS: dict[tuple[str, str, str], LinkSpec] = _links(
+    LinkSpec(Edges.CONTAINS, Labels.DB, Labels.SCHEMA, is_parent_link=True),
+    LinkSpec(Edges.CONTAINS, Labels.SCHEMA, Labels.TABLE, is_parent_link=True),
+    LinkSpec(Edges.CONTAINS, Labels.TABLE, Labels.COLUMN, is_parent_link=True),
+    LinkSpec(Edges.FOREIGN_KEY, Labels.COLUMN, Labels.COLUMN),
+    LinkSpec(
         Edges.JOIN,
-        s.table__join,
-        "source_table_id",
-        "target_table_id",
-        frozenset({"join_columns"}),
+        Labels.TABLE,
+        Labels.TABLE,
+        property_columns=frozenset({"join_columns"}),
     ),
-    # Column-level JOIN/UNION, written by query ingestion. `refs` accumulates
-    # rather than overwrites -- see `queries._accumulate`.
-    (Edges.JOIN, Labels.COLUMN, Labels.COLUMN): LinkSpec(
-        Edges.JOIN,
-        s.column__join,
-        "source_column_id",
-        "target_column_id",
-        frozenset({"refs"}),
+    # Column-level JOIN and UNION, written by query ingestion. `refs`
+    # accumulates instead of being overwritten: see `queries._write_link`.
+    LinkSpec(
+        Edges.JOIN, Labels.COLUMN, Labels.COLUMN, property_columns=frozenset({"refs"})
     ),
-    (Edges.UNION, Labels.COLUMN, Labels.COLUMN): LinkSpec(
-        Edges.UNION,
-        s.column__union,
-        "source_column_id",
-        "target_column_id",
-        frozenset({"refs"}),
+    LinkSpec(
+        Edges.UNION, Labels.COLUMN, Labels.COLUMN, property_columns=frozenset({"refs"})
     ),
-    (Edges.SQL, Labels.SQL, Labels.TABLE): LinkSpec(
-        Edges.SQL, s.sql_query__table, "sql_query_id", "table_id"
-    ),
-    # Same relationship type, different target: a statement points at both the
-    # tables it reads and the leaf columns it selects.
-    (Edges.SQL, Labels.SQL, Labels.COLUMN): LinkSpec(
-        Edges.SQL, s.sql_query__column, "sql_query_id", "column_id"
-    ),
-    (Edges.HAS_SQL, Labels.CUSTOM_ANALYSIS, Labels.SQL): LinkSpec(
-        Edges.HAS_SQL, s.custom_analysis__sql, "analysis_id", "sql_query_id"
-    ),
-    (Edges.HAS_SQL, LABEL_SQL_ATTRIBUTE, Labels.SQL): LinkSpec(
-        Edges.HAS_SQL, s.sql_attribute__sql, "attribute_id", "sql_query_id"
-    ),
-}
+    LinkSpec(Edges.SQL, Labels.SQL, Labels.TABLE),
+    LinkSpec(Edges.SQL, Labels.SQL, Labels.COLUMN),
+    LinkSpec(Edges.HAS_SQL, Labels.CUSTOM_ANALYSIS, Labels.SQL),
+    LinkSpec(Edges.HAS_SQL, LABEL_SQL_ATTRIBUTE, Labels.SQL),
+)
 
 
 class UnknownLabel(KeyError):
-    """An incoming label with no table to map to.
+    """An incoming label with no node model to map to.
 
-    Raised rather than ignored: a silently dropped write is a missing catalog
-    entry that only surfaces as an empty page much later.
+    Raised, not ignored: a silently dropped write is a missing catalog entry
+    that only surfaces as an empty page much later.
     """
 
 
 class UnknownLink(KeyError):
-    """A relationship shape the schema has nowhere to put."""
+    """A relationship shape the store has nowhere to put."""
 
 
 def entity_spec(label: str | list[str]) -> EntitySpec:
-    """Resolve a label to its table.
+    """Resolve a label to its spec.
 
-    Accepts a list as well as a string: a node in a property graph can carry
-    several labels, so the write primitive takes a list and callers such
-    as ``merge_schema_nodes`` pass one through unchanged. The first is used,
-    matching ``labels(n)[0]`` everywhere else in the codebase — Auto Ontology never puts
-    more than one label on a catalog node.
+    Accepts a list as well as a string, and uses its first element: callers
+    such as ``merge_schema_nodes`` pass a one-element list through unchanged.
+    Raises :class:`UnknownLabel` for an empty list and for a label with no
+    entry.
     """
-    if isinstance(label, (list, tuple)):
+    if isinstance(label, list | tuple):
         if not label:
             raise UnknownLabel("empty label list")
         label = label[0]
@@ -258,11 +171,13 @@ def entity_spec(label: str | list[str]) -> EntitySpec:
         return ENTITIES[label]
     except KeyError:
         raise UnknownLabel(
-            f"no table for label {label!r}; known: {sorted(ENTITIES)}"
+            f"no node model for label {label!r}; known: {sorted(ENTITIES)}"
         ) from None
 
 
 def link_spec(edge_label: str, from_label: str, to_label: str) -> LinkSpec:
+    """The spec of ``from_label -[edge_label]-> to_label``. Raises
+    :class:`UnknownLink` when there is none."""
     try:
         return LINKS[(edge_label, from_label, to_label)]
     except KeyError:
@@ -273,11 +188,6 @@ def link_spec(edge_label: str, from_label: str, to_label: str) -> LinkSpec:
 
 
 def projected(label: str, properties: dict) -> dict:
-    """Keep only the supplied properties that are real columns.
-
-    Dropping unknown keys rather than raising is deliberate: several are set
-    opportunistically by callers that do not know or care what the schema holds,
-    and rejecting them would fail ingests that work today, for no gain.
-    """
+    """The supplied properties the label keeps; the rest are dropped."""
     spec = entity_spec(label)
     return {k: v for k, v in properties.items() if k in spec.columns}

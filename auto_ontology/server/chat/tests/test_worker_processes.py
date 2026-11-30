@@ -62,7 +62,7 @@ def _ready_standby(pool: worker_module.WarmPool, generation: str) -> bool:
 def test_a_chat_in_flight_answers_from_its_generation_while_a_new_one_replaces_the_standby(
     app_graph: AppGraph,
 ) -> None:
-    from auto_ontology.dal_graph import acronyms
+    from auto_ontology.dal import settings as acronyms
 
     service = app_graph.service
     first = service.head

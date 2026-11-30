@@ -6,7 +6,7 @@
 
 Defined here, not in either data-access module, so that a route catches one
 class on RonDB (:mod:`auto_ontology.dal.entity_columns`) and on relate
-(:mod:`auto_ontology.dal_graph.entity_columns`).
+(:mod:`auto_ontology.dal.entity_columns`).
 """
 
 from __future__ import annotations

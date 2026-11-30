@@ -2,58 +2,63 @@
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Per-database reset: drop a database's catalog rows and their embeddings.
+"""Per-database reset on the relate store: a database's catalog, its semantic
+layer, or both, and their embeddings.
 
-The single source of truth for wiping one database's ingested data.
+What a delete takes with it is :data:`auto_ontology.store.graph_schema.OWNED`,
+through :func:`~auto_ontology.store.cypher.delete_nodes`: a Database owns its
+Schemas, a Schema its Tables and TermFamilies, a Table its Columns, and every
+relationship of a deleted node goes with it. Nothing owns a Term, a
+ColumnAttribute, a SqlAttribute, a CustomAnalysis or a Sql: a catalog reset
+leaves them without their links, as the SQL cascade left their rows.
 
-**This module is where the schema pays for itself.** Containment is a parent
-foreign key, so a database's whole catalog tier is the rows below its
-``catalog_database`` row, and the ``ON DELETE CASCADE`` foreign keys in
-:data:`auto_ontology.dal.schema.METADATA` say what lies below each row, with
-the references a table that holds TEXT cannot declare as one
-(:data:`~auto_ontology.dal.schema.CASCADES_FROM`). A child table added later is
-found the same way and cannot be missed here.
+**The graph and the vectors are deleted apart.** The vector store is outside
+the graph's transactions, and a job publishes the graph before it deletes
+vectors (plan D15): a vector whose node is gone is dead weight the next embed
+pass overwrites, a node whose vector is gone is a hit retrieval cannot
+explain. So each layer has a function for its nodes
+(:func:`delete_semantic_graph`, :func:`delete_data_graph`,
+:func:`delete_all_graph`) and one for its vectors
+(:func:`delete_semantic_vectors`, :func:`delete_data_vectors`,
+:func:`delete_all_vectors`); :func:`delete_semantic_layer`,
+:func:`delete_data_layer` and :func:`delete_all_data` run both, nodes first,
+with no publish between.
 
-**Deletes go bottom-up, at most ``_BATCH`` rows per transaction.** RonDB changes
-at most 32768 rows in one transaction, cascaded deletes included, so one
-cascading delete of a large catalog fails. Each batch of rows has its children
-deleted first, so its own delete cascades to nothing. A reset is therefore many
-transactions: one interrupted part-way leaves a smaller catalog, and running it
-again finishes the job. Inside a caller's :func:`write_transaction` the batches
-join that one transaction and the limit is the caller's to respect.
+**Run outside** :func:`~auto_ontology.store.context.graph_transaction`. The
+deletes go in batches of :data:`~auto_ontology.store.cypher.BATCH` nodes, each
+committing by itself, so an interrupted reset leaves a smaller graph and
+running it again finishes it. Inside a transaction the whole reset is one
+commit, and of a large store that can pass relate's 256 MiB WAL record cap;
+``CALL { } IN TRANSACTIONS``, the in-statement form of the same batching, is
+refused inside one, and is not used here.
 
-Two consequences worth knowing:
+Deletes never cross a database: a Term, a SqlAttribute or a CustomAnalysis
+that another database's tables also reach survives a scoped reset. A scoped
+semantic reset does not reach a PqlAnalysis, which nothing connects to a
+database.
 
-* **Deletes never cross a database.** Foreign keys point downward within one
-  database, so resetting one cannot reach another's data — including through a
-  Term the two share, which survives.
-* **A scoped semantic reset does not reach ``PqlAnalysis``.** Nothing connects
-  one to a database, so there is no scope to match it by. A scoped reset
-  silently deleting every predictive analysis in the deployment would be a
-  worse surprise than the gap.
+The transcript tier (``conversation``, ``conversation_node``,
+``conversation_edge``) stays in RonDB and is not ported (plan D30): a reset
+here leaves its rows, which the SQL reset deleted with their database.
 """
 
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterable
 from dataclasses import dataclass
 
-from sqlalchemy import (
-    Column,
-    ColumnElement,
-    Select,
-    Table,
-    and_,
-    or_,
-    select,
-    true,
-    tuple_,
-    union,
+from auto_ontology.store import cypher
+from auto_ontology.store.graph_schema import (
+    COLUMN_ATTRIBUTE,
+    CUSTOM_ANALYSIS,
+    DATABASE,
+    PQL_ANALYSIS,
+    SQL,
+    SQL_ATTRIBUTE,
+    TERM,
+    TERM_FAMILY,
 )
-
-from auto_ontology.dal import schema as s
-from auto_ontology.dal.ops import chunks, delete_returning
-from auto_ontology.dal.session import IN_QUERY_BATCH, store
 from auto_ontology.vdb import (
     get_conversation_semantic_vdb,
     get_conversation_vdb,
@@ -64,9 +69,24 @@ from auto_ontology.vdb import (
 
 logger = logging.getLogger(__name__)
 
-#: Rows one transaction deletes. Their children are gone by then, so this is
-#: the whole of the transaction's changed rows.
-_BATCH = IN_QUERY_BATCH
+# P1f: entity resolution's NAMES (Column -> Term), the column__names table,
+# goes here with no code and no OWNED entry. A Column's or a Term's DETACH
+# DELETE takes the relationship and leaves the node at its other end, as the
+# column__names cascade from either row did; neither end owns the other. A
+# Term that only NAMES reaches, and no table REPRESENTS, belongs to no
+# database here: a scoped semantic reset leaves it, an unscoped one deletes it.
+
+#: The labels of the semantic layer an unscoped reset deletes, in the SQL
+#: reset's order. ``TextAttribute`` and ``Analysis``, tables nothing wrote,
+#: have no label. An ``Acronym`` is a setting and stays.
+_SEMANTIC_LABELS = (
+    TERM_FAMILY,
+    TERM,
+    COLUMN_ATTRIBUTE,
+    SQL_ATTRIBUTE,
+    PQL_ANALYSIS,
+    CUSTOM_ANALYSIS,
+)
 
 
 @dataclass
@@ -80,329 +100,245 @@ class ResetResult:
     semantic_rows: int
 
 
-def _cascade_children(table: Table) -> list[tuple[Table, list[Column]]]:
-    """Tables whose rows go with *table*'s, with the columns that name its rows:
-    an ``ON DELETE CASCADE`` foreign key, or a ``CASCADES_FROM`` reference."""
-    children = []
-    for child in s.METADATA.sorted_tables:
-        columns = [
-            fk.parent
-            for fk in child.foreign_keys
-            if fk.column.table is table and (fk.ondelete or "").upper() == "CASCADE"
-        ]
-        columns += [
-            column
-            for column in child.columns
-            if (parent := column.info.get(s.CASCADES_FROM)) is not None
-            and parent.table is table
-        ]
-        if columns:
-            children.append((child, columns))
-    return children
+def _ids(statement: str, **parameters: object) -> list[str]:
+    return [row["id"] for row in cypher.read(statement, **parameters)]
 
 
-def _delete_tree(table: Table, where: ColumnElement[bool]) -> int:
-    """Delete the rows *where* selects and everything that cascades from them.
+def _table_ids(database_name: str) -> list[str]:
+    """The tables of one database."""
+    return _ids(
+        "MATCH (d:Database {name: $name})\n"
+        "MATCH (d)-[:CONTAINS]->(s:Schema)\n"
+        "MATCH (s)-[:CONTAINS]->(t:Table)\n"
+        "RETURN t.id AS id",
+        name=database_name,
+    )
 
-    Children first, at most ``_BATCH`` rows per transaction. *where* must not
-    read the children, which are gone before their parents. Returns the number
-    of *table* rows deleted.
+
+def _only_ours(owners: Iterable[str], touched: str, tables: set[str]) -> list[str]:
+    """The *owners* every table of which is in *tables*.
+
+    *touched* reads, for ``UNWIND $rows AS id`` owner ids, ``owner`` and
+    ``table``: every table each one reaches. An owner reached from *tables*
+    has at least one.
     """
-    key = list(table.primary_key.columns)
-    children = _cascade_children(table)
-    deleted = 0
-    while True:
-        batch = store().query_read(select(*key).where(where).limit(_BATCH))
-        if not batch:
-            return deleted
-        if children:
-            ids = [row["id"] for row in batch]
-            for child, columns in children:
-                _delete_tree(child, or_(*(column.in_(ids) for column in columns)))
-        if len(key) == 1:
-            match = key[0].in_([row[key[0].name] for row in batch])
-        else:
-            match = tuple_(*key).in_(
-                [tuple(row[column.name] for column in key) for row in batch]
-            )
-        # *where* again under the lock: a statement an ingest linked since the
-        # read is no longer an orphan.
-        deleted += len(delete_returning(table, and_(match, where), key))
+    reached: dict[str, set[str]] = {owner: set() for owner in owners}
+    for row in cypher.read_rows(touched, sorted(reached)):
+        reached[row["owner"]].add(row["table"])
+    return sorted(owner for owner, found in reached.items() if found <= tables)
 
 
-def _delete_ids(table: Table, ids: list[str]) -> int:
-    return sum(
-        _delete_tree(table, table.c.id.in_(batch)) for batch in chunks(ids, _BATCH)
-    )
+def _scoped_semantic_ids(database_name: str) -> list[tuple[str, list[str]]]:
+    """``(label, ids)`` of the semantic nodes belonging to one database.
 
-
-def _ids(statement: Select) -> list[str]:
-    return [row["id"] for row in store().query_read(statement)]
-
-
-def _table_ids(database_name: str) -> Select:
-    """The tables of one database, as a subquery."""
-    return (
-        select(s.catalog_table.c.id)
-        .select_from(
-            s.catalog_table.join(
-                s.catalog_schema, s.catalog_schema.c.id == s.catalog_table.c.schema_id
-            ).join(
-                s.catalog_database,
-                s.catalog_database.c.id == s.catalog_schema.c.database_id,
-            )
-        )
-        .where(s.catalog_database.c.name == database_name)
-    )
-
-
-def _delete_scoped_semantic(database_name: str) -> int:
-    """Delete the semantic rows belonging to one database.
-
-    "Belonging" is resolved per entity, because each reaches a database by a
-    different path:
-
-    * a **TermFamily** through its schema;
-    * a **Term** through the tables that represent it;
-    * a **ColumnAttribute** through its ``table_id``;
-    * a **SqlAttribute** and a **CustomAnalysis** through the tables their SQL
-      references.
-
-    Each is deleted only when **every** table it touches belongs to this
-    database — the same all-or-nothing shape the zone reads use, and for the
-    same reason inverted: a Term shared with another database is that other
-    database's data too, and a reset of this one must not take it.
-
-    ``PqlAnalysis``, ``TextAttribute`` and ``Analysis`` are absent here on
-    purpose: nothing connects them to a database, so there is no scope that
-    would select them.
-
-    Every id is read before anything is deleted: deleting a Term deletes the
-    ``table__term`` rows that scoped it.
+    Each reaches a database by its own path: a TermFamily through its Schema,
+    a Term through the tables that represent it, a ColumnAttribute through its
+    ``table_id``, a SqlAttribute and a CustomAnalysis through the tables their
+    statements read. A Term, a SqlAttribute and a CustomAnalysis belong to it
+    only when every table they reach is this database's: one another database
+    reaches is that database's too.
     """
     tables = _table_ids(database_name)
-
-    def only_ours(owner_column: ColumnElement, table_column: ColumnElement) -> Select:
-        """Owners whose links all land inside this database, and at least one does."""
-        # Not correlated: the subquery reads the same link table as the query
-        # around it, and asks about every row of it, not the current one.
-        outside = (
-            select(owner_column).where(table_column.notin_(tables)).correlate(None)
-        )
-        return (
-            select(owner_column.label("id"))
-            .where(table_column.in_(tables), owner_column.notin_(outside))
-            .distinct()
-        )
-
-    doomed: list[tuple[Table, list[str]]] = [
-        # TermFamily: scoped by schema. Deleting its Terms only cascades the
-        # links, which would leave the families standing empty.
+    ours = set(tables)
+    doomed = [
         (
-            s.term_family,
+            TERM_FAMILY,
             _ids(
-                select(s.term_family.c.id).where(
-                    s.term_family.c.schema_id.in_(
-                        select(s.catalog_schema.c.id)
-                        .join(
-                            s.catalog_database,
-                            s.catalog_database.c.id == s.catalog_schema.c.database_id,
-                        )
-                        .where(s.catalog_database.c.name == database_name)
-                    )
-                )
+                "MATCH (d:Database {name: $name})\n"
+                "MATCH (d)-[:CONTAINS]->(s:Schema)\n"
+                "MATCH (s)-[:CONTAINS]->(f:TermFamily)\n"
+                "RETURN f.id AS id",
+                name=database_name,
             ),
         ),
-        (s.term, _ids(only_ours(s.table__term.c.term_id, s.table__term.c.table_id))),
         (
-            s.column_attribute,
-            _ids(
-                select(s.column_attribute.c.id).where(
-                    s.column_attribute.c.table_id.in_(tables)
-                )
+            TERM,
+            _only_ours(
+                (
+                    row["id"]
+                    for row in cypher.read_rows(
+                        "UNWIND $rows AS id\n"
+                        "MATCH (t:Table) WHERE t.id = id\n"
+                        "MATCH (t)-[:REPRESENTS]->(m:Term)\n"
+                        "RETURN DISTINCT m.id AS id",
+                        tables,
+                    )
+                ),
+                "UNWIND $rows AS id\n"
+                "MATCH (m:Term) WHERE m.id = id\n"
+                "MATCH (t:Table)-[:REPRESENTS]->(m)\n"
+                "RETURN m.id AS owner, t.id AS table",
+                ours,
             ),
+        ),
+        (
+            COLUMN_ATTRIBUTE,
+            [
+                row["id"]
+                for row in cypher.read_rows(
+                    "UNWIND $rows AS id\n"
+                    "MATCH (a:ColumnAttribute) WHERE a.table_id = id\n"
+                    "RETURN a.id AS id",
+                    tables,
+                )
+            ],
         ),
     ]
-    for owner_table, link_table, owner_column in (
-        (s.sql_attribute, s.sql_attribute__sql, s.sql_attribute__sql.c.attribute_id),
-        (
-            s.custom_analysis,
-            s.custom_analysis__sql,
-            s.custom_analysis__sql.c.analysis_id,
-        ),
-    ):
+    for label in (SQL_ATTRIBUTE, CUSTOM_ANALYSIS):
+        owners = (
+            row["id"]
+            for row in cypher.read_rows(
+                "UNWIND $rows AS id\n"
+                "MATCH (t:Table) WHERE t.id = id\n"
+                "MATCH (q:Sql)-[:SQL]->(t)\n"
+                f"MATCH (o:{label})-[:HAS_SQL]->(q)\n"
+                "RETURN DISTINCT o.id AS id",
+                tables,
+            )
+        )
         touched = (
-            select(owner_column, s.sql_query__table.c.table_id)
-            .select_from(
-                link_table.join(
-                    s.sql_query__table,
-                    s.sql_query__table.c.sql_query_id == link_table.c.sql_query_id,
-                )
-            )
-            .subquery("touched")
+            "UNWIND $rows AS id\n"
+            f"MATCH (o:{label}) WHERE o.id = id\n"
+            "MATCH (o)-[:HAS_SQL]->(q:Sql)\n"
+            "MATCH (q)-[:SQL]->(t:Table)\n"
+            "RETURN o.id AS owner, t.id AS table"
         )
-        doomed.append(
-            (
-                owner_table,
-                _ids(only_ours(touched.c[owner_column.name], touched.c.table_id)),
-            )
-        )
-    return sum(_delete_ids(table, ids) for table, ids in doomed)
+        doomed.append((label, _only_ours(owners, touched, ours)))
+    return doomed
 
 
-def _delete_all_semantic() -> int:
-    """Delete every semantic row, in every database.
+def delete_semantic_graph(database_name: str | None = None) -> int:
+    """Delete the semantic nodes of one database, or of every database, and
+    return how many went. The catalog stays, and so do the Sql nodes: a
+    statement is the query history's too.
 
-    Unscoped, so ``PqlAnalysis``, ``TextAttribute`` and ``Analysis`` *are*
-    included — nothing has to connect them to a database for this to reach
-    them.
+    Scoped, it deletes the database's TermFamilies, ColumnAttributes, and the
+    Terms, SqlAttributes and CustomAnalyses only it reaches (see
+    :func:`_scoped_semantic_ids`); every id is read before anything is
+    deleted, since deleting a Term takes the ``REPRESENTS`` that scoped it.
+    Unscoped, it deletes every node of those labels and every PqlAnalysis.
+    SqlAttributes and CustomAnalyses go with
+    :func:`~auto_ontology.store.cypher.delete_nodes`, which keeps their Sql,
+    not ``delete_custom_analysis_node``, which deletes it.
+
+    Run outside ``graph_transaction()``: see the module.
     """
-    return sum(
-        _delete_tree(table, true())
-        for table in (
-            s.term_family,
-            s.term,
-            s.column_attribute,
-            s.sql_attribute,
-            s.text_attribute,
-            s.analysis,
-            s.pql_analysis,
-            s.custom_analysis,
-        )
-    )
-
-
-def delete_semantic_layer(database_name: str | None = None) -> int:
-    """Delete semantic rows and their embeddings. Catalog rows survive.
-
-    Custom analyses, SQL and predictive alike, are part of what goes: they are
-    user-authored, so nothing recompiles them afterwards.
-
-    Returns the number of **vector rows** deleted, not database rows — the
-    caller reports it as "embeddings removed". The row count is logged.
-    """
-    _delete_semantic_rows(database_name)
-    return _delete_semantic_vectors(database_name)
-
-
-def _delete_semantic_rows(database_name: str | None) -> int:
-    """Semantic rows only, no embeddings."""
     if database_name is None:
-        deleted = _delete_all_semantic()
+        doomed = [
+            (label, _ids(f"MATCH (n:{label}) RETURN n.id AS id"))
+            for label in _SEMANTIC_LABELS
+        ]
     else:
-        deleted = _delete_scoped_semantic(database_name)
+        doomed = _scoped_semantic_ids(database_name)
+    deleted = sum(cypher.delete_nodes(label, ids) for label, ids in doomed)
     logger.info(
-        "delete_semantic_layer: removed %d semantic rows for database %s",
+        "delete_semantic_layer: removed %d semantic nodes for database %s",
         deleted,
         database_name or "<all>",
     )
     return deleted
 
 
-def _delete_semantic_vectors(database_name: str | None) -> int:
-    """The embeddings, after the rows.
-
-    The vector store sits outside the DAL's transactions. A vector whose row is
-    gone is dead weight the next embed pass overwrites, whereas a row whose
-    vector is gone is a hit retrieval can no longer explain, so the rows go
-    first.
-    """
+def delete_semantic_vectors(database_name: str | None = None) -> int:
+    """Delete the semantic layer's embeddings of one database, or of all, and
+    return how many vector rows went. Call it after the graph delete has been
+    published (see the module)."""
     semantic_vdb = get_semantic_vdb()
     if database_name is None:
-        semantic_deleted = semantic_vdb.delete_all()
+        deleted = semantic_vdb.delete_all()
     else:
-        semantic_deleted = len(semantic_vdb.delete_by_database(database_name))
-
+        deleted = len(semantic_vdb.delete_by_database(database_name))
     logger.info(
         "delete_semantic_layer: removed %d semantic vector rows for database %s",
-        semantic_deleted,
+        deleted,
         database_name or "<all>",
     )
-    return semantic_deleted
+    return deleted
+
+
+def delete_semantic_layer(database_name: str | None = None) -> int:
+    """Delete semantic nodes and their embeddings. The catalog survives.
+
+    Custom analyses, SQL and predictive alike, are part of what goes: they are
+    user-authored, so nothing recompiles them afterwards.
+
+    Returns the number of **vector rows** deleted, not nodes: the caller
+    reports it as "embeddings removed". The node count is logged. Runs
+    :func:`delete_semantic_graph` and then :func:`delete_semantic_vectors`
+    with no publish between; a job that publishes calls the two itself.
+    """
+    delete_semantic_graph(database_name)
+    return delete_semantic_vectors(database_name)
 
 
 def _delete_orphaned_statements(candidate_ids: list[str] | None = None) -> int:
-    """Delete ``sql_query`` rows nothing references any more.
+    """Delete the Sql nodes nothing references any more, and return how many.
 
-    "Orphan" is defined as having no link left in *any* of the four tables that
-    point at a statement, not just the two the catalog deletes emptied. A
-    statement can also be owned by a SqlAttribute or a CustomAnalysis, and those
-    survive a data-layer reset — deleting on the catalog links alone would take
-    the semantic tier's statements with it.
-
-    *candidate_ids* narrows the sweep to statements the caller just unlinked.
-    Without it this is a **global** delete of every unreferenced statement, and
-    a statement is unreferenced for a moment during any ingest: ``add_query``
-    inserts the ``sql_query`` row before its links, so a scoped reset running
-    concurrently with an ingest of a *different* database would delete that
-    in-flight row and the ingest would fail on a vanished foreign key. Scoped,
-    the sweep can only touch rows the reset itself orphaned.
-
-    ``None`` keeps the global behaviour, which is what a whole-store reset
-    wants — there is no other database left to race with.
+    An orphan reads no Table or Column (``SQL``) and no SqlAttribute or
+    CustomAnalysis has it (``HAS_SQL``): the semantic tier's statements
+    survive a catalog reset. *candidate_ids* narrows the sweep to the
+    statements a scoped reset unlinked; ``None`` sweeps every statement, which
+    is what a whole-store reset wants. One writer holds the store, so no
+    ingest links a statement between the read and the delete.
     """
-    referenced = union(
-        select(s.sql_query__table.c.sql_query_id),
-        select(s.sql_query__column.c.sql_query_id),
-        select(s.sql_attribute__sql.c.sql_query_id),
-        select(s.custom_analysis__sql.c.sql_query_id),
+    orphan = (
+        "NOT EXISTS { MATCH (q)-[:SQL]->() }\n"
+        "AND NOT EXISTS { MATCH (:SqlAttribute)-[:HAS_SQL]->(q) }\n"
+        "AND NOT EXISTS { MATCH (:CustomAnalysis)-[:HAS_SQL]->(q) }\n"
     )
-    orphaned = s.sql_query.c.id.not_in(referenced)
     if candidate_ids is None:
-        removed = _delete_tree(s.sql_query, orphaned)
+        ids = _ids(f"MATCH (q:Sql) WHERE {orphan}RETURN q.id AS id")
     else:
-        removed = sum(
-            _delete_tree(s.sql_query, orphaned & s.sql_query.c.id.in_(batch))
-            for batch in chunks(candidate_ids, _BATCH)
-        )
+        ids = [
+            row["id"]
+            for row in cypher.read_rows(
+                "UNWIND $rows AS id\n"
+                "MATCH (q:Sql) WHERE q.id = id\n"
+                f"WITH q WHERE {orphan}RETURN q.id AS id",
+                candidate_ids,
+            )
+        ]
+    removed = cypher.delete_nodes(SQL, ids)
     if removed:
-        logger.info("delete_data_layer: removed %d orphaned statement rows", removed)
+        logger.info("delete_data_layer: removed %d orphaned statements", removed)
     return removed
 
 
-def delete_data_layer(database_name: str | None = None) -> int:
-    """Delete a database's catalog rows and its embeddings.
+def delete_data_graph(database_name: str | None = None) -> int:
+    """Delete one database's catalog, or every database's, and the statements
+    it leaves unreferenced; return how many Database nodes went.
 
-    Returns the number of vector rows deleted. The embeddings follow the rows,
-    for the reason given on :func:`_delete_semantic_vectors`.
+    The Database takes its Schemas, Tables, Columns and TermFamilies, and
+    every relationship of them: keys, joins, the ``SQL`` links of statements,
+    ``REPRESENTS``, ``HAS_ATTRIBUTE``, ``SEMANTIC_FK``, ``MEMBER_OF``, tags
+    and zones. Terms and attributes stay, unlinked. A Sql node is owned by
+    nothing, so the statements the database's tables were read by are swept
+    afterwards, when nothing else references them: left behind, the next
+    ingest would merge into them and their counters would carry over.
+
+    Run outside ``graph_transaction()``: see the module.
     """
-    _delete_data_rows(database_name)
-    return _delete_data_vectors(database_name)
-
-
-def _delete_data_rows(database_name: str | None = None) -> int:
-    """Catalog rows and the statements they orphaned.
-
-    Schemas, tables, columns, foreign keys, joins, statement links, tags and
-    zone targets all go as the database's cascade children.
-
-    Statements are the exception and need the second delete below: ``sql_query``
-    has no foreign key into the catalog, so the cascade takes its *links* and
-    leaves the rows. Left behind they are invisible but not harmless — dedup
-    matches on ``sql_hash``, so the next ingest merges into the old row and
-    ``total_counter`` accumulates across resets.
-
-    Returns the number of ``catalog_database`` rows deleted.
-    """
-    # The statements this database's tables reference, captured *before* the
-    # catalog deletes remove those links — afterwards there is no way back.
-    candidates: list[str] | None = None
-    if database_name is not None:
+    if database_name is None:
+        candidates = None
+        databases = _ids("MATCH (d:Database) RETURN d.id AS id")
+    else:
+        # Read before the delete takes the links that name them.
         candidates = [
-            row["sql_query_id"]
-            for row in store().query_read(
-                select(s.sql_query__table.c.sql_query_id)
-                .where(s.sql_query__table.c.table_id.in_(_table_ids(database_name)))
-                .distinct()
+            row["id"]
+            for row in cypher.read_rows(
+                "UNWIND $rows AS id\n"
+                "MATCH (t:Table) WHERE t.id = id\n"
+                "MATCH (q:Sql)-[:SQL]->(t)\n"
+                "RETURN DISTINCT q.id AS id",
+                _table_ids(database_name),
             )
         ]
-
-    where = (
-        true() if database_name is None else s.catalog_database.c.name == database_name
-    )
-    deleted = _delete_tree(s.catalog_database, where)
+        databases = _ids(
+            "MATCH (d:Database {name: $name}) RETURN d.id AS id", name=database_name
+        )
+    deleted = cypher.delete_nodes(DATABASE, databases)
     logger.info(
-        "delete_data_layer: removed %d database rows for database %s",
+        "delete_data_layer: removed %d databases for database %s",
         deleted,
         database_name or "<all>",
     )
@@ -410,16 +346,11 @@ def _delete_data_rows(database_name: str | None = None) -> int:
     return deleted
 
 
-def _delete_data_vectors(database_name: str | None) -> int:
-    """The embeddings, after the rows — see :func:`_delete_semantic_vectors`.
-
-    Covers every data-tier collection: the catalog's, the conversation turns',
-    and the conversation graph's nodes and paths. Their rows go with their
-    ``catalog_database`` row, but vectors are not foreign keys and nothing
-    removes them implicitly -- a collection left out here would keep answering
-    searches for rows that are gone.
-    """
-    data_deleted = 0
+def delete_data_vectors(database_name: str | None = None) -> int:
+    """Delete the data tier's embeddings of one database, or of all, and
+    return how many vector rows went: the catalog's collection and the three
+    conversation ones. Call it after the graph delete has been published."""
+    deleted = 0
     for vdb in (
         get_data_vdb(),
         get_conversation_vdb(),
@@ -427,41 +358,44 @@ def _delete_data_vectors(database_name: str | None) -> int:
         get_one_hop_path_vdb(),
     ):
         if database_name is None:
-            data_deleted += vdb.delete_all()
+            deleted += vdb.delete_all()
         else:
-            data_deleted += len(vdb.delete_by_database(database_name))
-
+            deleted += len(vdb.delete_by_database(database_name))
     logger.info(
         "delete_data_layer: removed %d data vector rows for database %s",
-        data_deleted,
+        deleted,
         database_name or "<all>",
     )
-    return data_deleted
+    return deleted
 
 
-def delete_all_data(database_name: str | None = None) -> ResetResult:
-    """Delete every trace of a database, both layers included.
+def delete_data_layer(database_name: str | None = None) -> int:
+    """Delete a database's catalog and its embeddings, and return the number
+    of vector rows deleted. Runs :func:`delete_data_graph` and then
+    :func:`delete_data_vectors` with no publish between."""
+    delete_data_graph(database_name)
+    return delete_data_vectors(database_name)
 
-    **Order matters**: the semantic rows are identified *through* the catalog —
-    a Term by the tables that represent it, a SqlAttribute by the tables its
-    SQL hits. Delete the catalog first and those links are already gone, so the
-    semantic pass would find nothing to scope and leave every Term behind. The
-    same order makes a re-run after an interruption finish the job: the
-    semantic rows are all gone before the first catalog row goes.
 
-    The semantic layer is user-authored, so nothing recompiles it; a reset that
-    stopped after the semantic pass has still lost it.
+def delete_all_graph(database_name: str | None = None) -> None:
+    """Delete every node of a database, both layers: the semantic layer
+    first, since it is scoped through the catalog's ``REPRESENTS`` and
+    ``SQL``, which the catalog delete takes. Run again after an interruption,
+    it finishes the job.
+
+    Run outside ``graph_transaction()``: see the module.
     """
-    _delete_semantic_rows(database_name)
-    _delete_data_rows(database_name)
+    delete_semantic_graph(database_name)
+    delete_data_graph(database_name)
 
-    semantic_rows = _delete_semantic_vectors(database_name)
-    data_rows = _delete_data_vectors(database_name)
 
+def delete_all_vectors(database_name: str | None = None) -> ResetResult:
+    """Delete every embedding of a database, both layers, and say how many
+    went. Call it after :func:`delete_all_graph` has been published."""
     result = ResetResult(
         database_name=database_name,
-        data_rows=data_rows,
-        semantic_rows=semantic_rows,
+        semantic_rows=delete_semantic_vectors(database_name),
+        data_rows=delete_data_vectors(database_name),
     )
     logger.info(
         "delete_all_data: removed %d vector rows for database %s "
@@ -472,3 +406,15 @@ def delete_all_data(database_name: str | None = None) -> ResetResult:
         result.semantic_rows,
     )
     return result
+
+
+def delete_all_data(database_name: str | None = None) -> ResetResult:
+    """Delete every trace of a database, both layers and their embeddings:
+    :func:`delete_all_graph`, then :func:`delete_all_vectors`, with no
+    publish between.
+
+    The semantic layer is user-authored, so nothing recompiles it; a reset
+    that stopped after the semantic pass has still lost it.
+    """
+    delete_all_graph(database_name)
+    return delete_all_vectors(database_name)

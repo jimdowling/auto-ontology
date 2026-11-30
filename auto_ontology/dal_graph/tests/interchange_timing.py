@@ -72,7 +72,7 @@ def _wal_bytes(job: Any) -> int:
 def _document(catalog: Catalog, seed: str) -> Any:
     """The export of the whole store under foreign ids, its analyses each
     reading one of their database's tables."""
-    from auto_ontology.dal_graph import model_interchange as mi
+    from auto_ontology.dal import model_interchange as mi
 
     document = mi.assemble_export_document(
         mi.fetch_export_rows([]),
@@ -100,7 +100,7 @@ def _document(catalog: Catalog, seed: str) -> Any:
 
 
 def _import(document: Any, *, one_transaction: bool) -> tuple[dict[str, Any], float]:
-    from auto_ontology.dal_graph import model_interchange as mi
+    from auto_ontology.dal import model_interchange as mi
     from auto_ontology.store.context import graph_transaction
 
     started = time.perf_counter()
@@ -131,7 +131,7 @@ def test_print_interchange_timings(
     catalog: tuple[Catalog, Catalog], tmp_path: Path
 ) -> None:
     from auto_ontology.dal import reset as sql_reset
-    from auto_ontology.dal_graph import reset
+    from auto_ontology.dal import reset
 
     built, extra = catalog
     catalog_timing._load_rondb(built)

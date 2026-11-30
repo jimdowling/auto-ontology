@@ -5,7 +5,14 @@
 """Term families: the reads detection needs, and the one write that stores them.
 
 Detection itself is in ``auto_ontology.semantic.term_families``; nothing here
-decides what a family is.
+decides what a family is. A family is a ``TermFamily`` node under its
+``Schema`` (``CONTAINS``), and a member Term has a ``MEMBER_OF`` relationship
+to it carrying its ``base_name``.
+
+``attribute_family_prefix`` of ``auto_ontology.dal.term_families`` returns a
+correlated SQL subquery and has no counterpart here: a statement that needs
+an attribute's family prefix reads :data:`ATTRIBUTE_FAMILY_PREFIXES` with the
+attribute and takes the smallest.
 """
 
 from __future__ import annotations
@@ -13,129 +20,129 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping
 from typing import Any
 
-from sqlalchemy import (
-    ColumnElement,
-    Select,
-    Table,
-    delete,
-    insert,
-    select,
-    union,
+import relate
+
+from auto_ontology.dal.types import new_id
+from auto_ontology.store import cypher, graph_schema
+from auto_ontology.store.context import graph_transaction
+
+#: Cypher for the prefixes of the families the Term of a bound
+#: ColumnAttribute ``a`` belongs to; SQL took the smallest.
+ATTRIBUTE_FAMILY_PREFIXES = (
+    "[(a)-[:PROPERTY_OF]->(:Term)-[:MEMBER_OF]->(f:TermFamily) | f.prefix]"
 )
 
-from auto_ontology.dal import schema as s
-from auto_ontology.dal.ops import chunks, insert_returning
-from auto_ontology.dal.session import store, write_transaction
+_FAMILY = graph_schema.node(graph_schema.TERM_FAMILY)
 
-
-def _database_schema_ids(database_name: str) -> Select:
-    """The schemas of one database, as a subquery."""
-    return (
-        select(s.catalog_schema.c.id)
-        .join(
-            s.catalog_database,
-            s.catalog_database.c.id == s.catalog_schema.c.database_id,
-        )
-        .where(s.catalog_database.c.name == database_name)
-    )
-
-
-def attribute_family_prefix(attribute_id: ColumnElement) -> ColumnElement:
-    """The prefix of the family the attribute's Term belongs to, or ``NULL``."""
-    return (
-        select(s.term_family.c.prefix)
-        .select_from(
-            s.column_attribute__term.join(
-                s.term__term_family,
-                s.term__term_family.c.term_id == s.column_attribute__term.c.term_id,
-            ).join(s.term_family, s.term_family.c.id == s.term__term_family.c.family_id)
-        )
-        .where(s.column_attribute__term.c.attribute_id == attribute_id)
-        .order_by(s.term_family.c.prefix)
-        .limit(1)
-        .scalar_subquery()
-    )
+#: The tables ``x`` of the database ``$database_name``, with ``d`` and ``s``.
+_DATABASE_TABLES = (
+    "MATCH (d:Database {name: $database_name})\n"
+    "MATCH (d)-[:CONTAINS]->(s:Schema)\n"
+    "MATCH (s)-[:CONTAINS]->(x:Table)\n"
+)
 
 
 def fetch_family_candidates(database_name: str) -> list[dict[str, Any]]:
     """One row per (table, Term) of *database_name*, with the table's columns.
 
     Rows carry ``table_id``, ``schema_id``, ``table_name``, ``term_id`` and
-    ``columns`` — the column names in ordinal order. A table without a Term is
-    absent: a family links Terms, so such a table could never be a member.
+    ``columns``, the column names in ordinal order, a column without a
+    position last, ties by id. By table name, then Term id, then table id. A
+    table without a Term is absent: a family links Terms.
     """
-    statement = (
-        select(
-            s.catalog_table.c.id.label("table_id"),
-            s.catalog_table.c.schema_id,
-            s.catalog_table.c.name.label("table_name"),
-            s.table__term.c.term_id,
-        )
-        .join(s.table__term, s.table__term.c.table_id == s.catalog_table.c.id)
-        .where(s.catalog_table.c.schema_id.in_(_database_schema_ids(database_name)))
-        .order_by(s.catalog_table.c.name, s.table__term.c.term_id)
+    rows = cypher.read(
+        f"{_DATABASE_TABLES}"
+        "MATCH (x)-[:REPRESENTS]->(t:Term)\n"
+        "RETURN x.id AS table_id, x.schema_id AS schema_id,\n"
+        "  x.name AS table_name, t.id AS term_id\n"
+        "ORDER BY table_name, term_id, table_id",
+        database_name=database_name,
     )
-    rows = [dict(row) for row in store().query_read(statement)]
-    # MySQL has no ordered array aggregate, so the columns are a second read.
-    columns: dict[str, list[str]] = {}
-    for batch in chunks(sorted({row["table_id"] for row in rows})):
-        for column in store().query_read(
-            select(s.catalog_column.c.table_id, s.catalog_column.c.name)
-            .where(s.catalog_column.c.table_id.in_(batch))
-            .order_by(
-                s.catalog_column.c.table_id,
-                s.catalog_column.c.ordinal_position.is_(None),
-                s.catalog_column.c.ordinal_position,
-            )
-        ):
-            columns.setdefault(column["table_id"], []).append(column["name"])
+    columns: dict[str, list[tuple[bool, int, str, str]]] = {}
+    for column in cypher.read_rows(
+        "UNWIND $rows AS table_id\n"
+        "MATCH (x:Table {id: table_id})\n"
+        "MATCH (x)-[:CONTAINS]->(c:Column)\n"
+        "RETURN table_id, c.name AS name, c.ordinal_position AS position,\n"
+        "  c.id AS id",
+        sorted({row["table_id"] for row in rows}),
+    ):
+        position = column["position"]
+        columns.setdefault(column["table_id"], []).append(
+            (position is None, position or 0, column["id"], column["name"])
+        )
     for row in rows:
-        row["columns"] = columns.get(row["table_id"], [])
+        row["columns"] = [
+            entry[3] for entry in sorted(columns.get(row["table_id"], []))
+        ]
     return rows
+
+
+def _owned_statements(sql_ids: Iterable[str]) -> set[str]:
+    """The statements among *sql_ids* a SqlAttribute or a CustomAnalysis has."""
+    return {
+        row["id"]
+        for row in cypher.read_rows(
+            "UNWIND $rows AS sql_id\n"
+            "MATCH (q:Sql {id: sql_id})\n"
+            "WHERE EXISTS { MATCH (o)-[:HAS_SQL]->(q)"
+            " WHERE o:SqlAttribute OR o:CustomAnalysis }\n"
+            "RETURN q.id AS id",
+            sorted(set(sql_ids)),
+        )
+    }
 
 
 def fetch_family_edges(database_name: str) -> list[dict[str, Any]]:
     """Data edges between the tables of *database_name*, column to column.
 
-    Two sources, both data the customer brought rather than anything compiled:
-
-    * declared foreign keys (``origin="fk"``);
-    * joins observed in ingested SQL (``origin="sql"``). A join counts only when
-      at least one statement it was seen in is not owned by a SqlAttribute or
-      a CustomAnalysis — the same exclusion ``fetch_terms_with_sqls`` applies,
-      so SQL this app generated never vouches for a join.
+    Declared foreign keys (``origin="fk"``), and joins observed in ingested
+    SQL (``origin="sql"``): a join counts when at least one statement it was
+    seen in is not one a SqlAttribute or a CustomAnalysis has, so SQL this app
+    generated never vouches for a join.
 
     Rows carry ``source_table_id``, ``source_column``, ``target_table_id``,
-    ``target_column`` and ``origin``. Both ends are in *database_name*.
+    ``target_column`` and ``origin``, each once, foreign keys first. Both ends
+    are in *database_name*.
     """
-    source = s.catalog_column.alias("source")
-    target = s.catalog_column.alias("target")
-    schemas = _database_schema_ids(database_name)
-
-    def edges(link: Table, *extra: ColumnElement) -> Select:
-        source_table = s.catalog_table.alias("source_table")
-        target_table = s.catalog_table.alias("target_table")
-        return (
-            select(
-                source.c.table_id.label("source_table_id"),
-                source.c.name.label("source_column"),
-                target.c.table_id.label("target_table_id"),
-                target.c.name.label("target_column"),
-                *extra,
-            )
-            .select_from(
-                link.join(source, source.c.id == link.c.source_column_id)
-                .join(target, target.c.id == link.c.target_column_id)
-                .join(source_table, source_table.c.id == source.c.table_id)
-                .join(target_table, target_table.c.id == target.c.table_id)
-            )
-            .where(
-                source_table.c.schema_id.in_(schemas),
-                target_table.c.schema_id.in_(schemas),
-            )
+    tables = {
+        row["id"]
+        for row in cypher.read(
+            f"{_DATABASE_TABLES}RETURN x.id AS id", database_name=database_name
         )
+    }
+    # The far end's table is kept by id here: one lookup per edge fewer.
+    ends = (
+        "RETURN x.id AS source_table_id, c.name AS source_column,\n"
+        "  o.table_id AS target_table_id, o.name AS target_column"
+    )
+    keys = [
+        row
+        for row in cypher.read(
+            f"{_DATABASE_TABLES}"
+            "MATCH (x)-[:CONTAINS]->(c:Column)\n"
+            "MATCH (c)-[:FOREIGN_KEY]->(o:Column)\n"
+            f"{ends}",
+            database_name=database_name,
+        )
+        if row["target_table_id"] in tables
+    ]
+    joins = [
+        row
+        for row in cypher.read(
+            f"{_DATABASE_TABLES}"
+            "MATCH (x)-[:CONTAINS]->(c:Column)\n"
+            "MATCH (c)-[j:JOIN]->(o:Column)\n"
+            f"{ends}, j.refs AS refs",
+            database_name=database_name,
+        )
+        if row["target_table_id"] in tables
+    ]
+    owned = _owned_statements(
+        ref.split("|", 1)[0] for row in joins for ref in row["refs"] or []
+    )
 
-    found: dict[tuple[str, str, str, str, str], dict[str, Any]] = {}
+    found: dict[tuple[str, ...], dict[str, Any]] = {}
 
     def keep(row: Mapping[str, Any], origin: str) -> None:
         edge = {
@@ -147,85 +154,100 @@ def fetch_family_edges(database_name: str) -> list[dict[str, Any]]:
         }
         found.setdefault(tuple(edge.values()), edge)
 
-    for row in store().query_read(edges(s.column__foreign_key)):
-        keep(row, "fk")
-
-    # `refs` is a JSON list on this store, read here rather than unnested in
-    # SQL: NDB reads an outer row's JSON_TABLE source unreliably in a WHERE.
-    owned = {
-        row["sql_query_id"]
-        for row in store().query_read(
-            union(
-                select(s.sql_attribute__sql.c.sql_query_id),
-                select(s.custom_analysis__sql.c.sql_query_id),
-            )
+    def by_ends(row: Mapping[str, Any]) -> tuple[str, ...]:
+        return (
+            row["source_table_id"],
+            row["source_column"],
+            row["target_table_id"],
+            row["target_column"],
         )
-    }
-    for row in store().query_read(edges(s.column__join, s.column__join.c.refs)):
+
+    for row in sorted(keys, key=by_ends):
+        keep(row, "fk")
+    for row in sorted(joins, key=by_ends):
         if any(ref.split("|", 1)[0] not in owned for ref in row["refs"] or []):
             keep(row, "sql")
     return list(found.values())
 
 
 def fetch_table_families(database_name: str) -> list[dict[str, Any]]:
-    """One row per family membership of a table of *database_name*.
-
-    Rows carry ``table_id``, ``family_id``, ``prefix`` and ``base_name``,
-    reached through the table's Terms. A table none of whose Terms is in a
-    family is absent.
-    """
-    statement = (
-        select(
-            s.table__term.c.table_id,
-            s.term__term_family.c.family_id,
-            s.term_family.c.prefix,
-            s.term__term_family.c.base_name,
-        )
-        .join(
-            s.term__term_family,
-            s.term__term_family.c.term_id == s.table__term.c.term_id,
-        )
-        .join(s.term_family, s.term_family.c.id == s.term__term_family.c.family_id)
-        .join(s.catalog_table, s.catalog_table.c.id == s.table__term.c.table_id)
-        .where(s.catalog_table.c.schema_id.in_(_database_schema_ids(database_name)))
-        .order_by(s.table__term.c.table_id, s.term__term_family.c.family_id)
+    """One row per family membership of a Term a table of *database_name*
+    represents: ``table_id``, ``family_id``, ``prefix`` and ``base_name``, by
+    table id, then family id. A table none of whose Terms is in a family is
+    absent."""
+    rows = cypher.read(
+        f"{_DATABASE_TABLES}"
+        "MATCH (x)-[:REPRESENTS]->(t:Term)\n"
+        "MATCH (t)-[m:MEMBER_OF]->(f:TermFamily)\n"
+        "RETURN x.id AS table_id, f.id AS family_id, f.prefix AS prefix,\n"
+        "  m.base_name AS base_name, t.id AS term_id\n"
+        "ORDER BY table_id, family_id, term_id",
+        database_name=database_name,
     )
-    return [dict(row) for row in store().query_read(statement)]
+    for row in rows:
+        del row["term_id"]
+    return rows
 
 
 def replace_term_families(
     database_name: str,
     families: Iterable[tuple[str, str, Mapping[str, str]]],
 ) -> int:
-    """Replace every family of *database_name* with *families*.
+    """Replace every family of *database_name* with *families*, and return
+    the number of Terms linked.
 
-    Each family is ``(schema_id, prefix, {term_id: base_name})``. The delete
-    and the inserts share one transaction, so a reader sees the old families or
-    the new ones, never a database with none. Returns the number of Terms
-    linked.
+    Each family is ``(schema_id, prefix, {term_id: base_name})``; one without
+    members is skipped. The delete and the writes are one transaction, so a
+    reader sees the old families or the new ones. Raises
+    ``relate.IntegrityError``, writing nothing, when a schema or a Term does
+    not exist, two families share a schema and a prefix, or a Term would be in
+    two families, as the SQL keys did.
     """
     linked = 0
-    with write_transaction():
-        store().query_write(
-            delete(s.term_family).where(
-                s.term_family.c.schema_id.in_(_database_schema_ids(database_name))
-            )
+    with graph_transaction():
+        stale = cypher.read(
+            "MATCH (d:Database {name: $database_name})\n"
+            "MATCH (d)-[:CONTAINS]->(s:Schema)\n"
+            "MATCH (s)-[:CONTAINS]->(f:TermFamily)\n"
+            "RETURN f.id AS id",
+            database_name=database_name,
         )
+        cypher.delete_nodes(graph_schema.TERM_FAMILY, [row["id"] for row in stale])
         for schema_id, prefix, members in families:
             if not members:
                 continue
-            family_id = insert_returning(
-                s.term_family,
-                {"schema_id": schema_id, "prefix": prefix},
-                [s.term_family.c.id],
-            )[0]["id"]
-            store().query_write(
-                insert(s.term__term_family).values(
-                    [
-                        {"term_id": term_id, "family_id": family_id, "base_name": base}
-                        for term_id, base in members.items()
-                    ]
-                )
+            created = cypher.write(
+                "MATCH (s:Schema {id: $schema_id})\n"
+                f"CREATE (f:{graph_schema.TERM_FAMILY}) SET f = $props SET f += $prov\n"
+                "CREATE (s)-[c:CONTAINS]->(f) SET c += $prov\n"
+                "RETURN f.id AS id",
+                schema_id=schema_id,
+                props=_FAMILY.created(
+                    {"id": new_id(), "schema_id": schema_id, "prefix": prefix}
+                ),
             )
-            linked += len(members)
+            if not created:
+                raise relate.IntegrityError(f"no schema {schema_id!r} for a family")
+            members_rows = [
+                {"term_id": term_id, "base_name": base}
+                for term_id, base in members.items()
+            ]
+            joined = cypher.write_rows(
+                "UNWIND $rows AS row\n"
+                "MATCH (t:Term {id: row.term_id})\n"
+                "MATCH (f:TermFamily {id: $family_id})\n"
+                "WITH t, f, row, COUNT { (t)-[:MEMBER_OF]->(:TermFamily) } AS held\n"
+                "CREATE (t)-[m:MEMBER_OF]->(f)\n"
+                "SET m.base_name = row.base_name SET m += $prov\n"
+                "RETURN t.id AS term_id, held",
+                members_rows,
+                family_id=created[0]["id"],
+            )
+            already = sorted(row["term_id"] for row in joined if row["held"])
+            if already or len(joined) != len(members_rows):
+                missing = sorted(set(members) - {row["term_id"] for row in joined})
+                raise relate.IntegrityError(
+                    f"terms in another family {already}, missing terms {missing}"
+                )
+            linked += len(members_rows)
     return linked

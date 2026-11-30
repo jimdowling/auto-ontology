@@ -46,7 +46,9 @@ def calls(monkeypatch: pytest.MonkeyPatch) -> list[object]:
     monkeypatch.setattr(
         compile_job,
         "propose_entity_columns",
-        lambda names: seen.append(("propose", list(names))),
+        lambda names: (
+            seen.append(("propose", list(names))) or compile_job.ProposalReport()
+        ),
     )
     monkeypatch.setattr(compile_job, "resolve_entities", lambda: seen.append("resolve"))
     monkeypatch.setattr(

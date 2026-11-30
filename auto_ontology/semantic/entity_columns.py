@@ -17,7 +17,8 @@ A column tagged ``PII`` is a candidate only while the ``entity_resolution_pii``
 switch is on, and its values are never in the prompt. A table is asked again
 only when its Terms, its candidate columns or that switch changed since it was
 last answered: the answer's fingerprint is kept in the ``configurations``
-table.
+table once the job's publication of the proposals is accepted
+(:func:`remember_answered`).
 """
 
 from __future__ import annotations
@@ -84,6 +85,9 @@ class ProposalReport:
     proposed: int = 0
     withdrawn: int = 0
     lines: list[str] = field(default_factory=list)
+    #: The fingerprint of each table answered, by its configuration key, for
+    #: :func:`remember_answered`.
+    answered: dict[str, str] = field(default_factory=dict)
 
 
 def _clip(text: Any, limit: int) -> str:
@@ -250,7 +254,7 @@ class Proposer:
         from auto_ontology.dal import entity_columns
         from auto_ontology.dal.datasources import fetch_columns_for_table
         from auto_ontology.dal.pii import pii_tagged_column_ids
-        from auto_ontology.dal.settings import get_configuration, set_configuration
+        from auto_ontology.dal.settings import get_configuration
 
         found = fetch_columns_for_table(table["table_id"]) or {}
         columns = found.get("columns") or []
@@ -281,7 +285,22 @@ class Proposer:
         report.withdrawn += entity_columns.withdraw_proposals(
             table["table_id"], [(column, term) for column, term, _ in picked]
         )
-        set_configuration(key, answered)
+        report.answered[key] = answered
+
+
+def remember_answered(report: ProposalReport) -> None:
+    """Keep the fingerprints of the tables ``report`` answered, so they are
+    not asked again until what they showed changes. Call it once the
+    publication holding the report's proposals is accepted: a publication
+    discarded after would leave the tables answered with no proposals.
+    Never raises; a table whose fingerprint is not kept is asked again."""
+    from auto_ontology.dal.settings import set_configuration
+
+    try:
+        for key, answered in report.answered.items():
+            set_configuration(key, answered)
+    except Exception:
+        logger.exception("Could not keep the entity column answers")
 
 
 def propose_entity_columns(

@@ -252,9 +252,14 @@ def test_sources_seeded_by_a_run_whose_publication_failed_are_seeded_again(
 
 
 @pytest.fixture
-def compiling(monkeypatch: pytest.MonkeyPatch) -> list[object]:
-    """The compile job's steps, writing markers; returns what they record."""
+def compiling(monkeypatch: pytest.MonkeyPatch, local_store: JobStore) -> list[object]:
+    """The compile job's steps, writing markers; returns what they record,
+    with the markers of the head when the entity column answers are kept."""
     seen: list[object] = []
+    answers = compile_job.ProposalReport(answered={"entity_columns_asked:t": "f"})
+
+    def remember(report: compile_job.ProposalReport) -> None:
+        seen.append(("answers kept", report.answered, generations(local_store)[-1]))
 
     def compiled(database_name: str, **_: object) -> int:
         mark(database_name)
@@ -286,7 +291,9 @@ def compiling(monkeypatch: pytest.MonkeyPatch) -> list[object]:
     monkeypatch.setattr(compile_job.embed, "reconcile_all", reconcile)
     monkeypatch.setattr(compile_job, "run_pii_propagation", lambda stage: None)
     monkeypatch.setattr(compile_job, "replay_rules", lambda stage: mark("rules"))
-    monkeypatch.setattr(compile_job, "propose_entity_columns", lambda names: None)
+    monkeypatch.setattr(compile_job, "propose_entity_columns", lambda names: answers)
+    monkeypatch.setattr(compile_job, "remember_answered", remember)
+    monkeypatch.setattr(reset, "remember_answered", remember)
     monkeypatch.setattr(
         compile_job, "publish_compiled", lambda names, suggester: mark("suggestions")
     )
@@ -306,12 +313,43 @@ def test_compile_publishes_each_database_and_records_the_accepted_generation(
         ["retail", "rules", "sales", "suggestions"],
     ]
     head = head_generation(local_store)
+    # Once the generation holding the proposals is accepted, not before.
+    assert (
+        "answers kept",
+        {"entity_columns_asked:t": "f"},
+        ["retail", "rules", "sales"],
+    ) in compiling
     assert compiling[-3:] == [
         ("progress", f"published as generation {head}"),
         ("finish", 7, "failed"),
         "resolve",
     ]
     assert started == []
+
+
+def test_entity_column_answers_are_not_kept_when_their_publication_fails(
+    local_store: JobStore,
+    started: list[object],
+    compiling: list[object],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    publish = runtime._Publishing.publish
+
+    def fails_at_the_proposals(self: runtime._Publishing, what: str) -> None:
+        if what == "the vectors, tagging and entity columns":
+            raise RuntimeError("the upload failed")
+        publish(self, what)
+
+    monkeypatch.setattr(runtime._Publishing, "publish", fails_at_the_proposals)
+
+    with pytest.raises(RuntimeError, match="the upload failed"):
+        compile_job.main([])
+
+    assert not [
+        step
+        for step in compiling
+        if isinstance(step, tuple) and step[0] == "answers kept"
+    ]
 
 
 # reset
@@ -390,6 +428,11 @@ def test_a_semantic_reset_publishes_once_after_the_compile(
     # sales linked to the Customer that retail recreated, before the one
     # publication.
     assert ("reconcile", ["new"]) in semantic_reset
+    assert semantic_reset[-3] == (
+        "answers kept",
+        {"entity_columns_asked:t": "f"},
+        ["Customer", "catalog", "rules", "sales"],
+    )
     assert semantic_reset[-1] == ("finish", 7, "succeeded")
     db = relate.connect(str(_head_checkpoint(local_store)), read_only=True)
     try:

@@ -17,6 +17,7 @@ from auto_ontology.semantic.entity_columns import (
     EntityColumnChoices,
     Proposer,
     propose_entity_columns,
+    remember_answered,
 )
 
 
@@ -107,12 +108,25 @@ def test_an_unchanged_table_is_not_asked_again(catalog) -> None:
     model = FakeModel({"company": catalog.term_name("Client")})
     proposer = Proposer(ask=model, model=lambda: "llm-x", allow_pii=lambda: False)
 
-    proposer.run([catalog.database("billing")])
+    remember_answered(proposer.run([catalog.database("billing")]))
     again = proposer.run([catalog.database("billing")])
     switched = Proposer(ask=model, model=lambda: "llm-x", allow_pii=lambda: True)
     switched.run([catalog.database("billing")])
 
     assert (again.tables_asked, again.tables_unchanged) == (0, 1)
+    assert len(model.prompts) == 2
+
+
+def test_a_table_whose_answer_was_not_kept_is_asked_again(catalog) -> None:
+    """An answer is kept only once its proposals are published: a run
+    whose publication was discarded asks the table again."""
+    model = FakeModel({"company": catalog.term_name("Client")})
+    proposer = Proposer(ask=model, model=lambda: "llm-x", allow_pii=lambda: False)
+
+    proposer.run([catalog.database("billing")])
+    again = proposer.run([catalog.database("billing")])
+
+    assert (again.tables_asked, again.tables_unchanged) == (1, 0)
     assert len(model.prompts) == 2
 
 
@@ -140,8 +154,10 @@ def test_a_column_no_longer_picked_is_withdrawn_and_a_decision_stays(catalog) ->
     ec.reject(catalog.columns["accounts.status"], customer, by="ada")
     model = FakeModel({"name": catalog.term_name("Customer")})
 
-    Proposer(ask=model, model=lambda: "m", allow_pii=lambda: False).run(
-        [catalog.database("crm")]
+    remember_answered(
+        Proposer(ask=model, model=lambda: "m", allow_pii=lambda: False).run(
+            [catalog.database("crm")]
+        )
     )
 
     assert _links(catalog, "accounts") == [

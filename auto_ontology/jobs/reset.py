@@ -31,6 +31,7 @@ from auto_ontology.dal import reset as dal_reset
 from auto_ontology.jobs import embed
 from auto_ontology.jobs.compile import compile_pass, finish_pass
 from auto_ontology.jobs.runtime import Run, pipeline
+from auto_ontology.semantic.entity_columns import remember_answered
 
 logger = logging.getLogger(__name__)
 
@@ -78,6 +79,7 @@ def reset_semantic(run: Run, database_name: str | None) -> bool:
     result = compile_pass(run, publish_each=False)
     if result.succeeded:
         run.publish("the semantic layer compiled again")
+        remember_answered(result.proposals)
     else:
         run.discard("the semantic reset")
         embed.reconcile_all()

@@ -57,7 +57,11 @@ from auto_ontology.jobs import embed
 from auto_ontology.jobs.resolve import run_after_compile as resolve_entities
 from auto_ontology.jobs.runtime import UNPUBLISHED, Run, pipeline
 from auto_ontology.semantic.compile import run_semantic_compilation
-from auto_ontology.semantic.entity_columns import propose_entity_columns
+from auto_ontology.semantic.entity_columns import (
+    ProposalReport,
+    propose_entity_columns,
+    remember_answered,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -73,6 +77,9 @@ class Pass:
     #: Whether every database compiled and its vectors were brought up to date.
     succeeded: bool
     compiled: list[str] = field(default_factory=list)
+    #: The entity columns the pass proposed, for :func:`remember_answered`
+    #: once they are published.
+    proposals: ProposalReport = field(default_factory=ProposalReport)
 
 
 def compile_pass(run: Run = UNPUBLISHED, *, publish_each: bool = True) -> Pass:
@@ -81,9 +88,10 @@ def compile_pass(run: Run = UNPUBLISHED, *, publish_each: bool = True) -> Pass:
     With ``publish_each``, ``run`` publishes each database that compiles,
     discards each one that fails, and publishes the stages after the
     databases. Without it the pass publishes nothing, for a caller that
-    publishes the whole pass or none of it; in a run that publishes, the pass
-    then stops at the first database that fails, since nothing it did after
-    could be published.
+    publishes the whole pass or none of it and then calls
+    :func:`remember_answered` with the pass's ``proposals``; in a run that
+    publishes, the pass then stops at the first database that fails, since
+    nothing it did after could be published.
 
     The caller records the outcome with :func:`finish_pass` after its last
     publication. When the pass raises, it has recorded the pass as failed.
@@ -124,9 +132,10 @@ def compile_pass(run: Run = UNPUBLISHED, *, publish_each: bool = True) -> Pass:
         run_pii_propagation("compile")
         replay_rules("compile")
         record_progress(result.run_id, "proposing entity columns")
-        propose_entity_columns(result.compiled)
+        result.proposals = propose_entity_columns(result.compiled)
         if publish_each:
             run.publish("the vectors, tagging and entity columns")
+            remember_answered(result.proposals)
     except BaseException:
         record_run_finish(result.run_id, RUN_FAILED)
         raise

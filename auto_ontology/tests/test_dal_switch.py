@@ -40,7 +40,7 @@ for counterpart in sorted({**_dal_switch.aliases(),
     }
 
 from auto_ontology.dal import settings
-from auto_ontology.dal import tags
+from auto_ontology.dal import search
 from unittest import mock
 
 with mock.patch("auto_ontology.dal.terms.fetch_term_synonyms") as patched:
@@ -52,7 +52,7 @@ print(json.dumps({
     "modules": found,
     "acronyms": settings.list_acronyms.__module__,
     "configuration": settings.get_configuration.__module__,
-    "sql_typed": hasattr(tags, "apply_labels_now_matched"),
+    "sql_typed": hasattr(search, "matching_id_selects"),
     "patch_reaches_graph": patch_reaches_graph,
 }))
 """

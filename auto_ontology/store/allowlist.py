@@ -6,11 +6,11 @@
 
 Every member of the project can read every file of the copy, an Observer
 included, so it holds only what the reader role reads through the app's
-routes: 13 labels, 83 properties and 9 relationship types, and no property of
+routes: 12 labels, 79 properties and 9 relationship types, and no property of
 a relationship. They are the 80 properties traced route by route in
-``HWORKS-3744_graph_schema.md`` section 4.6, and the three that suggested
-analyses added to ``CustomAnalysis`` since, which ``GET /api/custom-analyses``
-returns to a reader. Everything else the graph stores is withheld here by
+``HWORKS-3744_graph_schema.md`` section 4.6 less the four of Zone, which is
+withheld, and the three that suggested analyses added to ``CustomAnalysis``
+since, which ``GET /api/custom-analyses`` returns to a reader. Everything else the graph stores is withheld here by
 name, with the reason, so that a label, a property or a relationship type a
 group adds is neither copied nor left out silently: a test fails until it is
 listed in one or the other.
@@ -225,6 +225,10 @@ WITHHELD_RELATIONSHIPS: MappingProxyType[str, str] = MappingProxyType(
         "APPLIES": "which tags a rule applies needs tag:manage",
         "HAS_MEMBER": "no route reads groups",
         "MEMBER_OF": "term families are read only by compile",
+        "NAMES": (
+            "its state is a relationship property, which the copy does not "
+            "hold, so a rejected link would read as a certified one"
+        ),
         "ZONE_OF": (
             "a reader sees the zones that cover a table, not what each zone "
             "was granted on"

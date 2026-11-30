@@ -385,7 +385,10 @@ def value_anchors_section(value_anchors: list[dict[str, str]] | None) -> str:
         + (
             " A line naming an entity lists every spelling that column uses for "
             "that one entity: filter on all of them, never on one alone, or the "
-            "rows under its other spellings are missed."
+            "rows under its other spellings are missed. An entity has rows only "
+            "in the columns listed for it: in a table with no line for it, it "
+            "has none, so answer that, and never put the spelling of another "
+            "entity, however alike, in its place."
             if spellings
             else ""
         )

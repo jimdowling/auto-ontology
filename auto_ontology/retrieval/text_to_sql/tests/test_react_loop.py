@@ -395,6 +395,7 @@ def test_the_spellings_of_one_entity_are_listed_together_per_column() -> None:
         "how this column spells"
     ) in section
     assert "filter on all of them, never on one alone" in section
+    assert "never put the spelling of another entity" in section
     assert "filter on all of them" not in prompts.value_anchors_section(_ANCHORS)
 
 

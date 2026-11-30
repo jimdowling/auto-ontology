@@ -546,25 +546,37 @@ def test_replace_drops_what_the_payload_omits_and_keeps_a_shared_term(
     assert _count("MATCH (t:Table) RETURN count(t) AS n") == 3, "the catalog stays"
 
 
-def test_replace_of_a_fresh_export_recreates_what_an_earlier_import_created(
+def test_replace_with_a_fresh_export_keeps_what_an_earlier_import_created(
     job: Writer,
 ) -> None:
-    """Inherited from the SQL import, not chosen: an export names a node by
-    its live id, and ``replace`` keeps a node whose ``imported_id``, or else
-    ``id``, the payload names. A node an earlier import created has an
-    ``imported_id`` the export does not carry, so it is deleted and created
-    again under a new id."""
+    """An export names a node by its live id, and the document an earlier
+    import came from by its ``imported_id``: ``replace`` keeps a node the
+    payload names either way. The SQL import kept only the ``imported_id``,
+    so it deleted what an earlier import created and created it again under a
+    new id (the write golden's ``import.replace``)."""
     mi.apply_import_model(_document(), replace=False)
-    before = _props("Term", name="doc Order")["id"]
+    before = {
+        label: _props(label, name=name)
+        for label, name in (
+            ("Term", "doc Order"),
+            ("ColumnAttribute", "doc order id"),
+            ("SqlAttribute", "doc orders count"),
+            ("CustomAnalysis", "doc analysis"),
+        )
+    }
 
     summary = mi.apply_import_model(_export(), replace=True)
 
-    after = _props("Term", name="doc Order")
-    assert after["id"] != before
-    assert after["imported_id"] == before
-    assert summary["created"]["terms"] == 1
-    assert summary["created"]["column_attributes"] == 1
-    assert summary["created"]["sql_attributes"] == 1
+    for label, props in before.items():
+        after = _props(label, name=props["name"])
+        assert (after["id"], after["imported_id"]) == (
+            props["id"],
+            props["imported_id"],
+        ), label
+    assert summary["created"] == {key: 0 for key in summary["created"]}
+
+    mi.apply_import_model(_document(), replace=True)
+    assert _props("Term", name="doc Order")["id"] == before["Term"]["id"]
 
 
 # ---------------------------------------------------------------------------

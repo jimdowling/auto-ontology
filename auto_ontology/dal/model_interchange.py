@@ -1145,17 +1145,16 @@ def _scoped_table_ids(live_db_ids: list[str]) -> list[str]:
 
 
 def _stale(rows: Iterable[Row], keep: Iterable[str]) -> list[str]:
-    """The ids of *rows* (``id``, ``imported_id``) whose payload identity,
-    ``imported_id`` or else ``id``, is not in *keep*: a node created by an
-    earlier import is named by its ``imported_id``, one that predates any
-    import by its own id."""
+    """The ids of *rows* (``id``, ``imported_id``) that *keep* names by
+    neither: a document an earlier import came from names a node by its
+    ``imported_id``, and an export, which a replacing import is often given,
+    by its live ``id``."""
     kept = set(keep)
     return sorted(
         {
             row["id"]
             for row in rows
-            if (row["imported_id"] if row["imported_id"] is not None else row["id"])
-            not in kept
+            if row["id"] not in kept and row["imported_id"] not in kept
         }
     )
 

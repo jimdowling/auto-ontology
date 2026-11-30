@@ -58,6 +58,31 @@ def test_a_missing_checkpoint_is_reported_as_missing(tmp_path: Path) -> None:
     assert not (tmp_path / "target").exists()
 
 
+def test_an_id_names_an_entry_of_the_root_and_nothing_else(
+    closed_store: Path, tmp_path: Path
+) -> None:
+    root = tmp_path / "home" / "system" / "relate" / "graph"
+    files = LocalFileStore(root)
+    files.upload(closed_store, "c1")
+    elsewhere = tmp_path / "home" / "elsewhere"
+    shutil.copytree(closed_store, elsewhere / "checkpoint-x")
+    (root / "checkpoint-linked").symlink_to(elsewhere / "checkpoint-x")
+    hopsfs = HopsworksFileStore(root, "Users/system/relate/graph", dataset_api=object())
+
+    for checkpoint_id in (
+        "x/../../../../elsewhere/checkpoint-x",
+        "c1/../../../../elsewhere/checkpoint-x",
+        "linked",
+    ):
+        for fetch in (files.fetch, hopsfs.fetch_independent):
+            with pytest.raises(CheckpointMissingError, match="not an entry"):
+                fetch(checkpoint_id, tmp_path / "target")
+        files.remove(checkpoint_id)
+    assert not (tmp_path / "target").exists()
+    assert _files(elsewhere / "checkpoint-x") == _files(closed_store)
+    files.fetch("c1", tmp_path / "target")
+
+
 def test_an_interrupted_upload_never_carries_a_checkpoint_name(
     closed_store: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

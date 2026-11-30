@@ -95,16 +95,28 @@ def copy_tree(source: Path, target: Path, *, skip_vanished: bool = False) -> Non
 
 
 class LocalFileStore:
-    """A store root that is a directory of this machine, or of a mount."""
+    """A store root that is a directory of this machine, or of a mount.
+
+    A checkpoint id names an entry of the root and nothing else: one whose
+    path, symbolic links resolved, is not an entry of the resolved root is
+    not there (:class:`CheckpointMissingError`), and :meth:`remove` leaves it
+    alone.
+    """
 
     def __init__(self, root: Path) -> None:
         self.root = root
 
+    def _entry(self, name: str) -> Path:
+        path = self.root / name
+        if path.resolve().parent != self.root.resolve():
+            raise CheckpointMissingError(f"{name!r} is not an entry of {self.root}")
+        return path
+
     def _checkpoint(self, checkpoint_id: str) -> Path:
-        return self.root / f"{CHECKPOINT_PREFIX}{checkpoint_id}"
+        return self._entry(f"{CHECKPOINT_PREFIX}{checkpoint_id}")
 
     def _incoming(self, checkpoint_id: str) -> Path:
-        return self.root / f"{UPLOAD_PREFIX}{checkpoint_id}"
+        return self._entry(f"{UPLOAD_PREFIX}{checkpoint_id}")
 
     def upload(self, source: Path, checkpoint_id: str) -> None:
         self.root.mkdir(parents=True, exist_ok=True)
@@ -125,8 +137,11 @@ class LocalFileStore:
         self.fetch(checkpoint_id, target)
 
     def remove(self, checkpoint_id: str) -> None:
-        shutil.rmtree(self._incoming(checkpoint_id), ignore_errors=True)
-        shutil.rmtree(self._checkpoint(checkpoint_id), ignore_errors=True)
+        for entry in (self._incoming, self._checkpoint):
+            try:
+                shutil.rmtree(entry(checkpoint_id), ignore_errors=True)
+            except CheckpointMissingError:
+                continue
 
     def checkpoint_ids(self) -> list[str]:
         if not self.root.is_dir():
@@ -173,7 +188,7 @@ class HopsworksFileStore:
         self, checkpoint_id: str, target: Path, expected: Collection[str] = ()
     ) -> None:
         api = self._dataset_api()
-        remote = f"{self._dataset_root}/{CHECKPOINT_PREFIX}{checkpoint_id}"
+        remote = f"{self._dataset_root}/{self._mount._checkpoint(checkpoint_id).name}"
         if not api.exists(remote):
             raise CheckpointMissingError(f"the dataset API finds no {remote}")
         target.mkdir(parents=True)

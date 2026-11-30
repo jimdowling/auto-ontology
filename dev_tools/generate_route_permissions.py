@@ -32,6 +32,8 @@ EXTRA: dict[str, list[str]] = {
     "POST /api/semantic-compilation/trigger": ["semanticCompilation:manage"],
     "GET /api/sql-attributes": ["catalog:read"],
     "GET /api/graph": ["catalog:read"],
+    "GET /api/graph/history": ["checkpoint:read"],
+    "POST /api/graph/restore": ["checkpoint:restore"],
     "GET /api/custom-analyses/suggestions": ["chat:use"],
     "POST /api/custom-analyses/{}/run": ["chat:use"],
     "POST /api/custom-analyses/{}/certify": ["analysis:manage"],

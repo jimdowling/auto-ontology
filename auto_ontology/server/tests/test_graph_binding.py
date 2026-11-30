@@ -99,6 +99,10 @@ EXCEPTIONS: dict[str, str] = {
     "GET /api/graph": (
         "reads the generation the graph service serves, and the history's head"
     ),
+    "GET /api/graph/history": "reads the history and lists the graph store's root",
+    "POST /api/graph/restore": (
+        "publishes a checkpoint under the lease, which it takes itself as a job does"
+    ),
 }
 
 

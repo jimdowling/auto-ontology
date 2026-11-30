@@ -233,7 +233,7 @@ def test_sources_seeded_by_a_run_whose_publication_failed_are_seeded_again(
 
     with pytest.raises(OSError, match="unreachable"):
         ingest.main([])
-    assert settings.get_configuration(sources.SOURCES_SEEDED) is None
+    assert head_generation(local_store) == 1
 
     assert ingest.main([]) == 0
 
@@ -243,9 +243,61 @@ def test_sources_seeded_by_a_run_whose_publication_failed_are_seeded_again(
             "MATCH (d:Database) WHERE d.connection IS NOT NULL RETURN d.name AS name"
         )
         assert [row["name"] for row in found] == ["sales"]
+        seeded = db.execute("MATCH (o:Ontology) RETURN o.sources_seeded AS seeded")
+        assert [row["seeded"] for row in seeded] == [True]
     finally:
         db.close()
-    assert settings.get_configuration(sources.SOURCES_SEEDED) == "true"
+    assert settings.get_configuration(sources.SOURCES_SEEDED) is None
+
+
+def test_a_source_removed_after_its_seeding_was_accepted_is_not_seeded_again(
+    local_store: JobStore,
+    started: list[object],
+    unseeded: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from auto_ontology.connectors import sources
+    from auto_ontology.dal import reset as graph_reset
+    from auto_ontology.hopsworks import config
+    from auto_ontology.hopsworks.config import Source
+    from auto_ontology.infra import feature_flags
+    from auto_ontology.store.writer import Writer
+
+    yaml = SimpleNamespace(
+        sources=(Source(name="sales_mysql", schemas=(), table_regex=None),),
+        mount_tables=False,
+    )
+    monkeypatch.setattr(config, "load", lambda: yaml)
+    monkeypatch.setattr(feature_flags, "seed_from_config", lambda config: None)
+    monkeypatch.setattr(
+        sources.hopsworks, "connection_string", lambda source: source["data_source"]
+    )
+    monkeypatch.setattr(
+        sources,
+        "create_connector",
+        lambda name: SimpleNamespace(database_name="sales", close=lambda: None),
+    )
+    monkeypatch.setattr(ingest, "ingest_sources", lambda only, run: (0, 0))
+    monkeypatch.setattr(graph_reset, "delete_all_vectors", lambda name: None)
+    publish = Writer.publish
+    killed = [True]
+
+    def killed_once_accepted(writer: Writer, operation_id: str | None = None) -> Any:
+        head = publish(writer, operation_id)
+        if killed.pop() if killed else False:
+            raise OSError("the pod was killed")
+        return head
+
+    monkeypatch.setattr(Writer, "publish", killed_once_accepted)
+
+    with pytest.raises(OSError, match="killed"):
+        ingest.main([])
+    assert _databases(local_store) == {"sales": (True, False)}
+    _published(local_store, lambda: sources.remove_source("sales_mysql"))
+
+    assert ingest.main([]) == 0
+
+    assert _databases(local_store) == {}
 
 
 # compile
@@ -748,7 +800,14 @@ def test_a_job_ends_by_collecting_the_store_and_copying_it_for_the_project(
     assert [path.name for path in root.iterdir()] == [f"{CHECKPOINT_PREFIX}{head.id}"]
     copy = project_copy.latest(local_store.project_copies)
     assert copy is not None
-    assert copy.name == f"{CHECKPOINT_PREFIX}{project_copy.copy_name(head)}"
+    assert copy.name == f"{CHECKPOINT_PREFIX}{_copy_name(head)}"
+
+
+def _copy_name(head: history.Head) -> str:
+    from auto_ontology.store import project_copy
+    from auto_ontology.store.allowlist import ALLOWLIST
+
+    return project_copy.copy_name(head, ALLOWLIST.version)
 
 
 def test_a_job_replaces_the_copy_an_earlier_system_of_the_slug_left(
@@ -758,7 +817,7 @@ def test_a_job_replaces_the_copy_an_earlier_system_of_the_slug_left(
 
     # The rebuilt system starts at generation 1, below what the earlier one
     # had reached.
-    foreign = local_store.project_copies / f"checkpoint-000000000042-{'f' * 32}"
+    foreign = local_store.project_copies / f"checkpoint-000000000042-v2-{'f' * 32}"
     foreign.mkdir(parents=True)
 
     seed("first")
@@ -766,8 +825,16 @@ def test_a_job_replaces_the_copy_an_earlier_system_of_the_slug_left(
     head = history.head(local_store.lineage.store)
     copy = project_copy.latest(local_store.project_copies)
     assert copy is not None
-    assert copy.name == f"{CHECKPOINT_PREFIX}{project_copy.copy_name(head)}"
+    assert copy.name == f"{CHECKPOINT_PREFIX}{_copy_name(head)}"
     assert not foreign.exists()
+
+    # Left after the copy of this system's head was built: the next job,
+    # which finds that copy, removes it.
+    foreign.mkdir()
+    with runtime.pipeline("ingest"):
+        pass
+
+    assert [path.name for path in local_store.project_copies.iterdir()] == [copy.name]
 
 
 def test_the_threads_of_a_compile_write_through_carry(

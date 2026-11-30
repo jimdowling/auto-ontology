@@ -35,6 +35,7 @@ import relate
 
 from auto_ontology.hopsworks import config, ontology_store
 from auto_ontology.store import history, manifest
+from auto_ontology.store.allowlist import POLICY_VERSION
 from auto_ontology.store.errors import CheckpointCorruptError
 from auto_ontology.store.files import CHECKPOINT_PREFIX
 from auto_ontology.store.graph_schema import GRAPH_MODEL
@@ -139,8 +140,10 @@ def project_copy(
 
     A job builds the copy of the head when it ends, and the app about 30 s
     after it serves a generation of its own, so the newest copy can be of a
-    generation before the head. Raises :class:`GraphNotPublishedError`
-    at generation 0 and when no accepted generation has a copy in ``root``,
+    generation before the head. Only a copy built under the allowlist this
+    build has (:data:`~auto_ontology.store.allowlist.POLICY_VERSION`) counts.
+    Raises :class:`GraphNotPublishedError` at generation 0 and when no
+    accepted generation has such a copy in ``root``,
     :class:`~auto_ontology.store.errors.HistoryMissingError` when the history
     names no head, a :class:`~auto_ontology.store.errors.CheckpointError`
     when the copy's manifest is missing or names another generation, and
@@ -150,14 +153,17 @@ def project_copy(
     latest = _head(store)
     root = project_copy_root() if root is None else root
     for head in _newest_first(store, latest):
-        path = _named(root, copy_name(head))
+        path = _named(root, copy_name(head, POLICY_VERSION))
         if not path.is_dir():
             continue
         document, _ = manifest.read(path)
-        if (document.parent_id, document.generation) != (head.id, head.generation):
+        found = (document.parent_id, document.generation, document.policy_version)
+        if found != (head.id, head.generation, POLICY_VERSION):
             raise CheckpointCorruptError(
                 f"{path} holds generation {document.generation} of "
-                f"{document.parent_id}, not {head.generation} of {head.id}"
+                f"{document.parent_id} under allowlist version "
+                f"{document.policy_version}, not {head.generation} of {head.id} "
+                f"under {POLICY_VERSION}"
             )
         manifest.check_known(document, GRAPH_MODEL)
         return Checkpoint(path, head, latest)

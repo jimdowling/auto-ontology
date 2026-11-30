@@ -170,7 +170,7 @@ def test_a_project_copy_of_a_real_store_holds_nothing_withheld(tmp_path: Path) -
     ]
 
 
-def test_a_project_copy_holds_the_certified_analyses_only(tmp_path: Path) -> None:
+def test_a_project_copy_holds_the_analyses_a_reader_is_listed(tmp_path: Path) -> None:
     db = relate.connect(str(tmp_path / "store"))
     try:
         graph_schema.initialise(db)
@@ -185,13 +185,27 @@ def test_a_project_copy_holds_the_certified_analyses_only(tmp_path: Path) -> Non
                 "state: $state, structured_query: '{}'})",
                 {"id": f"{origin}-{state}", "origin": origin, "state": state},
             )
+        db.execute(
+            "CREATE (:CustomAnalysis {id: 'with-sql', name: 'with-sql', "
+            "origin: 'person', state: 'certified'})"
+            "-[:HAS_SQL]->(:Sql {id: 'q', sql_full_query: 'SELECT 1', "
+            "sql_hash: 'h'})"
+        )
+        # Neither a statement nor a structured query: no list shows it.
+        db.execute(
+            "CREATE (:CustomAnalysis {id: 'empty', name: 'empty', "
+            "origin: 'person', state: 'certified'})"
+        )
     finally:
         db.close()
 
     project_copy.filtered(tmp_path / "store", tmp_path / "copy", ALLOWLIST)
 
     copied = _everything(tmp_path / "copy")
-    assert sorted(row["p"]["id"] for row in copied) == [
+    assert sorted(row["p"]["id"] for row in copied if "labels" in row) == [
         "person-certified",
+        "q",
         "suggested-certified",
+        "suggested-suggested",
+        "with-sql",
     ]

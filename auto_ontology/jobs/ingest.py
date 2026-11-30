@@ -19,10 +19,11 @@ source reaches chat without waiting for the nightly compile. The exit code is
 non-zero when any source failed.
 
 The job publishes the graph (:mod:`.runtime`) after the removals when it
-removed a database; after the seeding when it added a source, and records
-the store as seeded only once that publication is accepted; after each
-source that was ingested; and after the rules and the mounts. A source that fails is discarded, and the compile job starts only
-once the last publication was accepted.
+removed a database; after the seeding when it added a source, which records
+the store as seeded in the same generation; after each source that was
+ingested; and after the rules and the mounts. A source that fails is
+discarded, and the compile job starts only once the last publication was
+accepted.
 """
 
 from __future__ import annotations
@@ -100,7 +101,7 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--source", help="ingest only this data source")
     args = parser.parse_args(argv)
 
-    from auto_ontology.connectors.sources import mark_sources_seeded, seed_sources
+    from auto_ontology.connectors.sources import seed_sources
     from auto_ontology.hopsworks.config import load
     from auto_ontology.hopsworks.mounting import mount_sources
     from auto_ontology.infra.feature_flags import seed_from_config
@@ -118,7 +119,6 @@ def main(argv: list[str]) -> int:
         if seeded:
             logger.info("Added the sources from ontology.yaml: %s", ", ".join(seeded))
             run.publish("the sources of ontology.yaml")
-            mark_sources_seeded()
         succeeded, failed = ingest_sources(args.source, run)
         failed += len(rejected)
         if succeeded:

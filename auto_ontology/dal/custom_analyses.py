@@ -77,21 +77,35 @@ _HAS_SQL = "EXISTS { MATCH (ca)-[:HAS_SQL]->(:Sql) }"
 _STATEMENTS = "[(ca)-[:HAS_SQL]->(s:Sql) | [s.id, s.sql_full_query]]"
 
 
+def listed(variable: str) -> str:
+    """Cypher that holds for the CustomAnalysis bound to *variable* when a
+    list of analyses shows it to every role: it has a statement or a
+    structured query, and is not a rejected suggestion.
+
+    The project's copy holds the analyses it admits
+    (:data:`auto_ontology.store.allowlist.ALLOWLIST`), so the copy holds what
+    ``GET /api/custom-analyses`` returns to a reader: a change here bumps
+    :data:`~auto_ontology.store.allowlist.POLICY_VERSION`.
+    """
+    return (
+        f"(EXISTS {{ MATCH ({variable})-[:HAS_SQL]->(:Sql) }}"
+        f" OR {variable}.structured_query IS NOT NULL)"
+        f" AND {variable}.state <> '{ANALYSIS_STATE_REJECTED}'"
+    )
+
+
 def _matching(
     zone_ids: list[str] | None, search: str | None
 ) -> tuple[str, dict[str, Any]]:
     """The ``WHERE`` on ``ca`` of every read of the visible analysis set, and
-    its parameters: a statement or a structured query, not rejected, no table
-    outside *zone_ids*, a name containing *search* in any case.
+    its parameters: what :func:`listed` admits, no table outside *zone_ids*,
+    a name containing *search* in any case.
 
     One function, so :func:`list_custom_analyses` and
     :func:`count_custom_analyses` cannot disagree about what matches.
     """
-    conditions = [
-        f"({_HAS_SQL} OR ca.structured_query IS NOT NULL)",
-        "ca.state <> $rejected",
-    ]
-    parameters: dict[str, Any] = {"rejected": ANALYSIS_STATE_REJECTED}
+    conditions = [listed("ca")]
+    parameters: dict[str, Any] = {}
     resolved = resolve_accessible_catalog_ids(zone_ids)
     if resolved is not None:
         conditions.append(

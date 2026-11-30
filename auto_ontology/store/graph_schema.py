@@ -864,6 +864,29 @@ encode_names_proposer = _text(255)
 encode_names_reason = _text(500)
 # endregion
 
+# region sources
+# ---------------------------------------------------------------------------
+# Whether the store ever had a source, on the Ontology node: every write that
+# stores a source sets it (``connectors.sources.store_source``), so the
+# sources of ``ontology.yaml`` seed only a store that never had one. The step
+# records it for a store that has a source already.
+# ---------------------------------------------------------------------------
+
+SOURCES_SEEDED = "sources_seeded"
+
+_SOURCES_STEPS = (
+    Step(
+        "sources-1",
+        (
+            "MATCH (d:Database) WHERE d.connection IS NOT NULL\n"
+            "WITH count(d) AS sources WHERE sources > 0\n"
+            f"MATCH (o:Ontology {{id: '{ONTOLOGY_ID}'}})\n"
+            f"SET o.{SOURCES_SEEDED} = true",
+        ),
+    ),
+)
+# endregion
+
 # ---------------------------------------------------------------------------
 # All groups
 # ---------------------------------------------------------------------------
@@ -908,6 +931,7 @@ STEPS: tuple[Step, ...] = (
     *_TERMS_STEPS,
     *_ANALYSES_STEPS,
     *_INTERCHANGE_STEPS,
+    *_SOURCES_STEPS,
 )
 
 

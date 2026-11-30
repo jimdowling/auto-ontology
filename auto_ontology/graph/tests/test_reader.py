@@ -9,6 +9,7 @@ from __future__ import annotations
 import functools
 import json
 from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -96,13 +97,19 @@ def test_nothing_is_read_at_generation_zero(tmp_path: Path) -> None:
         store().query_write(checkpoint.delete().where(checkpoint.c.store == name))
 
 
-def _copy(graph: AppGraph, root: Path, copies: Path, scratch: Path) -> Path:
+def _copy(
+    graph: AppGraph,
+    root: Path,
+    copies: Path,
+    scratch: Path,
+    allowlist: project_copy.Allowlist = ALLOWLIST,
+) -> Path:
     head = history.head(graph.lineage.store)
     built = project_copy.publish(
         root / f"checkpoint-{head.id}",
         head,
         copies,
-        ALLOWLIST,
+        allowlist,
         system=graph.lineage.system,
         model=GRAPH_MODEL,
         accepted=project_copy.accepted_in(graph.lineage.store),
@@ -135,6 +142,18 @@ def test_a_member_reads_the_newest_project_copy_of_an_accepted_generation(
     assert found.head.generation == later.generation - 1
 
     assert _terms(reader.accepted(root, store=store).path) == ["Customer", "Order"]
+
+
+def test_a_copy_built_under_another_allowlist_is_not_read(
+    lineage: tuple[AppGraph, Path], tmp_path: Path
+) -> None:
+    app_graph, root = lineage
+    copies = tmp_path / "copies"
+    earlier = replace(ALLOWLIST, version=ALLOWLIST.version - 1)
+    _copy(app_graph, root, copies, tmp_path / "scratch", earlier)
+
+    with pytest.raises(reader.GraphNotPublishedError, match="no project copy"):
+        reader.project_copy(copies, store=app_graph.lineage.store)
 
 
 def test_a_member_opens_the_copy_that_replaced_the_one_it_found(

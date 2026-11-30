@@ -16,6 +16,8 @@ job recorded it in ``semantic_compilation_history``.
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import asyncio
 from collections.abc import Iterator
 
@@ -219,14 +221,30 @@ def test_a_stage_longer_than_its_column_is_cut_to_fit(
 
 @pytest.mark.parametrize(
     ("active", "expected"),
-    [(set(), False), ({"compile"}, True), ({"reset"}, True), ({"ingest"}, False)],
+    [
+        ({}, False),
+        ({"compile": "--config c.yaml"}, True),
+        ({"reset": "--config c.yaml --semantic --database sales"}, True),
+        ({"reset": "--config c.yaml --all --database sales"}, False),
+        ({"ingest": "--config c.yaml"}, False),
+    ],
 )
-def test_a_running_reset_counts_as_compilation_running(
-    monkeypatch: pytest.MonkeyPatch, active: set[str], expected: bool
+def test_a_running_semantic_reset_counts_as_compilation_running(
+    monkeypatch: pytest.MonkeyPatch, active: dict[str, str], expected: bool
 ) -> None:
     """A semantic reset rebuilds the layer with a compile pass, so the page
-    shows its progress as it does a compile job's."""
+    shows its progress as it does a compile job's; the reset that removes a
+    source compiles nothing."""
+    from auto_ontology.hopsworks import jobs
     from auto_ontology.server.ingestion import proxy
 
-    monkeypatch.setattr(proxy.jobs, "is_running", lambda step: step in active)
+    def job(step: str) -> SimpleNamespace:
+        execution = SimpleNamespace(
+            state="RUNNING", submission_time="2026-11-30", args=active.get(step)
+        )
+        return SimpleNamespace(
+            get_executions=lambda: [execution] if step in active else []
+        )
+
+    monkeypatch.setattr(jobs, "_job", job)
     assert proxy.is_semantic_compilation_running() is expected

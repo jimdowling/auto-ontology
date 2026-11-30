@@ -206,25 +206,29 @@ def _collect_garbage(store: JobStore, lease: Lease) -> None:
 
 
 def _copy_for_project(store: JobStore) -> None:
-    """Build the project's copy of the head, unless it has one (plan D16).
-    Never raises: the copy is derived, and the next job builds it."""
+    """Build the project's copy of the head, unless it has one (plan D16),
+    and remove the copies a reader must not take
+    (:func:`~auto_ontology.store.project_copy.reconcile`). Never raises: the
+    copy is derived, and the app or the next job builds it."""
     from auto_ontology.store import history, project_copy
     from auto_ontology.store.allowlist import ALLOWLIST
     from auto_ontology.store.checkout import checkout
 
     source = store.base / _COPY_SOURCE
     accepted = project_copy.accepted_in(store.lineage.store)
+    root = store.project_copies
     try:
         head = history.head(store.lineage.store)
         # Checked before the check-out, which downloads the whole head.
-        if project_copy.holds(store.project_copies, head, accepted):
+        if project_copy.holds(root, head, accepted, ALLOWLIST.version):
+            project_copy.reconcile(root, accepted, ALLOWLIST.version)
             return
         shutil.rmtree(source, ignore_errors=True)
         found = checkout(store.lineage, source)
         built = project_copy.publish(
             source,
             found.head,
-            store.project_copies,
+            root,
             ALLOWLIST,
             system=store.lineage.system,
             model=store.lineage.model,

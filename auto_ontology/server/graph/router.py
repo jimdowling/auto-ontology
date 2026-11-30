@@ -69,7 +69,8 @@ def get_graph(request: Request) -> dict[str, Any]:
     holds the served generation, which only the owner can read.
     ``project_copy`` is where every member reads the project's copy of the
     graph, which leaves out what an Observer may not see: the newest
-    ``checkpoint-<generation>-<id>`` directory there, built when a job ends.
+    ``checkpoint-<generation>-v<allowlist version>-<id>`` directory there,
+    built when a job ends and shortly after the app serves an edit.
     ``checkpoint_id``, ``published_at``, ``graph_model`` and the counts per
     label and relationship type come from the served checkpoint's
     publication manifest; the counts cover the labels and types of the

@@ -13,13 +13,16 @@ only what the allowlist names out of the accepted checkpoint, never by copying
 the checkpoint and deleting from it, so nothing the list does not name can be
 left behind in a file. Relationships carry no properties in it.
 
-A copy is ``<root>/checkpoint-<generation, 12 digits>-<id>/``, uploaded
-under ``.tmp-`` and a name of its builder's own, renamed into place when it is
-complete and never written again, and the copy before it is removed
-afterwards. Only complete copies of accepted generations ever carry such a
-name, so here, unlike in the store root, a reader may take the highest one
-from a listing, once the next copy built has removed what an earlier system
-of the same slug left.
+A copy is ``<root>/checkpoint-<generation, 12 digits>-v<version>-<id>/``,
+``<version>`` being the allowlist's (:attr:`Allowlist.version`). It is
+uploaded under ``.tmp-`` and a name of its builder's own, renamed into place
+when it is complete, and never written again. Every build, whether or not it
+had a copy to make, then removes what a reader must not take
+(:func:`reconcile`): the copies of a generation the lineage's history did not
+accept, which an earlier system of the same slug left, those built under
+another version of the allowlist, and those older than the newest copy that
+is neither. So here, unlike in the store root, a reader may take the highest
+one from a listing once a build has run after such a leftover appeared.
 """
 
 from __future__ import annotations
@@ -57,28 +60,32 @@ _IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
 _SOURCE_ID = "_copied_from"
 
 
+#: Cypher that holds for the node bound to the variable it is given.
+Condition = Callable[[str], str]
+
+
 @dataclass(frozen=True)
 class Allowlist:
     """What a copy may hold: the properties by label, the rows of a label
     where a reader sees only some, and the relationship types.
 
     A node is copied when it has a listed label, and every one of its listed
-    labels that ``where`` names admits it: each property ``where`` gives for
-    the label has the value given. It is copied with its listed labels and
-    the listed properties of those. A relationship is copied when its type is
+    labels that ``where`` names admits it: the condition ``where`` gives for
+    the label holds for it. It is copied with its listed labels and the
+    listed properties of those. A relationship is copied when its type is
     listed and both its ends were.
     """
 
     nodes: Mapping[str, frozenset[str]]
     relationships: frozenset[str]
-    where: Mapping[str, Mapping[str, Any]] = field(
-        default_factory=lambda: MappingProxyType({})
-    )
+    #: In every copy's name and manifest; changed whenever what a copy holds
+    #: changes, so that a copy built before is replaced.
+    version: int
+    where: Mapping[str, Condition] = field(default_factory=lambda: MappingProxyType({}))
 
     def __post_init__(self) -> None:
         names = [*self.nodes, *self.relationships]
         names += [name for properties in self.nodes.values() for name in properties]
-        names += [name for values in self.where.values() for name in values]
         for name in names:
             # They are written into Cypher text, which takes no parameter for
             # a label, a type or a property name.
@@ -112,16 +119,15 @@ def _copy_nodes(
         # Matched on its exact label set, so that a node with two allowed
         # labels is copied once.
         conditions = ["size(labels(n)) = $count"]
-        parameters: dict[str, Any] = {"count": len(row["labels"])}
-        for label in labels:
-            for name, value in sorted(allowlist.where.get(label, {}).items()):
-                key = f"value{len(parameters)}"
-                conditions.append(f"n.{name} = ${key}")
-                parameters[key] = value
+        conditions += [
+            f"({allowlist.where[label]('n')})"
+            for label in labels
+            if label in allowlist.where
+        ]
         found = source.execute(
             f"MATCH (n:{':'.join(row['labels'])}) WHERE {' AND '.join(conditions)} "
             f"RETURN id(n) AS key, n {{{projection}}} AS properties",
-            parameters,
+            {"count": len(row["labels"])},
         )
         rows = [
             {
@@ -237,15 +243,23 @@ def accepted_in(store_name: str) -> Accepted:
     return generation
 
 
-def _ours(name: str, accepted: Accepted) -> bool:
-    """Whether ``name``, a copy's name after ``checkpoint-`` or an upload's
-    after ``.tmp-``, is of a generation ``accepted`` knows: a copy an earlier
-    system of the same slug left is not, whatever its generation."""
-    generation, _, rest = name.partition("-")
-    checkpoint_id = rest.split("-", 1)[0]
-    if not generation.isdigit() or not checkpoint_id:
-        return False
-    return accepted(checkpoint_id) == int(generation)
+_COPY_NAME = re.compile(r"(\d+)-v(\d+)-(.+)")
+
+#: Seconds after which an upload nobody writes to any more is a dead
+#: builder's: a live one renames its own into place within minutes.
+STALE_UPLOAD_SECONDS = 3600.0
+
+
+def _generation(name: str, accepted: Accepted, version: int) -> int | None:
+    """The generation of the copy ``name``, what follows ``checkpoint-``, when
+    it is of ``version`` and of a generation ``accepted`` knows; else
+    ``None``: a copy an earlier system of the same slug left is not one,
+    whatever its generation."""
+    found = _COPY_NAME.fullmatch(name)
+    if found is None or int(found[2]) != version:
+        return None
+    generation = int(found[1])
+    return generation if accepted(found[3]) == generation else None
 
 
 def _names(root: Path, prefix: str) -> list[str]:
@@ -258,23 +272,63 @@ def _names(root: Path, prefix: str) -> list[str]:
     )
 
 
-def copy_name(head: Head) -> str:
-    """What follows ``checkpoint-`` in the directory of ``head``'s copy.
+def copy_name(head: Head, version: int) -> str:
+    """What follows ``checkpoint-`` in the directory of ``head``'s copy built
+    under version ``version`` of the allowlist.
 
     Generations only grow, across restores too, so the names sort in the
     order the generations were accepted.
     """
-    return f"{head.generation:012d}-{head.id}"
+    return f"{head.generation:012d}-v{version}-{head.id}"
 
 
-def holds(root: Path, head: Head, accepted: Accepted) -> bool:
+def holds(root: Path, head: Head, accepted: Accepted, version: int) -> bool:
     """Whether ``root`` holds a copy of ``head``'s generation, or of a later
-    one, of the lineage whose history ``accepted`` reads."""
-    name = copy_name(head)
+    one, of the lineage whose history ``accepted`` reads, built under version
+    ``version`` of the allowlist."""
     return any(
-        found >= name and _ours(found, accepted)
-        for found in _names(root, CHECKPOINT_PREFIX)
+        (generation := _generation(name, accepted, version)) is not None
+        and generation >= head.generation
+        for name in _names(root, CHECKPOINT_PREFIX)
     )
+
+
+def _untouched_for(path: Path) -> float:
+    """Seconds since ``path`` was last written; 0 when it is gone."""
+    try:
+        return time.time() - path.stat().st_mtime
+    except FileNotFoundError:
+        return 0.0
+
+
+def reconcile(root: Path, accepted: Accepted, version: int) -> Path | None:
+    """Remove from ``root`` every copy a reader must not take, and what dead
+    builders left; returns the copy that stays, ``None`` when none does.
+
+    The copy that stays is the newest one of ``version`` of a generation the
+    lineage whose history ``accepted`` reads accepted. Every other copy goes:
+    an older one, one another lineage left, an earlier system of the same
+    slug, whatever its generation, and one built under another version of
+    the allowlist. An upload goes once nothing was written to it for
+    :data:`STALE_UPLOAD_SECONDS`; a younger one may be another builder's,
+    under way. Raises what ``accepted`` raises, before removing anything.
+    """
+    found = {
+        name: _generation(name, accepted, version)
+        for name in _names(root, CHECKPOINT_PREFIX)
+    }
+    ours = {
+        name: generation for name, generation in found.items() if generation is not None
+    }
+    kept = max(ours, key=ours.__getitem__) if ours else None
+    for name in found:
+        if name != kept:
+            shutil.rmtree(root / f"{CHECKPOINT_PREFIX}{name}", ignore_errors=True)
+    for name in _names(root, UPLOAD_PREFIX):
+        upload = root / f"{UPLOAD_PREFIX}{name}"
+        if _untouched_for(upload) > STALE_UPLOAD_SECONDS:
+            shutil.rmtree(upload, ignore_errors=True)
+    return None if kept is None else root / f"{CHECKPOINT_PREFIX}{kept}"
 
 
 def _place(incoming: Path, target: Path) -> bool:
@@ -292,7 +346,7 @@ def _place(incoming: Path, target: Path) -> bool:
     return True
 
 
-def publish(
+def _build(
     checkpoint: Path,
     head: Head,
     root: Path,
@@ -300,33 +354,13 @@ def publish(
     *,
     system: str,
     model: int,
-    accepted: Accepted,
     scratch: Path,
-    read: ReadCall | None = None,
+    read: ReadCall | None,
 ) -> Path | None:
-    """Put the project's copy of the accepted generation ``head`` into
-    ``root``, and remove the copies of earlier generations and those of
-    another lineage; returns the copy's directory.
-
-    ``checkpoint`` is a verified local copy of that generation's checkpoint,
-    ``scratch`` a local directory to build in, and ``accepted`` the history
-    of the lineage ``head`` is of. ``read``, when given, runs the copy with a
-    read-only connection on ``checkpoint`` that is open already, as a
-    served generation's reader does; otherwise ``checkpoint`` is opened here.
-
-    Returns ``None``, and changes nothing, when ``root`` already holds a copy
-    of this lineage of this generation or a later one: the copy is derived,
-    so building it again, late or twice, is harmless. A copy of the same
-    generation another builder completed meanwhile is never replaced or
-    removed: each builder uploads under a name of its own, and the first one
-    renamed into place stays. A copy another lineage left, an earlier system
-    of the same slug, counts for nothing and is removed whatever its
-    generation. Raises ``relate.Error`` and ``OSError``; a copy that is in
-    ``root`` is complete.
-    """
-    if holds(root, head, accepted):
-        return None
-    name = copy_name(head)
+    """Upload the copy of ``head`` into ``root``; returns its directory, or
+    ``None`` when another builder's complete copy of the generation was
+    renamed into place first. Removes its own upload whatever happens."""
+    name = copy_name(head, allowlist.version)
     target = root / f"{CHECKPOINT_PREFIX}{name}"
     stage = scratch / f"project-copy-{new_checkpoint_id()}"
     incoming = root / f"{UPLOAD_PREFIX}{name}-{new_checkpoint_id()}"
@@ -353,6 +387,7 @@ def publish(
             counts=counts,
             files=manifest.scan(stage),
             origin=f"checkpoint {head.id}, generation {head.generation}",
+            policy_version=allowlist.version,
         )
         manifest.write(stage, document)
         root.mkdir(parents=True, exist_ok=True)
@@ -361,15 +396,52 @@ def publish(
     finally:
         shutil.rmtree(stage, ignore_errors=True)
         shutil.rmtree(incoming, ignore_errors=True)
-    for found in _names(root, CHECKPOINT_PREFIX):
-        if found < name or not _ours(found, accepted):
-            shutil.rmtree(root / f"{CHECKPOINT_PREFIX}{found}", ignore_errors=True)
-    # What builders killed during their upload left. One of this generation
-    # or a later one may be another builder's, under way.
-    for found in _names(root, UPLOAD_PREFIX):
-        if found < name or not _ours(found, accepted):
-            shutil.rmtree(root / f"{UPLOAD_PREFIX}{found}", ignore_errors=True)
     return target if placed else None
+
+
+def publish(
+    checkpoint: Path,
+    head: Head,
+    root: Path,
+    allowlist: Allowlist,
+    *,
+    system: str,
+    model: int,
+    accepted: Accepted,
+    scratch: Path,
+    read: ReadCall | None = None,
+) -> Path | None:
+    """Put the project's copy of the accepted generation ``head`` into
+    ``root`` unless it holds one of this generation or a later one, then
+    :func:`reconcile` ``root``; returns the directory of the copy built, or
+    ``None`` when none was built or a later one is there.
+
+    ``checkpoint`` is a verified local copy of that generation's checkpoint,
+    ``scratch`` a local directory to build in, and ``accepted`` the history
+    of the lineage ``head`` is of. ``read``, when given, runs the copy with a
+    read-only connection on ``checkpoint`` that is open already, as a
+    served generation's reader does; otherwise ``checkpoint`` is opened here.
+
+    The copy is derived, so building it again, late or twice, is harmless. A
+    copy of the same generation another builder completed meanwhile is never
+    replaced or removed: each builder uploads under a name of its own, and
+    the first one renamed into place stays. Raises ``relate.Error`` and
+    ``OSError``; a copy that is in ``root`` is complete.
+    """
+    built = None
+    if not holds(root, head, accepted, allowlist.version):
+        built = _build(
+            checkpoint,
+            head,
+            root,
+            allowlist,
+            system=system,
+            model=model,
+            scratch=scratch,
+            read=read,
+        )
+    kept = reconcile(root, accepted, allowlist.version)
+    return built if built is not None and built == kept else None
 
 
 def latest(root: Path) -> Path | None:
@@ -381,6 +453,10 @@ def latest(root: Path) -> Path | None:
 #: Seconds from the first generation served that the project's copy lacks to
 #: its build: the edits of a burst share one.
 FOLLOW_DELAY_SECONDS = 30.0
+#: Seconds from a failed build to the next attempt, doubled by each failure
+#: in a row up to :data:`RETRY_MAX_SECONDS`.
+RETRY_SECONDS = 30.0
+RETRY_MAX_SECONDS = 600.0
 
 
 class Follower:
@@ -389,11 +465,14 @@ class Follower:
     builds only when it ends.
 
     After a generation is served, the copy is built at most
-    ``delay_seconds`` after the first one it lacks; :meth:`stop` builds what
-    is pending, and :meth:`start` builds at once what an earlier process left
-    uncopied. Builds run on a thread of their own, outside every request and
-    the lease, from the served generation's open reader. A build that fails
-    is logged, and the next generation served, or the stop, tries again.
+    ``delay_seconds`` after the first one it lacks, and :meth:`start` builds
+    at once what an earlier process left uncopied. A generation stays pending
+    until a build of it or of a later one succeeds: a failed build is logged
+    and tried again ``retry_seconds`` later, twice that after a second
+    failure, and so on up to ``retry_max_seconds``; :meth:`stop` builds what
+    is still pending. Builds run on a thread of their own, outside every
+    request and the lease, from the served generation's open reader, and
+    each one reconciles the root (:func:`reconcile`).
     """
 
     def __init__(
@@ -407,6 +486,8 @@ class Follower:
         accepted: Accepted,
         scratch: Path,
         delay_seconds: float = FOLLOW_DELAY_SECONDS,
+        retry_seconds: float = RETRY_SECONDS,
+        retry_max_seconds: float = RETRY_MAX_SECONDS,
     ) -> None:
         self._service = service
         self._root = root
@@ -416,10 +497,15 @@ class Follower:
         self._accepted = accepted
         self._scratch = scratch
         self._delay = delay_seconds
+        self._retry = retry_seconds
+        self._retry_max = retry_max_seconds
         self._condition = threading.Condition()
-        #: When the next build is due, by the monotonic clock; ``None`` when
-        #: nothing is pending. Guarded by ``_condition``.
+        # Guarded by ``_condition``: the newest generation served that no
+        # successful build has covered yet, when the next build is due by the
+        # monotonic clock, and the builds that failed since the last success.
+        self._pending: int | None = None
         self._due: float | None = None
+        self._failures = 0
         self._stopping = False
         self._thread: threading.Thread | None = None
         self._unlisten: Callable[[], None] | None = None
@@ -429,6 +515,7 @@ class Follower:
         what it serves now unless the root holds it."""
         self._unlisten = self._service.on_served(self._served)
         with self._condition:
+            self._pending = self._service.head.generation
             self._due = time.monotonic()
         self._thread = threading.Thread(
             target=self._run, name="project-copy", daemon=True
@@ -446,18 +533,16 @@ class Follower:
         if self._thread is not None:
             self._thread.join()
         with self._condition:
-            pending, self._due = self._due is not None, None
+            pending = self._pending is not None
         if pending:
-            self.build()
+            self._build()
 
-    def build(self) -> Path | None:
+    def _build(self) -> int | None:
         """Build the copy of the generation served now unless the root holds
-        it; returns the new copy's directory, ``None`` when none was built.
-        Never raises: the copy is derived, and a later build makes it up."""
+        it, and reconcile the root; returns that generation, or ``None`` when
+        the build failed, which is logged."""
         try:
             with self._service.reading() as view:
-                if holds(self._root, view.head, self._accepted):
-                    return None
                 built = publish(
                     view.path,
                     view.head,
@@ -469,15 +554,18 @@ class Follower:
                     scratch=self._scratch,
                     read=view.call,
                 )
+                generation = view.head.generation
         except Exception:
             logger.exception("Could not build the project's copy of the graph")
             return None
         if built is not None:
             logger.info("Built the project's copy of the graph: %s", built)
-        return built
+        return generation
 
     def _served(self, head: Head) -> None:
         with self._condition:
+            if self._pending is None or head.generation > self._pending:
+                self._pending = head.generation
             if self._due is None:
                 self._due = time.monotonic() + self._delay
                 self._condition.notify_all()
@@ -494,5 +582,17 @@ class Follower:
                     self._condition.wait(timeout)
                 if self._stopping:
                     return
-                self._due = None
-            self.build()
+            generation = self._build()
+            with self._condition:
+                now = time.monotonic()
+                if generation is None:
+                    self._failures += 1
+                    backoff = self._retry * 2 ** (self._failures - 1)
+                    self._due = now + min(backoff, self._retry_max)
+                elif self._pending is None or self._pending <= generation:
+                    self._failures = 0
+                    self._pending = self._due = None
+                else:
+                    # Served while the build ran, so _served left _due alone.
+                    self._failures = 0
+                    self._due = now + self._delay

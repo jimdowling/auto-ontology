@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -103,35 +104,87 @@ def test_a_source_removed_in_the_app_is_not_seeded_again() -> None:
         sources=(Source(name="sales_mysql", schemas=(), table_regex=None),)
     )
     assert sources.seed_sources(config) == (["sales_mysql"], [])
-    # What the ingest does once the publication that carries it is accepted.
-    sources.mark_sources_seeded()
     sources.remove_source("sales_mysql")
 
     assert sources.seed_sources(config) == ([], [])
     assert sources.list_sources() == []
 
 
-def test_a_seed_that_was_never_accepted_is_seeded_again() -> None:
+def _seeded_in_the_graph() -> object:
+    from auto_ontology.store import cypher
+
+    found = cypher.read("MATCH (o:Ontology) RETURN o.sources_seeded AS seeded")
+    return found[0]["seeded"]
+
+
+def test_the_seeding_is_recorded_in_the_graph_with_the_sources() -> None:
     from auto_ontology.connectors import sources
     from auto_ontology.hopsworks.config import Source
 
     config = SimpleNamespace(
         sources=(Source(name="sales_mysql", schemas=(), table_regex=None),)
     )
+    assert _seeded_in_the_graph() is None
+
     assert sources.seed_sources(config) == (["sales_mysql"], [])
+
+    assert _seeded_in_the_graph() is True
     assert sources.settings.get_configuration(sources.SOURCES_SEEDED) is None
 
 
-def test_a_seed_that_added_nothing_is_tried_again() -> None:
+def test_a_source_added_in_the_app_is_recorded_as_seeding_the_store() -> None:
     from auto_ontology.connectors import sources
     from auto_ontology.hopsworks.config import Source
 
-    missing = SimpleNamespace(
-        sources=(Source(name="missing", schemas=(), table_regex=None),)
-    )
-    assert sources.seed_sources(missing) == ([], ["missing"])
+    sources.add_source("crm_pg")
+    sources.remove_source("crm_pg")
     config = SimpleNamespace(
         sources=(Source(name="sales_mysql", schemas=(), table_regex=None),)
     )
 
-    assert sources.seed_sources(config) == (["sales_mysql"], [])
+    assert sources.seed_sources(config) == ([], [])
+
+
+def test_a_store_seeded_before_the_graph_recorded_it_is_not_seeded_again() -> None:
+    from auto_ontology.connectors import sources
+    from auto_ontology.hopsworks.config import Source
+
+    sources.settings.set_configuration(sources.SOURCES_SEEDED, "true")
+    config = SimpleNamespace(
+        sources=(Source(name="sales_mysql", schemas=(), table_regex=None),)
+    )
+
+    assert sources.seed_sources(config) == ([], [])
+    assert sources.list_sources() == []
+
+
+@pytest.mark.parametrize(
+    ("database", "seeded"),
+    [({"connection": "{}"}, True), ({}, None)],
+    ids=["a source", "no source"],
+)
+def test_the_schema_step_records_a_store_with_a_source_as_seeded(
+    tmp_path: Path, database: dict[str, str], seeded: bool | None
+) -> None:
+    import relate
+
+    from auto_ontology.store import graph_schema
+
+    db = relate.connect(str(tmp_path / "store"))
+    try:
+        graph_schema.initialise(db)
+        db.execute(
+            "CREATE (d:Database {id: 'd', name: 'sales'}) SET d += $values",
+            {"values": database},
+        )
+        # A store checked out before the step existed.
+        db.execute(
+            "MATCH (o:Ontology) SET o.schema_steps = $steps",
+            {"steps": [s.id for s in graph_schema.STEPS if s.id != "sources-1"]},
+        )
+        graph_schema.initialise(db)
+        found = list(db.execute("MATCH (o:Ontology) RETURN o.sources_seeded AS seeded"))
+    finally:
+        db.close()
+
+    assert [row["seeded"] for row in found] == [seeded]

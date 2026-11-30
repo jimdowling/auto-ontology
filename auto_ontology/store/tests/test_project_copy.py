@@ -6,8 +6,10 @@
 
 from __future__ import annotations
 
+import os
 import time
 from collections.abc import Callable, Iterator
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -29,6 +31,7 @@ READER = Allowlist(
         "Tagged": frozenset({"tag"}),
     },
     relationships=frozenset({"HAS", "REFERS_TO"}),
+    version=1,
 )
 # What a reader must never find, in any spelling a file could hold it in.
 SECRETS = ("4111-1111-1111-1111", "ssn-like-rule", "alice@example.com")
@@ -178,12 +181,22 @@ def test_the_copy_is_looked_up_by_id(store: Path, tmp_path: Path) -> None:
         {"nodes": {"Table": frozenset({"name}) SET n.x = 1 //"})}},
         {"nodes": {"Table": frozenset({"_copied_from"})}},
         {"relationships": frozenset({"HAS|APPLIED"})},
-        {"nodes": {"Table": frozenset()}, "where": {"Table": {"n.x = 1 OR true": 1}}},
     ],
 )
 def test_an_allowlist_takes_plain_names_only(allowlist: dict[str, Any]) -> None:
     with pytest.raises(ValueError, match="cannot be a name"):
-        Allowlist(**{"nodes": {}, "relationships": frozenset(), **allowlist})
+        Allowlist(
+            **{"nodes": {}, "relationships": frozenset(), "version": 1, **allowlist}
+        )
+
+
+def test_a_condition_selects_the_rows_of_its_label(store: Path, tmp_path: Path) -> None:
+    allowlist = replace(READER, where={"Table": lambda n: f"{n}.description IS NULL"})
+
+    project_copy.filtered(store, tmp_path / "copy", allowlist)
+
+    tables = _rows(tmp_path / "copy", "MATCH (t:Table) RETURN t.id AS id")
+    assert tables == [{"id": "t1"}]
 
 
 def test_a_store_that_does_not_open_leaves_no_copy(tmp_path: Path) -> None:
@@ -201,8 +214,14 @@ def test_a_store_that_does_not_open_leaves_no_copy(tmp_path: Path) -> None:
 ACCEPTED = {"a" * 32: 7, "9" * 32: 6, "b" * 32: 8}
 
 
+def _age(upload: Path) -> None:
+    """Make ``upload`` look untouched for longer than a live builder takes."""
+    then = time.time() - project_copy.STALE_UPLOAD_SECONDS - 60
+    os.utime(upload, (then, then))
+
+
 def _publisher(
-    store: Path, tmp_path: Path
+    store: Path, tmp_path: Path, allowlist: Allowlist = READER
 ) -> tuple[Path, Callable[[Head], Path | None]]:
     root = tmp_path / "Resources" / "ontology" / "sales" / "graph"
 
@@ -211,7 +230,7 @@ def _publisher(
             store,
             head,
             root,
-            READER,
+            allowlist,
             system=support.SYSTEM,
             model=2,
             accepted=ACCEPTED.get,
@@ -231,14 +250,15 @@ def test_each_generation_replaces_the_copy_before_it(
 
     copy = publish(first)
 
-    assert copy == root / f"checkpoint-000000000007-{'a' * 32}"
+    assert copy == root / f"checkpoint-000000000007-v1-{'a' * 32}"
     assert project_copy.latest(root) == copy
     document = manifest.verify(copy)
-    assert (document.store, document.generation, document.model) == (
-        "project-copy",
-        7,
-        2,
-    )
+    assert (
+        document.store,
+        document.generation,
+        document.model,
+        document.policy_version,
+    ) == ("project-copy", 7, 2, 1)
     assert document.origin == f"checkpoint {'a' * 32}, generation 7"
     assert document.counts.node_count == 4
     assert _rows(copy, "MATCH (t:Table) RETURN count(t) AS tables") == [{"tables": 2}]
@@ -249,17 +269,21 @@ def test_each_generation_replaces_the_copy_before_it(
     assert publish(Head("9" * 32, 6, 0, None)) is None
     assert [entry.name for entry in root.iterdir()] == [copy.name]
 
-    # Uploads killed builders left under way do not count as copies. One of
-    # the generation being built may be another builder's, still under way.
-    (root / f".tmp-000000000008-{'b' * 32}-{'d' * 32}").mkdir()
-    (root / f".tmp-000000000008-{'b' * 32}-{'d' * 32}" / "half").write_text("x")
-    (root / f".tmp-000000000007-{'a' * 32}-{'e' * 32}").mkdir()
+    # Uploads do not count as copies. One nobody wrote to for an hour is a
+    # killed builder's; a younger one, of whatever generation, may be
+    # another builder's, still under way.
+    under_way = root / f".tmp-000000000007-v1-{'a' * 32}-{'d' * 32}"
+    under_way.mkdir()
+    (under_way / "half").write_text("x")
+    killed = root / f".tmp-000000000008-v1-{'b' * 32}-{'e' * 32}"
+    killed.mkdir()
+    _age(killed)
     later = publish(Head("b" * 32, 8, 0, None))
 
-    assert later == root / f"checkpoint-000000000008-{'b' * 32}"
+    assert later == root / f"checkpoint-000000000008-v1-{'b' * 32}"
     assert project_copy.latest(root) == later
     assert sorted(entry.name for entry in root.iterdir()) == [
-        f".tmp-000000000008-{'b' * 32}-{'d' * 32}",
+        under_way.name,
         later.name,
     ]
     manifest.verify(later)
@@ -293,7 +317,7 @@ def test_a_builder_never_removes_a_complete_copy_of_its_generation(
     with pytest.raises(OSError, match="killed"):
         publish(head)
 
-    assert won == [root / f"checkpoint-000000000007-{'a' * 32}"]
+    assert won == [root / f"checkpoint-000000000007-v1-{'a' * 32}"]
     assert [entry.name for entry in root.iterdir()] == [won[0].name]
     manifest.verify(won[0])
 
@@ -326,17 +350,86 @@ def test_a_copy_another_system_of_the_slug_left_is_replaced(
     root, publish = _publisher(store, tmp_path)
     head = _checkpoint(store, "a" * 32, 7)
     # A later generation of an earlier system, which this history never
-    # accepted, and an upload of it.
-    foreign = root / f"checkpoint-000000000042-{'f' * 32}"
+    # accepted, and an upload of it its killed builder left.
+    foreign = root / f"checkpoint-000000000042-v1-{'f' * 32}"
     foreign.mkdir(parents=True)
-    (root / f".tmp-000000000043-{'f' * 32}-{'d' * 32}").mkdir()
+    upload = root / f".tmp-000000000043-v1-{'f' * 32}-{'d' * 32}"
+    upload.mkdir()
+    _age(upload)
 
     copy = publish(head)
 
-    assert copy == root / f"checkpoint-000000000007-{'a' * 32}"
+    assert copy == root / f"checkpoint-000000000007-v1-{'a' * 32}"
     assert [entry.name for entry in root.iterdir()] == [copy.name]
     assert project_copy.latest(root) == copy
-    assert project_copy.holds(root, head, ACCEPTED.get)
+    assert project_copy.holds(root, head, ACCEPTED.get, READER.version)
+
+
+def test_a_build_that_finds_its_copy_still_removes_the_leftovers(
+    store: Path, tmp_path: Path
+) -> None:
+    root, publish = _publisher(store, tmp_path)
+    head = _checkpoint(store, "a" * 32, 7)
+    copy = publish(head)
+    assert copy is not None
+    # What an earlier system of the slug left after this one's copy was
+    # built, and an older copy of this lineage a build killed before its
+    # removal left.
+    foreign = root / f"checkpoint-000000000042-v1-{'f' * 32}"
+    foreign.mkdir()
+    older = root / f"checkpoint-000000000006-v1-{'9' * 32}"
+    older.mkdir()
+
+    assert publish(head) is None
+
+    assert [entry.name for entry in root.iterdir()] == [copy.name]
+
+
+def test_a_late_builder_of_an_earlier_generation_leaves_the_later_copy(
+    store: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, publish = _publisher(store, tmp_path)
+    head = _checkpoint(store, "a" * 32, 7)
+    filtered = project_copy.filtered
+    later: list[Path | None] = []
+
+    def overtaken(source: Path, target: Path, allowlist: Allowlist) -> Any:
+        # The builder of generation 7 found no copy and builds; generation 8
+        # is copied meanwhile.
+        monkeypatch.setattr(project_copy, "filtered", filtered)
+        later.append(publish(Head("b" * 32, 8, 0, None)))
+        return filtered(source, target, allowlist)
+
+    monkeypatch.setattr(project_copy, "filtered", overtaken)
+
+    assert publish(head) is None
+
+    assert later == [root / f"checkpoint-000000000008-v1-{'b' * 32}"]
+    assert [entry.name for entry in root.iterdir()] == [later[0].name]
+
+
+def test_a_copy_built_under_another_allowlist_version_is_replaced(
+    store: Path, tmp_path: Path
+) -> None:
+    head = _checkpoint(store, "a" * 32, 7)
+    root, publish = _publisher(store, tmp_path)
+    before = publish(head)
+    assert before is not None
+    # A copy of the same generation named before copies had a version.
+    unversioned = root / f"checkpoint-000000000007-{'a' * 32}"
+    unversioned.mkdir()
+    narrower = replace(READER, version=2, relationships=frozenset({"HAS"}))
+    assert not project_copy.holds(root, head, ACCEPTED.get, narrower.version)
+
+    _, rebuild = _publisher(store, tmp_path, narrower)
+    copy = rebuild(head)
+
+    assert copy == root / f"checkpoint-000000000007-v2-{'a' * 32}"
+    assert [entry.name for entry in root.iterdir()] == [copy.name]
+    assert manifest.verify(copy).policy_version == 2
+    assert _rows(copy, "MATCH ()-[r]->() RETURN DISTINCT type(r) AS type") == [
+        {"type": "HAS"}
+    ]
 
 
 @pytest.fixture
@@ -350,7 +443,9 @@ def served(tmp_path: Path) -> Iterator[AppGraph]:
         yield app
 
 
-def _follower(app: AppGraph, root: Path, delay_seconds: float) -> Follower:
+def _follower(
+    app: AppGraph, root: Path, delay_seconds: float, retry_seconds: float = 3600.0
+) -> Follower:
     return Follower(
         app.service,
         root,
@@ -360,13 +455,18 @@ def _follower(app: AppGraph, root: Path, delay_seconds: float) -> Follower:
         accepted=project_copy.accepted_in(app.lineage.store),
         scratch=root.parent / "scratch",
         delay_seconds=delay_seconds,
+        retry_seconds=retry_seconds,
     )
+
+
+def _name(head: Head) -> str:
+    return f"checkpoint-{project_copy.copy_name(head, ALLOWLIST.version)}"
 
 
 def _copied(root: Path, head: Head, seconds: float = 20.0) -> Path:
     """The copy of ``head`` in ``root``, once it is there."""
     deadline = time.monotonic() + seconds
-    name = f"checkpoint-{project_copy.copy_name(head)}"
+    name = _name(head)
     while time.monotonic() < deadline:
         newest = project_copy.latest(root)
         if newest is not None and newest.name >= name:
@@ -398,9 +498,7 @@ def test_an_app_edit_reaches_the_project_copy_without_a_job(
         assert _tags(_copied(root, write.head)) == ["Finance"]
     finally:
         follower.stop()
-    assert [entry.name for entry in root.iterdir()] == [
-        f"checkpoint-{project_copy.copy_name(write.head)}"
-    ]
+    assert [entry.name for entry in root.iterdir()] == [_name(write.head)]
 
 
 def test_the_stop_builds_the_copy_still_pending(
@@ -416,10 +514,54 @@ def test_the_stop_builds_the_copy_still_pending(
             "CREATE (:Tag {id: 'g1', name: 'Finance', name_key: 'finance'})"
         )
     time.sleep(0.2)
-    assert project_copy.latest(root) != root / (
-        f"checkpoint-{project_copy.copy_name(write.head)}"
-    )
+    assert project_copy.latest(root) != root / _name(write.head)
 
     follower.stop()
 
     assert _tags(_copied(root, write.head, seconds=0.1)) == ["Finance"]
+
+
+@pytest.fixture
+def failing_once(monkeypatch: pytest.MonkeyPatch) -> list[Exception]:
+    """The next build of the project's copy fails; returns what is left to
+    raise."""
+    publish = project_copy.publish
+    failures: list[Exception] = [OSError("the mount is gone")]
+
+    def flaky(*args: Any, **options: Any) -> Path | None:
+        if failures:
+            raise failures.pop()
+        return publish(*args, **options)
+
+    monkeypatch.setattr(project_copy, "publish", flaky)
+    return failures
+
+
+def test_a_failed_build_is_tried_again_with_nothing_else_served(
+    served: AppGraph, tmp_path: Path, failing_once: list[Exception]
+) -> None:
+    root = tmp_path / "copies"
+    follower = _follower(served, root, delay_seconds=0.05, retry_seconds=0.05)
+    follower.start()
+    try:
+        _copied(root, served.service.head, seconds=5.0)
+    finally:
+        follower.stop()
+    assert failing_once == []
+
+
+def test_the_stop_builds_a_generation_whose_build_failed(
+    served: AppGraph, tmp_path: Path, failing_once: list[Exception]
+) -> None:
+    root = tmp_path / "copies"
+    follower = _follower(served, root, delay_seconds=0.05)
+    follower.start()
+    deadline = time.monotonic() + 5.0
+    while failing_once and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert failing_once == []
+    assert project_copy.latest(root) is None
+
+    follower.stop()
+
+    _copied(root, served.service.head, seconds=0.1)

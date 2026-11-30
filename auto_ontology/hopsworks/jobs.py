@@ -15,6 +15,7 @@ compile.
 from __future__ import annotations
 
 import logging
+import shlex
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -52,18 +53,26 @@ def _job(step: str) -> Any:
     return login().get_job_api().get_job(name)
 
 
-def _latest_state(job: Any) -> str | None:
+def _latest(job: Any) -> Any | None:
     executions = job.get_executions()
     if not executions:
         return None
-    latest = max(executions, key=lambda execution: execution.submission_time or "")
-    return str(latest.state).upper()
+    return max(executions, key=lambda execution: execution.submission_time or "")
 
 
-def is_running(step: str) -> bool:
-    """Whether ``step``'s job has an execution queued or running. False on any error."""
+def _latest_state(job: Any) -> str | None:
+    latest = _latest(job)
+    return None if latest is None else str(latest.state).upper()
+
+
+def is_running(step: str, *, argument: str | None = None) -> bool:
+    """Whether ``step``'s job has an execution queued or running, and with
+    ``argument``, one run with that argument. False on any error."""
     try:
-        return _latest_state(_job(step)) in ACTIVE_STATES
+        latest = _latest(_job(step))
+        if latest is None or str(latest.state).upper() not in ACTIVE_STATES:
+            return False
+        return argument is None or argument in shlex.split(latest.args or "")
     except Exception:
         logger.exception("Could not read the state of the %s job", step)
         return False

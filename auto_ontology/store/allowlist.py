@@ -14,15 +14,22 @@ since, which ``GET /api/custom-analyses`` returns to a reader. Everything else
 the graph stores is withheld here by name, with the reason, so that a label,
 a property or a relationship type a group adds is neither copied nor left out
 silently: a test fails until it is listed in one or the other. Of a label
-whose rows a reader sees only some of, the copy takes those (:data:`_ROWS`).
+whose rows a reader sees only some of, the copy takes those (:data:`_ROWS`),
+by the condition the route reads them with.
 """
 
 from __future__ import annotations
 
 from types import MappingProxyType
 
-from auto_ontology.dal.schema import ANALYSIS_STATE_CERTIFIED
-from auto_ontology.store.project_copy import Allowlist
+from auto_ontology.dal.custom_analyses import listed
+from auto_ontology.store.project_copy import Allowlist, Condition
+
+#: The version of what a project copy holds, in each copy's name and
+#: manifest: bump it with every change below, or to :data:`_ROWS`'
+#: conditions, so that the copies built before are replaced. Copies named
+#: without one were built under 1.
+POLICY_VERSION = 2
 
 _AUDIT = ("created", "modified", "created_by", "modified_by")
 
@@ -89,7 +96,7 @@ _ALLOWED: dict[str, tuple[str, ...]] = {
         "owner_id",
         *_AUDIT,
     ),
-    # /api/custom-analyses; certified ones only (_ROWS).
+    # /api/custom-analyses; the ones it lists (_ROWS).
     "CustomAnalysis": (
         "id",
         "name",
@@ -119,12 +126,11 @@ _ALLOWED_RELATIONSHIPS = (
     "TAGGED",
 )
 
-#: Label to the property values a node needs to be copied. The analyses: a
-#: person's is certified when it is made, and a question the ontology
-#: suggested is a proposal until a member certifies it; a rejected one is
-#: kept only so that it is never suggested again.
-_ROWS: dict[str, dict[str, str]] = {
-    "CustomAnalysis": {"state": ANALYSIS_STATE_CERTIFIED},
+#: Label to the condition a node needs to be copied: the analyses that
+#: ``GET /api/custom-analyses`` lists to a reader, so not a rejected
+#: suggestion, which is kept only so that it is never suggested again.
+_ROWS: dict[str, Condition] = {
+    "CustomAnalysis": listed,
 }
 
 ALLOWLIST = Allowlist(
@@ -132,9 +138,8 @@ ALLOWLIST = Allowlist(
         {label: frozenset(names) for label, names in _ALLOWED.items()}
     ),
     relationships=frozenset(_ALLOWED_RELATIONSHIPS),
-    where=MappingProxyType(
-        {label: MappingProxyType(values) for label, values in _ROWS.items()}
-    ),
+    version=POLICY_VERSION,
+    where=MappingProxyType(_ROWS),
 )
 
 _NO_ROUTE = "no route returns it to a reader"
@@ -218,7 +223,10 @@ WITHHELD_PROPERTIES: MappingProxyType[str, MappingProxyType[str, str]] = (
 #: Labels the copy leaves out entirely, with why.
 WITHHELD_LABELS: MappingProxyType[str, str] = MappingProxyType(
     {
-        "Ontology": "the store's own record of its schema steps",
+        "Ontology": (
+            "the store's own record of its schema steps and of whether its "
+            "sources were seeded"
+        ),
         "Rule": "rule definitions and search terms need tag:manage",
         "Group": "no route reads groups",
         "Account": "group members: no route reads groups",

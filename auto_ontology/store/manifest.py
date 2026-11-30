@@ -72,6 +72,9 @@ class Manifest:
     files: tuple[FileEntry, ...]
     #: For a restored generation, the checkpoint it was restored from.
     origin: str | None = None
+    #: For a project copy, the version of the allowlist it was built under
+    #: (:attr:`auto_ontology.store.project_copy.Allowlist.version`).
+    policy_version: int | None = None
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -90,6 +93,7 @@ class Manifest:
             "store_format": self.store_format,
             "counts": self.counts.to_json(),
             "origin": self.origin,
+            "policy_version": self.policy_version,
             "files": [
                 {"name": entry.name, "length": entry.length, "sha256": entry.sha256}
                 for entry in self.files
@@ -129,6 +133,7 @@ class Manifest:
             counts=Counts.from_json(document["counts"]),
             files=files,
             origin=document.get("origin"),
+            policy_version=document.get("policy_version"),
         )
 
 

@@ -20,6 +20,9 @@ from auto_ontology.hopsworks import jobs
 
 logger = logging.getLogger(__name__)
 
+#: The reset job's argument for a rebuild of the semantic layer.
+_SEMANTIC = "--semantic"
+
 
 def _start(step: str, args: str | None = None) -> None:
     try:
@@ -39,14 +42,15 @@ def trigger_semantic_compile() -> None:
 
 
 def is_semantic_compilation_running() -> bool:
-    """Whether the compile job or the reset job, which rebuilds a semantic
-    layer with a compile pass, has an execution queued or running. False when
-    Hopsworks cannot be asked."""
-    return jobs.is_running("compile") or jobs.is_running("reset")
+    """Whether the compile job, or the reset job run with ``--semantic``,
+    which rebuilds a semantic layer with a compile pass, has an execution
+    queued or running. A reset that removes a source compiles nothing. False
+    when Hopsworks cannot be asked."""
+    return jobs.is_running("compile") or jobs.is_running("reset", argument=_SEMANTIC)
 
 
 def _reset_arguments(database_name: str | None) -> str:
-    args = "--semantic"
+    args = _SEMANTIC
     if database_name:
         args += f" --database {shlex.quote(database_name)}"
     return args

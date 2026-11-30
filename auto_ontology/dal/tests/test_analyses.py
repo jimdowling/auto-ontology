@@ -433,3 +433,23 @@ def test_databases_without_a_source_are_skipped(world) -> None:
 
 def test_verify_connectivity_succeeds_against_a_live_store() -> None:
     conn.verify_connectivity()
+
+
+def test_the_project_copy_admits_the_analyses_the_list_returns(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from auto_ontology.store.allowlist import ALLOWLIST
+
+    listed = ca.listed
+    asked: list[str] = []
+
+    def recorded(variable: str) -> str:
+        asked.append(variable)
+        return listed(variable)
+
+    monkeypatch.setattr(ca, "listed", recorded)
+    ca.list_custom_analyses()
+    ca.count_custom_analyses()
+
+    assert ALLOWLIST.where["CustomAnalysis"] is listed
+    assert asked == ["ca", "ca"]

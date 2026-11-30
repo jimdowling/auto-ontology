@@ -52,6 +52,7 @@
     "insert_suggestion": "(name: 'str', description: 'str | None', structured_query: 'Mapping[str, Any]') -> 'dict[str, Any]'",
     "list_custom_analyses": "(zone_ids: 'list[str] | None' = None, *, search: 'str | None' = None, skip: 'int' = 0, limit: 'int | None' = None) -> 'list[dict[str, Any]]'",
     "list_suggestions": "(database_name: 'str | None' = None, *, states: 'Collection[str] | None' = None) -> 'list[dict[str, Any]]'",
+    "listed": "(variable: 'str') -> 'str'",
     "set_suggestion_state": "(analysis_id: 'str', state: 'str') -> 'dict[str, Any] | None'"
   },
   "datasources": {

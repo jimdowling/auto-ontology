@@ -29,7 +29,7 @@ import logging
 
 from auto_ontology.dal import reset as dal_reset
 from auto_ontology.jobs.compile import compile_pass, finish_pass
-from auto_ontology.jobs.runtime import Run, pipeline
+from auto_ontology.jobs.runtime import JOB_LEASE_WAIT_SECONDS, Run, pipeline
 from auto_ontology.semantic.entity_columns import remember_answered
 
 logger = logging.getLogger(__name__)
@@ -90,7 +90,7 @@ def main(argv: list[str]) -> int:
     args = parser.parse_args(argv)
     if args.all and not args.database:
         parser.error("--all requires --database")
-    with pipeline("reset") as run:
+    with pipeline("reset", JOB_LEASE_WAIT_SECONDS) as run:
         if args.all:
             if args.database not in remove_pending(run):
                 logger.info(

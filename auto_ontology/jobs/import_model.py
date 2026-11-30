@@ -22,7 +22,7 @@ import logging
 from pathlib import Path
 from typing import Any
 
-from auto_ontology.jobs.runtime import pipeline
+from auto_ontology.jobs.runtime import JOB_LEASE_WAIT_SECONDS, pipeline
 
 logger = logging.getLogger(__name__)
 
@@ -86,7 +86,7 @@ def main(argv: list[str]) -> int:
     from auto_ontology.store.provenance import Source
 
     yaml_text = _read(args.file)
-    with pipeline("import_model") as run:
+    with pipeline("import_model", JOB_LEASE_WAIT_SECONDS) as run:
         with provenance.source(Source.IMPORT, args.file):
             summary = apply_model(yaml_text, replace=not args.merge)
         summary["embeddings"] = embed_imported()

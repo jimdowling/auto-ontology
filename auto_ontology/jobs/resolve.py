@@ -67,7 +67,7 @@ from auto_ontology.entities.engine import (
 )
 from auto_ontology.entities.pairs import METHOD_PERSON
 from auto_ontology.entities.personal import PersonalColumns, personal_columns
-from auto_ontology.jobs.runtime import pipeline
+from auto_ontology.jobs.runtime import JOB_LEASE_WAIT_SECONDS, pipeline
 
 if TYPE_CHECKING:
     from auto_ontology.connectors.base import SQLDatabase
@@ -626,7 +626,7 @@ def main(argv: list[str]) -> int:
     )
     args = parser.parse_args(argv)
 
-    with pipeline("resolve"):
+    with pipeline("resolve", JOB_LEASE_WAIT_SECONDS):
         resolver = configured_resolver()
         resolver.max_values = args.max_values
         _, failed = resolver.run(args.entity_type)

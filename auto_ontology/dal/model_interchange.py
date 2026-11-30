@@ -29,6 +29,7 @@ transaction and a failure leaves nothing; relate caps a commit's WAL record at
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
 from collections.abc import Callable, Iterable
 from typing import Any
 
@@ -44,16 +45,6 @@ from auto_ontology.semantic.constants import (
     SQL_ATTR_SOURCE_MANUAL,
     SQL_ATTR_SOURCE_SQL,
     SQL_ATTR_SOURCE_TABLE,
-)
-from auto_ontology.server.model_interchange.embed import (
-    ColumnCatalogMeta,
-    ImportEmbedBuffer,
-    build_column_attribute_semantic_rows,
-    build_column_data_row,
-    build_custom_analysis_semantic_row,
-    build_sql_attribute_semantic_row,
-    build_table_data_row,
-    build_term_semantic_rows,
 )
 from auto_ontology.server.model_interchange.schemas import (
     AutoOntologyModelDocument,
@@ -95,6 +86,22 @@ from auto_ontology.store.provenance import Source
 from auto_ontology.utils.sample_values import dump_sample_values, parse_sample_values
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class ColumnCatalogMeta:
+    """Catalog context of a YAML column id, for the attributes built on it."""
+
+    name: str
+    description: str
+    data_type: str
+    sample_values: list[Any]
+    is_unique: bool
+    table_yaml_id: str
+    table_name: str
+    schema_name: str
+    database_name: str
+
 
 _SOURCE_TO_YAML_KEY: dict[str, str] = {
     SQL_ATTR_SOURCE_MANUAL: "manual",
@@ -911,7 +918,6 @@ def apply_import_model(
     document: AutoOntologyModelDocument,
     *,
     replace: bool,
-    embed_buffer: ImportEmbedBuffer | None = None,
 ) -> dict[str, Any]:
     """Apply a validated model document.
 
@@ -930,9 +936,10 @@ def apply_import_model(
     Outside a transaction block each statement commits by itself, and each
     SQL attribute and custom analysis is one transaction with its statement
     and links. A failure part-way keeps what was already written;
-    re-importing the same document completes it, but does not re-buffer
-    embeddings for the nodes the failed run created. Inside one, the import
-    is one transaction.
+    re-importing the same document completes it. Inside one, the import is
+    one transaction. The vectors are the caller's to bring up to date
+    (:func:`auto_ontology.vectors.bound.reconcile`) once the import is
+    accepted.
     """
     id_map: dict[str, str] = {}
     column_meta: dict[str, ColumnCatalogMeta] = {}
@@ -947,29 +954,20 @@ def apply_import_model(
         "custom_analyses": 0,
     }
     skipped: dict[str, int] = {key: 0 for key in created}
-    term_names = {term.id: term.name for term in document.semantic_layer.terms}
     schema_cache: dict[str | None, tuple[list[str], dict[str, Any]]] = {}
 
     _validate_references(document)
     with _import_source():
-        live_db_ids = _import_catalog(
-            document, id_map, created, skipped, embed_buffer, column_meta
-        )
+        live_db_ids = _import_catalog(document, id_map, created, skipped, column_meta)
         if replace:
             _delete_scoped_semantics_not_in_payload(document, live_db_ids)
         _import_foreign_keys(document, id_map)
         _import_joins(document, id_map)
-        _import_terms(document, id_map, created, skipped, embed_buffer)
-        _import_column_attributes(
-            document, id_map, created, skipped, embed_buffer, column_meta
-        )
+        _import_terms(document, id_map, created, skipped)
+        _import_column_attributes(document, id_map, created, skipped, column_meta)
         _import_semantic_fks(document, id_map)
-        _import_sql_attributes(
-            document, id_map, created, skipped, embed_buffer, term_names, schema_cache
-        )
-        _import_custom_analyses(
-            document, id_map, created, skipped, embed_buffer, schema_cache
-        )
+        _import_sql_attributes(document, id_map, created, skipped, schema_cache)
+        _import_custom_analyses(document, id_map, created, skipped, schema_cache)
 
     summary: dict[str, Any] = {
         "database_ids": live_db_ids,
@@ -987,11 +985,6 @@ def apply_import_model(
         ),
         "custom_analyses": len(document.semantic_layer.custom_analyses),
     }
-    if embed_buffer is not None:
-        summary["pending_embed"] = {
-            "data_rows": len(embed_buffer.data_rows),
-            "semantic_rows": len(embed_buffer.semantic_rows),
-        }
     return summary
 
 
@@ -1000,7 +993,6 @@ def _import_catalog(
     id_map: dict[str, str],
     created: dict[str, int],
     skipped: dict[str, int],
-    embed_buffer: ImportEmbedBuffer | None,
     column_meta: dict[str, ColumnCatalogMeta],
 ) -> list[str]:
     """Import databases, schemas, tables and columns, a level at a time, each
@@ -1100,47 +1092,6 @@ def _import_catalog(
     for column_id, (live_id, was_created) in column_results.items():
         id_map[column_id] = live_id
         (created if was_created else skipped)["columns"] += 1
-
-    if embed_buffer is not None:
-        for db in databases:
-            for schema in db.schemas:
-                schema_db_name = schema_db_names.get(schema.id, "")
-                for table in schema.tables:
-                    live_table_id, tbl_created = table_results[table.id]
-                    specs: list[Row] = []
-                    for column in table.columns:
-                        live_col_id, col_created = column_results[column.id]
-                        if col_created:
-                            embed_buffer.data_rows.append(
-                                build_column_data_row(
-                                    live_id=live_col_id,
-                                    column_name=column.name,
-                                    column_description=column.description,
-                                    data_type=column.type,
-                                    sample_values=column.sample_values,
-                                    table_name=table.name,
-                                    schema_name=schema.name,
-                                    database_name=schema_db_name,
-                                ),
-                            )
-                        specs.append(
-                            {
-                                "column_name": column.name,
-                                "data_type": column.type,
-                                "description": column.description,
-                            }
-                        )
-                    if tbl_created:
-                        embed_buffer.data_rows.append(
-                            build_table_data_row(
-                                live_id=live_table_id,
-                                table_name=table.name,
-                                table_description=table.description,
-                                schema_name=schema.name,
-                                database_name=schema_db_name,
-                                columns=specs,
-                            ),
-                        )
 
     return live_db_ids
 
@@ -1304,7 +1255,6 @@ def _import_terms(
     id_map: dict[str, str],
     created: dict[str, int],
     skipped: dict[str, int],
-    embed_buffer: ImportEmbedBuffer | None,
 ) -> None:
     terms = document.semantic_layer.terms
     term_results = _resolve_entities_batch(
@@ -1325,13 +1275,11 @@ def _import_terms(
     )
 
     wanted: set[tuple[str, str]] = set()
-    newly_created: list[str] = []
     for term in terms:
         live_term_id, was_created = term_results[term.id]
         id_map[term.id] = live_term_id
         if was_created:
             created["terms"] += 1
-            newly_created.append(live_term_id)
         else:
             skipped["terms"] += 1
         for table_id in term.represents:
@@ -1386,28 +1334,12 @@ def _import_terms(
         ],
     )
 
-    if embed_buffer is not None and newly_created:
-        db_names = _database_names_for_terms(newly_created)
-        for term in terms:
-            live_term_id, was_created = term_results[term.id]
-            if not was_created:
-                continue
-            embed_buffer.semantic_rows.extend(
-                build_term_semantic_rows(
-                    database_name=db_names.get(live_term_id, ""),
-                    live_id=live_term_id,
-                    name=term.name,
-                    description=term.description,
-                ),
-            )
-
 
 def _import_column_attributes(
     document: AutoOntologyModelDocument,
     id_map: dict[str, str],
     created: dict[str, int],
     skipped: dict[str, int],
-    embed_buffer: ImportEmbedBuffer | None,
     column_meta: dict[str, ColumnCatalogMeta],
 ) -> None:
     attr_items: list[tuple[str, Row]] = []
@@ -1418,8 +1350,7 @@ def _import_column_attributes(
         for attr in term.columns_attributes:
             col_ctx = column_meta.get(attr.column_id)
             # '' when the column is unknown: `table_id` is a plain property,
-            # not a relationship. Bound once because the embedding context
-            # needs the same value.
+            # not a relationship.
             live_table_id = id_map[col_ctx.table_yaml_id] if col_ctx else ""
             attr_items.append(
                 (
@@ -1434,13 +1365,7 @@ def _import_column_attributes(
                     },
                 ),
             )
-            context[attr.id] = {
-                "attr": attr,
-                "term": term,
-                "col_ctx": col_ctx,
-                "live_term_id": live_term_id,
-                "live_table_id": live_table_id,
-            }
+            context[attr.id] = {"attr": attr, "live_term_id": live_term_id}
 
     attr_results = _resolve_entities_batch(COLUMN_ATTRIBUTE, attr_items)
 
@@ -1448,7 +1373,7 @@ def _import_column_attributes(
     property_of_rows: list[Row] = []
     for attr_id, (live_attr_id, was_created) in attr_results.items():
         ctx = context[attr_id]
-        attr, term, col_ctx = ctx["attr"], ctx["term"], ctx["col_ctx"]
+        attr = ctx["attr"]
         id_map[attr_id] = live_attr_id
         (created if was_created else skipped)["column_attributes"] += 1
 
@@ -1456,23 +1381,6 @@ def _import_column_attributes(
             {"source": id_map[attr.column_id], "target": live_attr_id}
         )
         property_of_rows.append({"source": live_attr_id, "target": ctx["live_term_id"]})
-        if was_created and embed_buffer is not None and col_ctx is not None:
-            embed_buffer.semantic_rows.extend(
-                build_column_attribute_semantic_rows(
-                    database_name=col_ctx.database_name,
-                    live_id=live_attr_id,
-                    name=attr.name,
-                    description=attr.description,
-                    column_description=col_ctx.description,
-                    term_name=term.name,
-                    source_column=col_ctx.name,
-                    table_id=ctx["live_table_id"],
-                    table_name=col_ctx.table_name,
-                    is_unique=col_ctx.is_unique,
-                    sample_values=col_ctx.sample_values,
-                    schema_name=col_ctx.schema_name,
-                ),
-            )
 
     _link(graph_schema.HAS_ATTRIBUTE, COLUMN, COLUMN_ATTRIBUTE, has_attribute_rows)
     # One Term per attribute: an attribute that has one keeps it, as the link
@@ -1605,8 +1513,6 @@ def _import_sql_attributes(
     id_map: dict[str, str],
     created: dict[str, int],
     skipped: dict[str, int],
-    embed_buffer: ImportEmbedBuffer | None,
-    term_names: dict[str, str],
     schema_cache: dict[str | None, tuple[list[str], dict[str, Any]]],
 ) -> None:
     grouped: list[tuple[str, ModelSqlAttribute]] = [
@@ -1654,17 +1560,6 @@ def _import_sql_attributes(
             link_to_term(live_attr_id, live_term_id)
         id_map[attr.id] = live_attr_id
         created["sql_attributes"] += 1
-        if embed_buffer is not None:
-            embed_buffer.semantic_rows.append(
-                build_sql_attribute_semantic_row(
-                    live_id=live_attr_id,
-                    name=attr.name,
-                    description=attr.description,
-                    term_name=term_names.get(attr.term_id, ""),
-                    sql=attr.sql,
-                    database_name=database_name,
-                ),
-            )
 
 
 def _import_custom_analyses(
@@ -1672,7 +1567,6 @@ def _import_custom_analyses(
     id_map: dict[str, str],
     created: dict[str, int],
     skipped: dict[str, int],
-    embed_buffer: ImportEmbedBuffer | None,
     schema_cache: dict[str | None, tuple[list[str], dict[str, Any]]],
 ) -> None:
     analyses = document.semantic_layer.custom_analyses
@@ -1716,13 +1610,3 @@ def _import_custom_analyses(
             )
         id_map[analysis.id] = live_ca_id
         created["custom_analyses"] += 1
-        if embed_buffer is not None:
-            embed_buffer.semantic_rows.append(
-                build_custom_analysis_semantic_row(
-                    live_id=live_ca_id,
-                    name=analysis.name,
-                    description=analysis.description,
-                    sql=analysis.sql,
-                    database_name=database_name,
-                ),
-            )

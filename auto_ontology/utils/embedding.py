@@ -14,8 +14,9 @@ Some deployments ignore ``input_type`` (see ``_TEXT_PREFIXED_MODELS``); for
 those the type is written into the text as a ``query: `` / ``passage: ``
 prefix, the instruction the model was trained with.
 
-Ingest and query MUST use the same model; a mismatch produces garbage results
-or a dimension error from pgvector.
+Ingest and query MUST use the same model and dimension: ``EMBED_DIMENSIONS``
+(``ontology.yaml``'s ``embedding.dimension``) is sent with every request, and
+a vector of another length is refused at once.
 """
 
 from __future__ import annotations
@@ -29,18 +30,15 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Callable, Iterator, Literal
+from typing import TYPE_CHECKING, Callable, Iterator, Literal
 
 import httpx
 from openai import APIStatusError, Omit, OpenAI
 
 from auto_ontology.utils.model_config import resolve
-from auto_ontology.vdb.records import write_embedded_rows
 
 if TYPE_CHECKING:
     import pandas as pd
-
-    from auto_ontology.vdb.feature_group import FeatureGroupVDB
 
 logger = logging.getLogger(__name__)
 
@@ -63,13 +61,6 @@ _EMBED_API_KEY = resolve("EMBED", "API_KEY")
 # connections. They back off for seconds; the chunk-level retry below is the
 # slow one, for a rate limit that needs minutes to clear.
 _REQUEST_RETRIES = 5
-
-# Interactive writes (an edited column, a saved analysis) run inside a
-# request handler, so a dead endpoint has to surface in about a minute: one
-# 60s attempt and one retry for a transient blip, instead of the ingest-sized
-# 600s and five retries.
-_INTERACTIVE_TIMEOUT_S = 60.0
-_INTERACTIVE_RETRIES = 1
 
 # Retry policy for a chunk the endpoint refused. Delays are long on purpose:
 # the failure being retried is a rate limit, and the quota needs wall-clock time
@@ -177,7 +168,9 @@ def embed_texts(
 
     Blank texts are not sent and come back as ``None``. Raises the client's
     error when a request fails after its retries -- an
-    :class:`openai.APIStatusError` carries the HTTP status in its message.
+    :class:`openai.APIStatusError` carries the HTTP status in its message --
+    and :class:`~auto_ontology.vectors.store.DimensionError` when a vector is
+    not of ``EMBED_DIMENSIONS`` values.
     *timeout* (seconds per request) and *retries* (per request) default to the
     ingest-sized ``params.request_timeout_s`` and ``_REQUEST_RETRIES``; a caller
     with its own retry loop passes ``retries=0`` so the two do not multiply.
@@ -193,9 +186,8 @@ def embed_texts(
         client = client.with_options(max_retries=retries)
     batches = list(itertools.batched(to_send, max(1, params.inference_batch_size)))
     prefix = _text_prefix(params.model_name, input_type)
-    # EMBED_DIMENSIONS asks the model for that many: a model such as OpenAI's
-    # text-embedding-3 answers with its full size otherwise. Left unset for a
-    # model that refuses the field, as vLLM does for a fixed-size one.
+    # A model such as OpenAI's text-embedding-3 answers with its full size
+    # unless asked for another.
     dimensions = resolve("EMBED", "DIMENSIONS")
     sized = {"dimensions": int(dimensions)} if dimensions else {}
 
@@ -223,6 +215,13 @@ def embed_texts(
                 f"for {len(indices)} input(s)."
             )
         for item in response.data:
+            if sized and len(item.embedding) != sized["dimensions"]:
+                from auto_ontology.vectors.store import DimensionError
+
+                raise DimensionError(
+                    f"the model answered {len(item.embedding)} dimensions, "
+                    f"{sized['dimensions']} were asked for"
+                )
             vectors[indices[item.index]] = list(item.embedding)
 
     if len(batches) == 1:
@@ -448,151 +447,3 @@ def batch_embed_chunks(
         total,
         time.monotonic() - started,
     )
-
-
-def batch_embed(
-    rows: "list[dict] | pd.DataFrame",
-    params: EmbedParams,
-) -> "pd.DataFrame":
-    """Embed *rows* and return one DataFrame with the embeddings.
-
-    A concatenating wrapper over :func:`batch_embed_chunks`, for the callers
-    that want the whole result in hand. Prefer the generator when the rows are
-    going straight into a VDB — it bounds peak memory and starts persisting
-    before the last chunk is embedded.
-
-    Returns an empty DataFrame when *rows* is empty or the embed step yields
-    nothing; the caller decides whether that is an error.
-    """
-    import pandas as pd
-
-    frames = list(batch_embed_chunks(rows, params))
-    if not frames:
-        return pd.DataFrame()
-    return pd.concat(frames, ignore_index=True)
-
-
-def embed_rows(
-    rows: list[dict[str, Any]],
-    params: EmbedParams,
-    *,
-    what: str,
-) -> list[dict[str, Any]]:
-    """Embed already-built rows as passages, all or nothing.
-
-    For the small, interactive writes -- one analysis, one attribute, one
-    edited column -- where a failure should reach the caller instead of being
-    retried for minutes the way an ingest chunk is: one 60s attempt and one
-    retry, so a dead endpoint fails the request in about two minutes rather
-    than an hour. Returns copies of the rows
-    that came back with an embedding, ready for
-    :func:`~auto_ontology.vdb.records.write_embedded_rows`. Raises
-    ``RuntimeError`` when the endpoint fails or returns no embeddings; *what*
-    names the rows in that message.
-    """
-    if not rows:
-        return []
-    try:
-        vectors = embed_texts(
-            [row.get("text") or "" for row in rows],
-            params,
-            "passage",
-            timeout=_INTERACTIVE_TIMEOUT_S,
-            retries=_INTERACTIVE_RETRIES,
-        )
-    except Exception as exc:
-        raise RuntimeError(
-            f"Embedding {len(rows)} {what} row(s) via {params.embed_invoke_url} "
-            f"failed: {exc}"
-        ) from exc
-
-    embedded = [
-        {**row, "metadata": {**(row.get("metadata") or {}), "embedding": vector}}
-        for row, vector in zip(rows, vectors)
-        if vector
-    ]
-    if not embedded:
-        raise RuntimeError(
-            f"Embedding step produced 0/{len(rows)} {what} rows with embeddings."
-        )
-    return embedded
-
-
-def embed_rows_into_vdb(
-    rows: list[dict[str, Any]],
-    params: EmbedParams,
-    vdb: "FeatureGroupVDB",
-    *,
-    what: str,
-) -> int:
-    """:func:`embed_rows`, then append the result to *vdb*.
-
-    Returns the number of rows written.
-    """
-    if not rows:
-        return 0
-    before = time.time()
-    embedded = embed_rows(rows, params, what=what)
-    written = write_embedded_rows(vdb, embedded)
-    logger.info(
-        "Embedded and appended %d/%d %s row(s) via %s in %.2fs.",
-        len(embedded),
-        len(rows),
-        what,
-        type(vdb).__name__,
-        time.time() - before,
-    )
-    return written
-
-
-def embed_docs_into_vdb(
-    docs: list[dict],
-    embed_params: EmbedParams,
-    vdb: "FeatureGroupVDB",
-    database_name: str | None = None,
-) -> int:
-    """Embed *docs* and upsert them into *vdb*.
-
-    Each doc must have at least ``id``, ``name``, ``label``, and ``text`` keys
-    (the shape returned by ``fetch_sql_attribute_docs`` and
-    ``fetch_suggested_sql_attribute_docs``). An optional ``source`` key is
-    carried through to the metadata unchanged (empty string when absent) —
-    used by SqlAttribute docs so retrieval hits know their provenance
-    (``"sql"``, ``"bridgeTable"``, …) without an extra lookup.
-
-    Returns the number of rows successfully embedded and ingested.
-    Raises ``RuntimeError`` when the embedding call produces zero embedded rows
-    so the caller can decide how to handle the failure.
-    """
-    if not docs:
-        return 0
-
-    rows = []
-    for item in docs:
-        node_id = item.get("id")
-        path = (
-            f"auto_ontology:{node_id}"
-            if node_id is not None
-            else "auto_ontology:unknown"
-        )
-        tabular_fields = {
-            "id": node_id,
-            "label": item.get("label", ""),
-            "name": item.get("name", ""),
-            "source_path": path,
-            "database_name": database_name,
-            "source": item.get("source", ""),
-        }
-        rows.append(
-            {
-                "text": (item.get("text") or "").strip(),
-                "path": path,
-                "page_number": -1,
-                "metadata": {
-                    **tabular_fields,
-                    "content_metadata": dict(tabular_fields),
-                },
-            }
-        )
-    label = str(docs[0].get("label") or "document")
-    return embed_rows_into_vdb(rows, embed_params, vdb, what=label)

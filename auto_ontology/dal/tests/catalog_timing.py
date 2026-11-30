@@ -314,10 +314,6 @@ def _reads(
         ),
         ("fetch_table_context", lambda: ds.fetch_table_context(table["id"])),
         (
-            "fetch_tables_and_columns_by_node_ids(33)",
-            lambda: ds.fetch_tables_and_columns_by_node_ids(some_tables + some_columns),
-        ),
-        (
             "fetch_bridge_table_candidates(db)",
             lambda: ds.fetch_bridge_table_candidates(database["name"]),
         ),
@@ -431,7 +427,6 @@ THRESHOLDS_MS: dict[str, float] = {
     "fetch_tables_by_ids(10)": 22,
     "fetch_table_column_names(db, 11,500)": 245,
     "fetch_table_context": 5.7,
-    "fetch_tables_and_columns_by_node_ids(33)": 41,
     "fetch_bridge_table_candidates(db)": 160,
     "find_column_id_by_table_and_name(db)": 5.0,
     "find_column_id_by_table_and_name": 5.0,

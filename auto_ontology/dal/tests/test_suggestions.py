@@ -10,11 +10,10 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Iterator
-from typing import Any
-from unittest import mock
 
 import pytest
 
+from auto_ontology.vectors import render
 from auto_ontology.dal import custom_analyses as ca
 from auto_ontology.dal import schema as s
 from auto_ontology.dal.tests.builders import Ontology
@@ -32,17 +31,8 @@ def database(ontology: Ontology) -> Iterator[str]:
 
 
 def _embedded_texts(analysis_id: str) -> list[str]:
-    """The texts ``embed_custom_analyses`` hands the embedder for
-    *analysis_id*."""
-    rows: list[dict[str, Any]] = []
-
-    def record(batch: list[dict[str, Any]], *_: object, **__: object) -> int:
-        rows.extend(batch)
-        return len(batch)
-
-    with mock.patch("auto_ontology.utils.embedding.embed_rows_into_vdb", record):
-        ca.embed_custom_analyses(None, None, analysis_id)  # type: ignore[arg-type]
-    return [row["text"] for row in rows]
+    """The texts the CustomAnalysis renderer makes of *analysis_id*."""
+    return [row["text"] for row in render.rows(render.CUSTOM_ANALYSIS, [analysis_id])]
 
 
 def _query(database: str, name: str = "revenue_by_country", **parts: object) -> dict:

@@ -2,11 +2,9 @@
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Data Access Layer — catalog datasource queries and VDB re-embedding.
+"""Catalog datasource queries, and the catalog edit with its vectors refresh.
 
 All direct store access lives in auto_ontology/dal/datasources.py.
-This module only keeps the VDB orchestration: update_node_properties
-and its helpers that mix catalog reads with pgvector upserts.
 """
 
 from __future__ import annotations
@@ -25,16 +23,11 @@ from auto_ontology.dal.datasources import (
     fetch_tables_for_schema,
     patch_catalog_node,
 )
-from auto_ontology.dal.terms import (
-    fetch_column_attribute_embedding_contexts_by_column_id,
-)
-from auto_ontology.semantic.embed import build_semantic_embedder
 from auto_ontology.server import graph_binding
-from auto_ontology.utils.catalog_reembed import (
-    refresh_catalog_embeddings as _refresh_vdb_embeddings,
-)
 from auto_ontology.utils.column_types import sample_values_edit_error
 from auto_ontology.utils.sample_values import stringify_sample_values
+from auto_ontology.vectors import bound as bound_vectors
+from auto_ontology.vectors import render
 
 logger = logging.getLogger(__name__)
 
@@ -57,9 +50,8 @@ def update_node_properties(
 
     Returns ``{id, ...updated_fields}``. When the patch touches fields that
     feed retrieval text (``Table``/``Column`` description or column
-    ``sample_values``), stale pgvector rows are deleted and re-appended once
-    the write is accepted
-    (:func:`~auto_ontology.server.graph_binding.after_commit`).
+    ``sample_values``), the vectors that read them are refreshed once the
+    write is accepted (:func:`~auto_ontology.server.graph_binding.after_commit`).
 
     Raises ``ValueError`` when the patch would put sample values on a column
     whose declared SQL type cannot hold hand-written text; both routes that
@@ -83,31 +75,21 @@ def update_node_properties(
         # response model is a string list.
         result["sample_values"] = stringify_sample_values(result["sample_values"])
 
-    reembed_ids = _get_node_ids_for_embedding_update(
-        node_id=node_id,
-        label=patched["label"],
-        properties=properties,
-    )
-    if reembed_ids:
-        graph_binding.after_commit(lambda: _refresh_vdb_embeddings(reembed_ids))
-
-    if patched["label"] == Labels.COLUMN and (
-        "sample_values" in properties or "description" in properties
+    label = patched["label"]
+    if label in (Labels.TABLE, Labels.COLUMN) and (
+        "description" in properties or "sample_values" in properties
     ):
-        graph_binding.after_commit(lambda: _refresh_attribute_vectors(node_id))
+        kind = render.TABLE if label == Labels.TABLE else render.COLUMN
+        graph_binding.after_commit(lambda: _refresh_vectors({kind: [node_id]}))
 
     return result
 
 
-def _refresh_attribute_vectors(column_id: str) -> None:
+def _refresh_vectors(ids: dict[str, list[str]]) -> None:
     try:
-        _refresh_semantic_column_attribute_embeddings(column_id)
+        bound_vectors.refresh(ids, dependents=True)
     except Exception:
-        logger.warning(
-            "Failed to refresh semantic ColumnAttribute embeddings for column %r",
-            column_id,
-            exc_info=True,
-        )
+        logger.warning("Failed to refresh the vectors of %r", ids, exc_info=True)
 
 
 def _reject_uneditable_sample_values(node_id: str) -> None:
@@ -127,59 +109,3 @@ def _reject_uneditable_sample_values(node_id: str) -> None:
     error = sample_values_edit_error(props.get("data_type"))
     if error is not None:
         raise ValueError(error)
-
-
-def _get_node_ids_for_embedding_update(
-    *,
-    node_id: str,
-    label: str,
-    properties: dict[str, Any],
-) -> list[str]:
-    """Return the ids whose pgvector rows must be refreshed for *properties*.
-
-    * ``Column`` + ``description`` → column and parent ``Table`` (table text
-      lists column descriptions).
-    * ``Column`` + ``sample_values`` only → column only.
-    * ``Table`` + ``description`` → table only.
-    """
-    has_description = "description" in properties
-    has_sample_values = "sample_values" in properties
-
-    if label == Labels.TABLE:
-        return [node_id] if has_description else []
-
-    if label != Labels.COLUMN:
-        return []
-
-    if has_description:
-        table_id = fetch_parent_table_id_for_column(node_id)
-        targets = [node_id]
-        if table_id is not None:
-            targets.append(table_id)
-        else:
-            logger.warning(
-                "Column %r has no parent table; re-embedding column only.",
-                node_id,
-            )
-        return targets
-
-    if has_sample_values:
-        return [node_id]
-
-    return []
-
-
-def _refresh_semantic_column_attribute_embeddings(column_id: str) -> None:
-    """Refresh semantic VDB rows whose text includes this Column's description or samples."""
-    contexts = fetch_column_attribute_embedding_contexts_by_column_id(column_id)
-    for term, attrs in contexts:
-        if not attrs:
-            continue
-        embedder = build_semantic_embedder(term.get("database_name") or "", reset=False)
-        if embedder is None:
-            return
-        for attr in attrs:
-            attr_id = attr.get("id")
-            if attr_id:
-                embedder.vdb.delete_by_id(attr_id)
-        embedder.embed_column_attributes(attrs)

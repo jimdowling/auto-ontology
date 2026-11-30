@@ -5,9 +5,8 @@
 """The vector seam on the ontology's vectors store (plan D17).
 
 :class:`RelateVDB` is one collection, ``data_objects_layer`` or
-``semantic_layer``, of a :class:`~auto_ontology.vectors.store.VectorsStore`,
-with the methods and the contract of the feature-group store
-(:class:`~auto_ontology.vdb.feature_group.FeatureGroupVDB`):
+``semantic_layer``, of the vectors store, with the methods and the contract
+the feature-group store had:
 
   - ``retrieval`` applies ``where`` before it takes the top results, a list
     value being alternatives, and returns ``{"text", "metadata",
@@ -24,6 +23,11 @@ fail until it has ``top_k`` or the collection runs out. The hits are a
 :class:`Hits`, which says how many were dropped and whether that cut the
 result short. A store of another embedding space is not served at all
 (:class:`~auto_ontology.vectors.store.VectorsNotReadyError`).
+
+An adapter made without a store (:meth:`RelateVDB.bound`) searches the
+vectors bound with the calling context's graph
+(:mod:`auto_ontology.vectors.bound`) at each call, so one adapter serves
+every context of a process: the app's, a job's, a chat worker's.
 
 The transcript collections are not in the store: the conversation tier is
 not ported (plan D30).
@@ -42,7 +46,7 @@ from auto_ontology.vectors.documents import (
     EmbeddingSpace,
     document,
 )
-from auto_ontology.vectors.store import VectorsNotReadyError, VectorsStore
+from auto_ontology.vectors.store import VectorsStore
 
 logger = logging.getLogger(__name__)
 
@@ -74,11 +78,10 @@ class RelateVDB:
     ``space``.
 
     ``database_name`` with ``reset`` deletes that database's vectors of the
-    collection first, as the feature-group store did before an ingest.
-    ``check`` turns off the search's check against the caller's graph, for a
-    caller with no graph bound; every other caller keeps it. Any thread may
-    call it; a search with ``check`` reads the graph bound to the calling
-    thread's context.
+    collection first. ``check`` turns off the search's check against the
+    caller's graph, for a caller with no graph bound; every other caller
+    keeps it. Any thread may call it; a search with ``check`` reads the graph
+    bound to the calling thread's context.
     """
 
     metadata_filter_format = "dict"
@@ -93,12 +96,7 @@ class RelateVDB:
         reset: bool = False,
         check: bool = True,
     ) -> None:
-        if collection_name not in COLLECTIONS:
-            raise ValueError(
-                f"the vectors store holds {', '.join(COLLECTIONS)}, "
-                f"not {collection_name!r}"
-            )
-        self.collection_name = collection_name
+        self.collection_name = _collection(collection_name)
         self.database_name = database_name
         self.dimension = space.dimension
         self.vectors = vectors
@@ -109,6 +107,18 @@ class RelateVDB:
             logger.info(
                 "Deleted %d vectors of database %s", len(deleted), database_name
             )
+
+    @staticmethod
+    def bound(
+        collection_name: str, *, database_name: str | None = None
+    ) -> BoundRelateVDB:
+        """The collection of the vectors bound with the calling context's
+        graph, resolved at each search (:mod:`auto_ontology.vectors.bound`).
+        Raises ``ValueError`` for a collection the store does not hold."""
+        return BoundRelateVDB(collection_name, database_name=database_name)
+
+    def _searcher(self) -> Any:
+        return self.vectors
 
     def _document(self, row: dict[str, Any]) -> Document | None:
         label = str((row.get("metadata") or {}).get("label") or "")
@@ -150,41 +160,6 @@ class RelateVDB:
     def run(self, records: list, *, upsert: bool = False) -> int:
         return self.write_to_index(records, upsert=upsert)
 
-    def split_changed(
-        self, rows: list[dict[str, Any]]
-    ) -> tuple[list[dict[str, Any]], list[str]]:
-        """``(rows to embed, ids of every row)``: a row is unchanged when the
-        store holds its id with the fingerprint the row has now. Rows without
-        an id or text are dropped."""
-        documents = [
-            (row, made) for row in rows if (made := self._document(row)) is not None
-        ]
-        stored = self.vectors.fingerprints(ids=[made.id for _, made in documents])
-        changed = [
-            row
-            for row, made in documents
-            if stored.get(made.id, (None, None))[1] != made.fingerprint(self.space)
-        ]
-        return changed, [made.id for _, made in documents]
-
-    def delete_missing(
-        self,
-        database_name: str,
-        keep: Iterable[str],
-        labels: Sequence[str] | None = None,
-    ) -> int:
-        """Remove the collection's vectors of ``database_name`` whose ids are
-        not in ``keep``, only of ``labels`` when given; returns how many."""
-        kept = {str(node_id) for node_id in keep}
-        stale = [
-            node_id
-            for node_id in self.vectors.ids(
-                self.collection_name, database_name=database_name, labels=labels
-            )
-            if node_id not in kept
-        ]
-        return len(self.vectors.remove(stale))
-
     def delete_by_database(self, database_name: str) -> list[str]:
         """Remove the collection's vectors of ``database_name``; returns
         their ids."""
@@ -208,20 +183,6 @@ class RelateVDB:
         """Nothing: no transcript is in the store. Returns 0."""
         return 0
 
-    def ids_with_content_containing(
-        self, node_ids: list[str], fragment: str
-    ) -> list[str]:
-        """Those of ``node_ids`` the collection holds a vector of whose text
-        holds ``fragment`` literally, in the order given."""
-        stored = self.vectors.stored(str(node_id) for node_id in node_ids)
-        return [
-            node_id
-            for node_id in dict.fromkeys(str(node_id) for node_id in node_ids)
-            if node_id in stored
-            and stored[node_id].collection == self.collection_name
-            and fragment in stored[node_id].text
-        ]
-
     def retrieval(self, queries: list, top_k: int = 10, **kwargs: Any) -> list[Hits]:
         """The ``top_k`` nearest hits of each query vector among those
         ``kwargs["where"]`` admits, as :class:`Hits`: none for a ``top_k``
@@ -233,17 +194,13 @@ class RelateVDB:
         bound graph raises:
         :class:`~auto_ontology.store.context.GraphNotBoundError` without one.
         """
-        if self.vectors.state().space != self.space:
-            raise VectorsNotReadyError(
-                f"the {self.collection_name} vectors are not of {self.space}: "
-                "they are rebuilt before they are served"
-            )
         where = kwargs.get("where")
         return [self._search(query, top_k, where) for query in queries]
 
     def _search(
         self, query: Sequence[float], top_k: int, where: dict[str, Any] | None
     ) -> Hits:
+        searcher, space = self._searcher(), self.space
         if top_k <= 0:
             return Hits(short=False)
         # Stale hits by distance, and the window, which doubles while the
@@ -252,12 +209,13 @@ class RelateVDB:
         dropped: dict[str, float] = {}
         window = top_k
         while True:
-            hits = self.vectors.search(
-                self.collection_name, query, window, where, exclude=dropped
+            found = searcher.search_documents(
+                space, self.collection_name, query, window, where, exclude=dropped
             )
-            stored = self.vectors.stored(hit.id for hit in hits)
-            stale = self._stale(stored) if self._check else set()
-            served = [hit for hit in hits if hit.id in stored and hit.id not in stale]
+            hits = [hit for hit, _ in found]
+            stored = {hit.id: document for hit, document in found}
+            stale = self._stale(stored, space) if self._check else set()
+            served = [hit for hit in hits if hit.id not in stale]
             dropped |= {hit.id: hit.distance for hit in hits if hit.id in stale}
             if len(served) >= top_k or len(hits) < window:
                 served = served[:top_k]
@@ -277,7 +235,8 @@ class RelateVDB:
                 )
             window *= 2
 
-    def _stale(self, stored: dict[str, Any]) -> set[str]:
+    @staticmethod
+    def _stale(stored: dict[str, Any], space: EmbeddingSpace) -> set[str]:
         """The ids among ``stored`` whose fingerprint is not the one their
         object has in the bound graph, or whose object it does not have."""
         by_kind: dict[str, list[str]] = {}
@@ -285,7 +244,7 @@ class RelateVDB:
             by_kind.setdefault(found.label, []).append(node_id)
         current = render.fingerprints(
             {kind: ids for kind, ids in by_kind.items() if kind in render.RENDERERS},
-            self.space,
+            space,
         )
         return {
             node_id
@@ -295,3 +254,55 @@ class RelateVDB:
 
     def close(self) -> None:
         """Nothing to release: the store's handle belongs to its opener."""
+
+
+def _bound() -> Any:
+    # Imported at the call: auto_ontology.vectors.bound reaches this module
+    # back through auto_ontology.utils.
+    from auto_ontology.vectors import bound
+
+    return bound
+
+
+def _collection(name: str) -> str:
+    if name not in COLLECTIONS:
+        raise ValueError(
+            f"the vectors store holds {', '.join(COLLECTIONS)}, not {name!r}"
+        )
+    return name
+
+
+class BoundRelateVDB(RelateVDB):
+    """:class:`RelateVDB` over the vectors bound with the calling context's
+    graph (:meth:`RelateVDB.bound`): a search raises
+    :class:`~auto_ontology.vectors.bound.VectorsNotBoundError` where the
+    binding carries none, and
+    :class:`~auto_ontology.store.context.GraphNotBoundError` without a graph
+    binding. The seam's writes and deletes are a writer's own store's:
+    a writer refreshes (:func:`auto_ontology.vectors.bound.refresh`)."""
+
+    def __init__(self, collection_name: str, *, database_name: str | None = None):
+        self.collection_name = _collection(collection_name)
+        self.database_name = database_name
+        self._check = True
+
+    def _searcher(self) -> Any:
+        return _bound().require()
+
+    @property
+    def space(self) -> EmbeddingSpace:  # type: ignore[override]
+        return _bound().require().space
+
+    @property
+    def dimension(self) -> int:  # type: ignore[override]
+        return self.space.dimension
+
+    @property
+    def vectors(self) -> VectorsStore:  # type: ignore[override]
+        found = _bound().require()
+        store = getattr(found, "store", None)
+        if not isinstance(store, VectorsStore):
+            raise _bound().ReadOnlyError(
+                "the bound vectors are searched here and written by their owner"
+            )
+        return store

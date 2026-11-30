@@ -15,7 +15,7 @@ their own.
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -26,9 +26,13 @@ from auto_ontology.catalog.model import CatalogNode
 from auto_ontology.dal import custom_analyses, pql_analyses, reset
 from auto_ontology.catalog.store import queries
 from auto_ontology.dal.tests import support
-from auto_ontology.store import cypher, graph_schema
+from auto_ontology.store import context, cypher, graph_schema
 from auto_ontology.store.context import graph, graph_transaction
 from auto_ontology.store.writer import Writer
+from auto_ontology.vectors import render
+from auto_ontology.vectors.bound import LocalVectors
+from auto_ontology.vectors.store import VectorsStore
+from auto_ontology.vectors.tests.support import SPACE, FakeEmbedder, LocalStore
 
 
 @pytest.fixture
@@ -41,45 +45,28 @@ def job(tmp_path: Path) -> Iterator[Writer]:
         yield writer
 
 
-class _Vectors:
-    """Every vector collection, recording each delete with the number of
-    nodes the graph held when it was asked."""
+class _Vectors(LocalVectors):
+    """Vectors on local disk that record each reconciliation: its kinds and
+    the number of nodes the graph held when it was asked."""
 
-    def __init__(self) -> None:
-        self.calls: list[tuple[str, str, int]] = []
+    def __init__(self, store: LocalStore) -> None:
+        super().__init__(VectorsStore.on(store), FakeEmbedder(), SPACE)
+        self.calls: list[tuple[tuple[str, ...], int]] = []
 
-    def collection(self, name: str) -> Any:
-        vectors = self
-
-        class Collection:
-            def delete_all(self) -> int:
-                vectors.calls.append((name, "all", _nodes()))
-                return 7
-
-            def delete_by_database(self, database_name: str) -> list[str]:
-                vectors.calls.append((name, database_name, _nodes()))
-                return ["a", "b", "c"]
-
-        return Collection()
+    def reconcile(self, kinds: Sequence[str] = (), **options: Any) -> Any:
+        self.calls.append((tuple(kinds), _nodes()))
+        return super().reconcile(kinds, **options)
 
 
 @pytest.fixture
-def vectors() -> Iterator[_Vectors]:
-    found = _Vectors()
-    with mock.patch.multiple(
-        reset,
-        **{
-            factory: (lambda name=factory: found.collection(name))
-            for factory in (
-                "get_semantic_vdb",
-                "get_data_vdb",
-                "get_conversation_vdb",
-                "get_conversation_semantic_vdb",
-                "get_one_hop_path_vdb",
-            )
-        },
-    ):
-        yield found
+def vectors(job: Writer, tmp_path: Path) -> Iterator[_Vectors]:
+    store = LocalStore(tmp_path / "vectors")
+    found = _Vectors(store)
+    try:
+        with context.with_vectors(found):
+            yield found
+    finally:
+        store.close()
 
 
 def _nodes() -> int:
@@ -413,7 +400,7 @@ def test_a_database_that_does_not_exist_changes_nothing(
     result = reset.delete_all_data("nowhere")
 
     assert support.graph_counts() == before
-    assert (result.data_rows, result.semantic_rows) == (12, 3)
+    assert (result.data_rows, result.semantic_rows) == (0, 0)
 
 
 # ---------------------------------------------------------------------------
@@ -425,24 +412,22 @@ def test_the_graph_halves_touch_no_vector_and_the_vector_halves_no_node(
     job: Writer, vectors: _Vectors
 ) -> None:
     _world()
+    super(_Vectors, vectors).reconcile(render.KINDS)
+    held = set(vectors.store.fingerprints())
     reset.delete_all_graph("shop")
     assert vectors.calls == []
+    assert set(vectors.store.fingerprints()) == held
 
     before = support.graph_counts()
     result = reset.delete_all_vectors("shop")
     assert support.graph_counts() == before
-    assert [call[:2] for call in vectors.calls] == [
-        ("get_semantic_vdb", "shop"),
-        ("get_data_vdb", "shop"),
-        ("get_conversation_vdb", "shop"),
-        ("get_conversation_semantic_vdb", "shop"),
-        ("get_one_hop_path_vdb", "shop"),
+    assert [kinds for kinds, _ in vectors.calls] == [
+        reset.SEMANTIC_KINDS,
+        reset.DATA_KINDS,
     ]
-    assert (result.database_name, result.semantic_rows, result.data_rows) == (
-        "shop",
-        3,
-        12,
-    )
+    gone = held - set(vectors.store.fingerprints())
+    assert result.database_name == "shop" and result.data_rows > 0
+    assert result.semantic_rows + result.data_rows == len(gone)
 
 
 def test_delete_all_data_deletes_the_vectors_after_the_whole_graph(
@@ -456,8 +441,12 @@ def test_delete_all_data_deletes_the_vectors_after_the_whole_graph(
     reset.delete_all_data(None)
 
     assert _nodes() == 0
-    assert {count for *_, count in vectors.calls} == {0}
-    assert [call[:2] for call in vectors.calls][0] == ("get_semantic_vdb", "all")
+    assert {count for _, count in vectors.calls} == {0}
+    assert [kinds for kinds, _ in vectors.calls] == [
+        reset.SEMANTIC_KINDS,
+        reset.DATA_KINDS,
+    ]
+    assert vectors.store.fingerprints() == {}
 
 
 # ---------------------------------------------------------------------------

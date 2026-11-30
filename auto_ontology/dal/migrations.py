@@ -73,7 +73,9 @@ def _added_name(constraint: Constraint) -> str:
 #:
 #: Three were retired with the tables they altered, when the ontology moved
 #: to the relate store (plan D30): ``alter:catalog_column:distinct_ratio``,
-#: ``alter:term:generation_status`` and ``alter:custom_analysis:suggestions``.
+#: ``alter:term:generation_status`` and ``alter:custom_analysis:suggestions``;
+#: and ``alter:vector_row:conversation_content`` with ``vector_row``, when the
+#: vectors moved to a relate store of their own (plan D17).
 #: The system was unreleased (plan D11), and a database that recorded them
 #: is still current, since :func:`~auto_ontology.dal.schema_version.schema_state`
 #: counts only the steps that are missing; their tables stay there, unused,
@@ -85,17 +87,6 @@ ALTERATIONS: list[Step] = [
         kind="alter",
         sql=(
             "ADD COLUMN `token` VARCHAR(64) CHARACTER SET utf8mb4 "
-            "COLLATE utf8mb4_bin NULL"
-        ),
-    ),
-    Step(
-        id="alter:vector_row:conversation_content",
-        table=s.vector_row.name,
-        kind="alter",
-        sql=(
-            "ADD COLUMN `conversation_id` VARCHAR(191) CHARACTER SET utf8mb4 "
-            "COLLATE utf8mb4_bin NULL, "
-            "ADD COLUMN `content` MEDIUMTEXT CHARACTER SET utf8mb4 "
             "COLLATE utf8mb4_bin NULL"
         ),
     ),

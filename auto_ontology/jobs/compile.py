@@ -5,7 +5,7 @@
 """Compile the semantic layer of every ingested database.
 
 One pass compiles each database in turn (a failure in one does not stop the
-others), reconciles the semantic vectors, propagates PII tags to the new
+others), reconciles the vectors with the graph, propagates PII tags to the new
 attributes, replays the tagging rules, and proposes the columns of the
 compiled databases that name entities
 (:func:`auto_ontology.semantic.entity_columns.propose_entity_columns`). The
@@ -62,6 +62,7 @@ from auto_ontology.semantic.entity_columns import (
     propose_entity_columns,
     remember_answered,
 )
+from auto_ontology.vectors import bound as bound_vectors
 
 logger = logging.getLogger(__name__)
 
@@ -74,7 +75,7 @@ class Pass:
     #: Its row in ``semantic_compilation_history``; ``None`` when there was
     #: nothing to compile or the row could not be written.
     run_id: int | None
-    #: Whether every database compiled and its vectors were brought up to date.
+    #: Whether every database compiled and the vectors were brought up to date.
     succeeded: bool
     compiled: list[str] = field(default_factory=list)
     #: The entity columns the pass proposed, for :func:`remember_answered`
@@ -126,7 +127,8 @@ def compile_pass(run: Run = UNPUBLISHED, *, publish_each: bool = True) -> Pass:
             if publish_each:
                 run.publish(f"the semantic layer of {database_name}")
         record_progress(result.run_id, "reconciling vectors")
-        if embed.reconcile_all():
+        vectors = bound_vectors.reconcile()
+        if vectors is not None and vectors.failed:
             result.succeeded = False
         record_progress(result.run_id, "tagging")
         run_pii_propagation("compile")

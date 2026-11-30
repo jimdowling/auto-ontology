@@ -79,25 +79,17 @@ def job_database_env(feature_store: Any) -> None:
 
 def own_tables(config: OntologyConfig, table_prefix: str) -> str:
     """A pattern for the tables the system keeps in the project's online
-    database: the app's, under ``table_prefix``, and the online tables of its
-    vector feature groups, ``<name>_<version>``, and of the entity alias and
-    vector feature groups, ``<stem>_<term>_<key>_entity_alias_<version>`` and
+    database: the app's, under ``table_prefix``, and the online tables of the
+    entity alias and vector feature groups,
+    ``<stem>_<term>_<key>_entity_alias_<version>`` and
     ``<stem>_<term>_<key>_entity_vectors_<version>``, any system's.
 
     A source over that database ingests them as data otherwise, as the
-    example's ``^sales_`` did with ``sales_ontology_semantic_1``.
+    example's ``^sales_`` did with the online table of a feature group.
     """
-    groups = (
-        config.data_objects_fg,
-        config.semantic_fg,
-        config.conversation_fg,
-        config.conversation_semantic_fg,
-        config.one_hop_paths_fg,
-    )
     from auto_ontology.entities.aliases import VERSION as ALIAS_VERSION
 
-    alternatives = [f"{re.escape(group)}_{config.fg_version}$" for group in groups]
-    alternatives.append(rf"[a-z0-9_]*_entity_(?:alias|vectors)_{ALIAS_VERSION}$")
+    alternatives = [rf"[a-z0-9_]*_entity_(?:alias|vectors)_{ALIAS_VERSION}$"]
     if table_prefix:
         alternatives.append(re.escape(table_prefix))
     return f"^(?:{'|'.join(alternatives)})"

@@ -320,9 +320,8 @@ def compiling(monkeypatch: pytest.MonkeyPatch, local_store: JobStore) -> list[ob
             raise RuntimeError("the LLM timed out")
         return 3
 
-    def reconcile() -> int:
+    def reconcile() -> None:
         seen.append("reconcile")
-        return 0
 
     monkeypatch.setattr(compile_job, "is_semantic_compilation_enabled", lambda: True)
     monkeypatch.setattr(
@@ -340,7 +339,7 @@ def compiling(monkeypatch: pytest.MonkeyPatch, local_store: JobStore) -> list[ob
         lambda run_id, outcome: seen.append(("finish", run_id, outcome)),
     )
     monkeypatch.setattr(compile_job, "run_semantic_compilation", compiled)
-    monkeypatch.setattr(compile_job.embed, "reconcile_all", reconcile)
+    monkeypatch.setattr(compile_job.bound_vectors, "reconcile", reconcile)
     monkeypatch.setattr(compile_job, "run_pii_propagation", lambda stage: None)
     monkeypatch.setattr(compile_job, "replay_rules", lambda stage: mark("rules"))
     monkeypatch.setattr(compile_job, "propose_entity_columns", lambda names: answers)
@@ -421,10 +420,6 @@ def semantic_reset(
         context.graph().write("CREATE (:Marker {name: 'Customer', id: 'old'})")
         run.publish("the old layer")
 
-    def delete_vectors(database_name: str | None) -> int:
-        compiling.append("vectors deleted")
-        return 2
-
     def delete_graph(database_name: str | None) -> int:
         context.graph().write("MATCH (m:Marker {name: 'Customer'}) DETACH DELETE m")
         return 1
@@ -441,17 +436,15 @@ def semantic_reset(
             )
         return 3
 
-    def reconcile() -> int:
+    def reconcile() -> None:
         compiling.append(("reconcile", _customers()))
-        return 0
 
-    monkeypatch.setattr(graph_reset, "delete_semantic_vectors", delete_vectors)
     monkeypatch.setattr(graph_reset, "delete_semantic_graph", delete_graph)
     monkeypatch.setattr(
         compile_job.embed, "database_names", lambda: ["retail", "sales"]
     )
     monkeypatch.setattr(compile_job, "run_semantic_compilation", compiled)
-    monkeypatch.setattr(compile_job.embed, "reconcile_all", reconcile)
+    monkeypatch.setattr(compile_job.bound_vectors, "reconcile", reconcile)
     compiling.clear()
     return compiling
 
@@ -474,9 +467,6 @@ def test_a_semantic_reset_publishes_once_after_the_compile(
 
     published = generations(local_store)[before:]
     assert published == [["Customer", "catalog", "rules", "sales"]]
-    assert semantic_reset.index("vectors deleted") < semantic_reset.index(
-        ("compile", "retail")
-    )
     # sales linked to the Customer that retail recreated, before the one
     # publication.
     assert ("reconcile", ["new"]) in semantic_reset
@@ -515,13 +505,11 @@ def test_a_semantic_reset_whose_compile_fails_publishes_nothing(
 
     assert generations(local_store) == before
     assert before[-1] == ["Customer", "catalog"]
-    # The pass stops at the first database, and the vectors of the layer that
-    # stays are reconciled on its generation again.
+    # The pass stops at the first database, and both candidates are
+    # discarded: the layer that stays keeps the vectors published with it.
     assert semantic_reset == [
-        "vectors deleted",
         ("progress", "compiling retail (database 1 of 2)"),
         ("compile", "retail"),
-        ("reconcile", ["old"]),
         ("finish", 7, "failed"),
     ]
 
@@ -535,8 +523,9 @@ def attached(
     local_store: JobStore, monkeypatch: pytest.MonkeyPatch
 ) -> list[tuple[str, str, int]]:
     """Sources ``sales_mysql`` and ``crm_pg`` in an accepted generation, with
-    the vectors deletes recorded, not done: returns ``(database, what,
-    head generation)`` of each."""
+    the reconciliations of the vectors after a removal recorded, not done:
+    returns ``(the databases they were for, what, head generation)`` of
+    each."""
     from auto_ontology.connectors import sources
     from auto_ontology.dal import reset as graph_reset
 
@@ -598,7 +587,8 @@ def test_removing_a_source_publishes_its_removal_before_its_vectors_go(
     assert reset.main(["--all", "--database", "sales"]) == 0
 
     assert _databases(local_store) == {"crm": (True, False)}
-    assert attached == [("sales", "vectors", removed + 1)]
+    # Before the publication, which carries the vectors with the graph.
+    assert attached == [(None, "vectors", removed)]
     assert started == []
 
 
@@ -646,7 +636,7 @@ def test_removals_no_reset_did_are_done_by_the_next_reset_or_ingest(
     )
     assert reset.main(["--all", "--database", "crm"]) == 0
     assert _databases(local_store) == {}
-    assert [name for name, _, _ in attached] == ["crm", "sales"]
+    assert [name for name, _, _ in attached] == [None]
 
     # The next ingest does what no reset did.
     _published(local_store, lambda: sources.add_source("crm_pg"))
@@ -661,46 +651,48 @@ def test_removals_no_reset_did_are_done_by_the_next_reset_or_ingest(
     assert ingest.main([]) == 0
 
     assert _databases(local_store) == {}
-    assert [name for name, _, _ in attached] == ["crm", "sales", "crm"]
+    assert [name for name, _, _ in attached] == [None, None]
 
 
 # import
 
 
-def test_an_import_publishes_once_and_embeds_after_it(
+def test_an_import_publishes_once_with_its_vectors_reconciled_before(
     local_store: JobStore, started: list[object], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from auto_ontology.server.model_interchange import embed
+    from auto_ontology.server.model_interchange import service
 
     seen: list[object] = []
 
-    def apply(yaml_text: str, *, replace: bool) -> tuple[dict[str, Any], object]:
+    def apply(yaml_text: str, *, replace: bool) -> dict[str, Any]:
         seen.append(provenance.current())
         mark("term-a", "term-b")
-        return {"created": 2}, "buffer"
+        return {"created": 2}
 
-    def flush(buffer: object) -> dict[str, Any]:
-        seen.append(("embedded", buffer, head_generation(local_store)))
-        return {"semantic_rows": 2}
+    def embedded() -> dict[str, Any]:
+        seen.append(("embedded", head_generation(local_store)))
+        return {"embedded": 2}
 
     monkeypatch.setattr(import_model, "_read", lambda path: "yaml")
     monkeypatch.setattr(import_model, "apply_model", apply)
-    monkeypatch.setattr(embed, "flush_import_embeddings", flush)
+    monkeypatch.setattr(service, "embed_imported", embedded)
 
     assert import_model.main(["--file", "Resources/model.yaml"]) == 0
 
     assert generations(local_store) == [["term-a", "term-b"]]
+    # Generation 1 is the first start's; the import is generation 2.
     assert seen == [
         (Source.IMPORT, "Resources/model.yaml"),
-        ("embedded", "buffer", head_generation(local_store)),
+        ("embedded", 1),
     ]
+    assert head_generation(local_store) == 2
     assert started == []
 
 
 def test_an_import_that_fails_publishes_nothing(
     local_store: JobStore, started: list[object], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def apply(yaml_text: str, *, replace: bool) -> tuple[dict[str, Any], object]:
+    def apply(yaml_text: str, *, replace: bool) -> dict[str, Any]:
         mark("term-a")
         raise ValueError("SQL attribute 'revenue' no longer parses")
 

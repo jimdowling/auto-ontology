@@ -29,9 +29,9 @@ from auto_ontology.vdb import (
     DATA_VDB_COLLECTION,
     SEMANTIC_VDB_COLLECTION,
 )
-from auto_ontology.vdb.memory import MemoryVDB
 from auto_ontology.vdb.records import to_vdb_records
 from auto_ontology.vdb.relate import Hits, RelateVDB
+from auto_ontology.vdb.tests.exact import ExactVDB
 from auto_ontology.vectors import render
 from auto_ontology.vectors.documents import EmbeddingSpace
 from auto_ontology.vectors.reconcile import reconcile
@@ -93,16 +93,16 @@ class _Fixed(Retriever):
 
 
 @pytest.fixture
-def synthetic(local_vectors: LocalStore) -> Iterator[tuple[RelateVDB, MemoryVDB]]:
-    """The same 1,500 embedded rows in the relate adapter and in the
-    in-memory store, which is an exact filtered search."""
+def synthetic(local_vectors: LocalStore) -> Iterator[tuple[RelateVDB, ExactVDB]]:
+    """The same 1,500 embedded rows in the relate adapter and in an exact
+    filtered search."""
     records = to_vdb_records(_rows(1500, seed=7))
     vectors = VectorsStore.on(local_vectors)
     vectors.prepare(SYNTHETIC)
     relate = RelateVDB(
         vectors, collection_name=SEMANTIC_VDB_COLLECTION, space=SYNTHETIC, check=False
     )
-    exact = MemoryVDB(SEMANTIC_VDB_COLLECTION)
+    exact = ExactVDB(SEMANTIC_VDB_COLLECTION)
     assert relate.run(records) == exact.run(records) == 1500
     yield relate, exact
 
@@ -152,7 +152,7 @@ def _shapes() -> list[dict[str, Any] | None]:
 
 
 def test_a_search_is_the_exact_filtered_search_for_every_filter_shape(
-    synthetic: tuple[RelateVDB, MemoryVDB],
+    synthetic: tuple[RelateVDB, ExactVDB],
 ) -> None:
     relate, exact = synthetic
     rows = _rows(1500, seed=7)
@@ -199,7 +199,7 @@ def _same(ours: list[dict], theirs: list[dict], distance: str) -> None:
 
 
 def test_the_callers_get_the_same_candidates_from_either_store(
-    synthetic: tuple[RelateVDB, MemoryVDB],
+    synthetic: tuple[RelateVDB, ExactVDB],
 ) -> None:
     relate, exact = synthetic
     queries = np.random.default_rng(5).standard_normal((3, DIMENSION))
@@ -231,42 +231,28 @@ def test_the_callers_get_the_same_candidates_from_either_store(
 
 
 def test_the_seam_writes_replace_and_deletes_report(
-    synthetic: tuple[RelateVDB, MemoryVDB],
+    synthetic: tuple[RelateVDB, ExactVDB],
 ) -> None:
     relate, exact = synthetic
-    rows = [{**row, "metadata": dict(row["metadata"])} for row in _rows(10, seed=7)]
-    for row in rows:
-        row["metadata"].pop("embedding")
-
-    changed, ids = relate.split_changed(rows)
-    assert changed == [] and ids == [row["metadata"]["id"] for row in rows]
+    rows = _rows(10, seed=7)
     rows[0]["text"] = "edited"
-    rows[1]["metadata"]["name"] = "renamed"
-    assert relate.split_changed([*rows, {"text": "", "metadata": {"id": "x"}}]) == (
-        rows[:2],
-        ids,
-    )
+    assert relate.run(to_vdb_records(rows[:1])) == exact.run(to_vdb_records(rows[:1]))
+    [[hit]] = relate.retrieval([rows[0]["metadata"]["embedding"]], top_k=1)
+    assert hit["text"] == "edited" and hit["_distance"] == pytest.approx(0, abs=1e-6)
 
     sales = relate.vectors.ids(SEMANTIC_VDB_COLLECTION, database_name="sales")
-    kept = sales[:3]
-    removed = relate.delete_missing("sales", kept, labels=["Term"])
-    assert removed == exact.delete_missing("sales", kept, labels=["Term"])
     assert sorted(relate.delete_by_database("hr")) == sorted(
         exact.delete_by_database("hr")
     )
-    assert relate.delete_by_id(kept[0]) == exact.delete_by_id(kept[0]) == 1
-    assert relate.delete_by_id(kept[0]) == 0
-    first = [row["metadata"]["id"] for row in rows[2:6]]
-    assert relate.ids_with_content_containing(
-        [*reversed(first), "gone"], "text"
-    ) == exact.ids_with_content_containing([*reversed(first), "gone"], "text")
+    assert relate.delete_by_id(sales[0]) == exact.delete_by_id(sales[0]) == 1
+    assert relate.delete_by_id(sales[0]) == 0
     assert relate.delete_by_conversation("sales", "c1") == 0
     assert relate.delete_all() == exact.delete_all()
     assert relate.vectors.fingerprints() == {}
 
 
 def test_a_data_layer_collection_sees_none_of_the_semantic_one(
-    synthetic: tuple[RelateVDB, MemoryVDB],
+    synthetic: tuple[RelateVDB, ExactVDB],
 ) -> None:
     relate, _ = synthetic
     data = RelateVDB(
@@ -296,7 +282,7 @@ def test_a_data_layer_collection_sees_none_of_the_semantic_one(
 
 @pytest.mark.parametrize("top_k", [0, -3])
 def test_a_search_for_no_hits_returns_none(
-    synthetic: tuple[RelateVDB, MemoryVDB], top_k: int
+    synthetic: tuple[RelateVDB, ExactVDB], top_k: int
 ) -> None:
     relate, _ = synthetic
 

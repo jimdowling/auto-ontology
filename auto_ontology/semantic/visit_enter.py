@@ -44,7 +44,6 @@ from auto_ontology.semantic.deterministic import (
     lacks_description,
 )
 from auto_ontology.semantic.domain import DomainSummary
-from auto_ontology.semantic.embed import _MAX_EMBEDDED_JSON_SAMPLE_LEN, SemanticEmbedder
 from auto_ontology.semantic.fk_suggester import (
     declared_pk_column_names,
     suggest_potential_foreign_keys,
@@ -61,6 +60,9 @@ from auto_ontology.server.sql_attributes.service import (
     create_sql_attribute,
 )
 from auto_ontology.utils.sql_identifiers import quoted_identifier
+from auto_ontology.vectors import bound as bound_vectors
+from auto_ontology.vectors import render
+from auto_ontology.vectors.render import MAX_JSON_SAMPLE_LEN
 
 if TYPE_CHECKING:
     from auto_ontology.connectors.base import SQLDatabase
@@ -754,9 +756,9 @@ def calculate_columns_profiling(
                         ):
                             examples.append(str_v)
 
-            # embed.py's ColumnAttribute embedding text (_format_sample_values)
+            # The ColumnAttribute renderer's text (render._format_sample_values)
             # drops any individual sample_values entry over
-            # _MAX_EMBEDDED_JSON_SAMPLE_LEN chars WHOLE, not truncated — so an
+            # MAX_JSON_SAMPLE_LEN chars WHOLE, not truncated — so an
             # over-length annotation risks losing the entry, including the
             # bare key name, from retrieval entirely (this was already true
             # pre-existing for the WARNING/date-format annotations below,
@@ -768,7 +770,7 @@ def calculate_columns_profiling(
             # applies no such filter — it always sees the full, un-capped
             # entry — so this only trims what retrieval-time embedding sees.
             # Note this budgets the *formatted* entry (brackets/quotes
-            # included) against _MAX_EMBEDDED_JSON_SAMPLE_LEN (the JSON-only,
+            # included) against MAX_JSON_SAMPLE_LEN (the JSON-only,
             # 60-char budget), not the raw-value cutoff (_MAX_SAMPLE_VALUE_LEN,
             # 30 chars) used above when deciding whether a value was worth
             # collecting as an example candidate at all — those are two
@@ -777,7 +779,7 @@ def calculate_columns_profiling(
                 entry = base
                 for ann in annotations:
                     candidate = f"{entry} {ann}"
-                    if len(candidate) <= _MAX_EMBEDDED_JSON_SAMPLE_LEN:
+                    if len(candidate) <= MAX_JSON_SAMPLE_LEN:
                         entry = candidate
                     else:
                         break
@@ -815,8 +817,7 @@ def calculate_columns_profiling(
                             short = "[WARNING mixed date formats observed]"
                             date_ann = (
                                 full
-                                if len(f"{base} {full}")
-                                <= _MAX_EMBEDDED_JSON_SAMPLE_LEN
+                                if len(f"{base} {full}") <= MAX_JSON_SAMPLE_LEN
                                 else short
                             )
                         elif shapes:
@@ -840,7 +841,7 @@ def calculate_columns_profiling(
                 best = k
                 for n in range(1, len(examples) + 1):
                     candidate = f"{k} [e.g. {', '.join(repr(e) for e in examples[:n])}]"
-                    if len(candidate) <= _MAX_EMBEDDED_JSON_SAMPLE_LEN:
+                    if len(candidate) <= MAX_JSON_SAMPLE_LEN:
                         best = candidate
                     else:
                         break
@@ -883,7 +884,6 @@ def process_table(
     ctx: dict[str, Any],
     *,
     domain_summary: DomainSummary | None,
-    embedder: SemanticEmbedder | None = None,
     database_name: str | None = None,
     probe_distinct_values: bool = True,
     probe_key_values: bool = True,
@@ -1089,19 +1089,28 @@ def process_table(
         except Exception:
             logger.warning("[%s] failed to fetch persisted terms", table_name)
 
-        # The embedding reads sample_values from the catalog; without the PII
-        # tags it is not built at all.
-        if pii_columns is None and embedder is not None and terms:
+        # The vectors' text reads sample_values from the catalog; without the
+        # PII tags it is not refreshed here, and the reconciliation before
+        # key inference refreshes it.
+        if pii_columns is None and terms:
             logger.warning(
                 "[%s] Skipping inline embed — could not read PII tags", table_name
             )
-        elif embedder is not None and terms:
+        elif terms:
             try:
                 with _step(table_name, f"Embedding {len(terms)} term(s)"):
-                    for term in terms:
-                        embedder.embed_term(term, attrs_by_term.get(term["name"], []))
+                    bound_vectors.refresh(
+                        {
+                            render.TERM: [term["id"] for term in terms],
+                            render.COLUMN_ATTRIBUTE: [
+                                attr["id"]
+                                for owned in attrs_by_term.values()
+                                for attr in owned
+                            ],
+                        }
+                    )
             except Exception:
-                logger.warning("[%s] inline embed failed", table_name)
+                logger.warning("[%s] inline embed failed", table_name, exc_info=True)
 
     # The Term writes it serializes are complete, and
     # this is one LLM call per Term.

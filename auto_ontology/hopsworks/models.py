@@ -121,12 +121,8 @@ def configure(config: OntologyConfig) -> dict[str, Any]:
     os.environ["EMBED_TEXT_PREFIX"] = (
         "true" if config.embedding.request == "v1-prefix" else "false"
     )
-    # The local deployment returns its one size and vLLM refuses the field for
-    # it; an external model is asked for the size the feature groups hold.
-    if config.embedding.mode == "external":
-        os.environ["EMBED_DIMENSIONS"] = str(config.embedding.dimension)
-    else:
-        os.environ.pop("EMBED_DIMENSIONS", None)
+    # Every request asks for the size the vectors store holds (plan D17).
+    os.environ["EMBED_DIMENSIONS"] = str(config.embedding.dimension)
 
     if "local" in (config.llm.mode, config.embedding.mode):
         bundle = _ca_bundle()

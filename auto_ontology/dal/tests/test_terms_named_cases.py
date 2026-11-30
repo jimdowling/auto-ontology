@@ -521,14 +521,6 @@ def test_a_read_or_write_by_id_name_or_key_scans_no_label(job: Writer) -> None:
         "fetch_terms_and_attributes_for_table": lambda: (
             terms.fetch_terms_and_attributes_for_table(table)
         ),
-        "fetch_term_and_column_attributes_for_embedding": lambda: (
-            terms.fetch_term_and_column_attributes_for_embedding(term)
-        ),
-        "fetch_column_attribute_embedding_contexts_by_column_id": lambda: (
-            terms.fetch_column_attribute_embedding_contexts_by_column_id(
-                ids["customers.id"]
-            )
-        ),
         "fetch_column_attribute_counts(ids)": lambda: (
             terms.fetch_column_attribute_counts(term_ids=[term])
         ),

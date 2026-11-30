@@ -13,13 +13,13 @@ removing a source asks for; it requires ``--database``, the database whose
 removal started it, and deletes nothing of it when its source was attached
 again in the meantime.
 
-The job publishes the graph once (:mod:`.runtime`). ``--all`` deletes the
-databases' nodes, publishes, and only then deletes their vectors.
-``--semantic`` deletes the semantic vectors first, since the compile embeds
-the new layer into the same store, then the semantic nodes, compiles, and
-publishes only when every database compiled and its vectors were brought up
-to date; otherwise the previous layer stays, its vectors are rebuilt as far
-as the embed reconciliation goes (terms and attributes), and the job fails.
+The job publishes the graph and its vectors once (:mod:`.runtime`).
+``--all`` deletes the databases' nodes, reconciles the vectors, which
+deletes theirs, and publishes. ``--semantic`` deletes the semantic nodes,
+compiles, which brings the vectors up to date as it goes, and publishes only
+when every database compiled and the vectors were reconciled; otherwise both
+candidates are discarded, the previous layer and its vectors stay, and the
+job fails.
 """
 
 from __future__ import annotations
@@ -28,7 +28,6 @@ import argparse
 import logging
 
 from auto_ontology.dal import reset as dal_reset
-from auto_ontology.jobs import embed
 from auto_ontology.jobs.compile import compile_pass, finish_pass
 from auto_ontology.jobs.runtime import Run, pipeline
 from auto_ontology.semantic.entity_columns import remember_answered
@@ -38,11 +37,11 @@ logger = logging.getLogger(__name__)
 
 def remove_pending(run: Run) -> list[str]:
     """Delete every trace of each database pending removal, as the run's
-    candidate holds them; returns their names.
+    candidates hold them, their vectors included; returns their names.
 
-    Publishes once when there is any, then deletes their vectors. Raises
-    what the deletes and :meth:`Run.publish` raise; an error before the
-    publication leaves the graph as it was and the vectors untouched.
+    Publishes once when there is any. Raises what the deletes and
+    :meth:`Run.publish` raise; an error before the publication leaves the
+    graph and the vectors as they were.
     """
     from auto_ontology.connectors.sources import pending_removals
 
@@ -57,10 +56,9 @@ def remove_pending(run: Run) -> list[str]:
     names = [database["name"] for database in pending]
     if not names:
         return names
+    result = dal_reset.delete_all_vectors(None)
+    logger.info("Removed databases %s: %s", ", ".join(names), result)
     run.publish(f"the removal of {', '.join(names)}")
-    for name in names:
-        result = dal_reset.delete_all_vectors(name)
-        logger.info("Removed database %s: %s", name, result)
     return names
 
 
@@ -71,18 +69,14 @@ def reset_semantic(run: Run, database_name: str | None) -> bool:
     Nothing is published unless it did: see the module. Raises what the
     deletes, the compile and the run raise.
     """
-    vectors = dal_reset.delete_semantic_vectors(database_name)
     nodes = dal_reset.delete_semantic_graph(database_name)
-    logger.info(
-        "Deleted %d semantic nodes and %d vectors; compiling again", nodes, vectors
-    )
+    logger.info("Deleted %d semantic nodes; compiling again", nodes)
     result = compile_pass(run, publish_each=False)
     if result.succeeded:
         run.publish("the semantic layer compiled again")
         remember_answered(result.proposals)
     else:
         run.discard("the semantic reset")
-        embed.reconcile_all()
     finish_pass(result, run)
     return result.succeeded
 

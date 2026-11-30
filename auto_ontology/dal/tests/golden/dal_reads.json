@@ -3935,161 +3935,6 @@
         }
       ]
     },
-    "datasources.fetch_tables_and_columns_by_node_ids": [
-      "pagila",
-      [
-        {
-          "column_name": "description",
-          "data_type": "text",
-          "database_name": "pagila",
-          "description": null,
-          "id": "<col:pagila.public.film.description>",
-          "sample_values": null,
-          "table_name": "film",
-          "table_schema": "public"
-        },
-        {
-          "column_name": "film_id",
-          "data_type": "integer",
-          "database_name": "pagila",
-          "description": "Primary key of film.",
-          "id": "<col:pagila.public.film.film_id>",
-          "sample_values": null,
-          "table_name": "film",
-          "table_schema": "public"
-        },
-        {
-          "column_name": "fulltext",
-          "data_type": "tsvector",
-          "database_name": "pagila",
-          "description": null,
-          "id": "<col:pagila.public.film.fulltext>",
-          "sample_values": null,
-          "table_name": "film",
-          "table_schema": "public"
-        },
-        {
-          "column_name": "language_id",
-          "data_type": "integer",
-          "database_name": "pagila",
-          "description": null,
-          "id": "<col:pagila.public.film.language_id>",
-          "sample_values": null,
-          "table_name": "film",
-          "table_schema": "public"
-        },
-        {
-          "column_name": "last_update",
-          "data_type": "timestamp with time zone",
-          "database_name": "pagila",
-          "description": null,
-          "id": "<col:pagila.public.film.last_update>",
-          "sample_values": null,
-          "table_name": "film",
-          "table_schema": "public"
-        },
-        {
-          "column_name": "length",
-          "data_type": "smallint",
-          "database_name": "pagila",
-          "description": null,
-          "id": "<col:pagila.public.film.length>",
-          "sample_values": null,
-          "table_name": "film",
-          "table_schema": "public"
-        },
-        {
-          "column_name": "original_language_id",
-          "data_type": "integer",
-          "database_name": "pagila",
-          "description": null,
-          "id": "<col:pagila.public.film.original_language_id>",
-          "sample_values": null,
-          "table_name": "film",
-          "table_schema": "public"
-        },
-        {
-          "column_name": "rating",
-          "data_type": "mpaa_rating",
-          "database_name": "pagila",
-          "description": "MPAA rating; an enum.",
-          "id": "<col:pagila.public.film.rating>",
-          "sample_values": null,
-          "table_name": "film",
-          "table_schema": "public"
-        },
-        {
-          "column_name": "release_year",
-          "data_type": "year",
-          "database_name": "pagila",
-          "description": null,
-          "id": "<col:pagila.public.film.release_year>",
-          "sample_values": null,
-          "table_name": "film",
-          "table_schema": "public"
-        },
-        {
-          "column_name": "rental_duration",
-          "data_type": "smallint",
-          "database_name": "pagila",
-          "description": null,
-          "id": "<col:pagila.public.film.rental_duration>",
-          "sample_values": null,
-          "table_name": "film",
-          "table_schema": "public"
-        },
-        {
-          "column_name": "rental_rate",
-          "data_type": "numeric",
-          "database_name": "pagila",
-          "description": null,
-          "id": "<col:pagila.public.film.rental_rate>",
-          "sample_values": null,
-          "table_name": "film",
-          "table_schema": "public"
-        },
-        {
-          "column_name": "replacement_cost",
-          "data_type": "numeric",
-          "database_name": "pagila",
-          "description": null,
-          "id": "<col:pagila.public.film.replacement_cost>",
-          "sample_values": null,
-          "table_name": "film",
-          "table_schema": "public"
-        },
-        {
-          "column_name": "special_features",
-          "data_type": "text[]",
-          "database_name": "pagila",
-          "description": null,
-          "id": "<col:pagila.public.film.special_features>",
-          "sample_values": null,
-          "table_name": "film",
-          "table_schema": "public"
-        },
-        {
-          "column_name": "title",
-          "data_type": "text",
-          "database_name": "pagila",
-          "description": "The film's title.",
-          "id": "<col:pagila.public.film.title>",
-          "sample_values": null,
-          "table_name": "film",
-          "table_schema": "public"
-        }
-      ],
-      [
-        {
-          "database_name": "pagila",
-          "description": null,
-          "id": "<table:pagila.public.film>",
-          "table_name": "film",
-          "table_schema": "public",
-          "table_type": "base table"
-        }
-      ]
-    ],
     "datasources.fetch_tables_by_ids": [
       {
         "columns": [
@@ -6779,15 +6624,6 @@
         "term_id": "<term:Film>"
       }
     ],
-    "sql_attributes.fetch_sql_attribute_docs": [
-      {
-        "id": "<sqlattr:total revenue>",
-        "label": "SqlAttribute",
-        "name": "total revenue",
-        "source": "manual",
-        "text": "sql_attribute: total revenue, description: Sum of all payment amounts., term: Payment, sql: SELECT sum(amount) FROM payment"
-      }
-    ],
     "sql_attributes.fetch_sql_attributes_by_term_id": [
       {
         "certified": false,
@@ -7465,37 +7301,6 @@
         "term_id": "<term:Film>"
       }
     ],
-    "terms.fetch_column_attribute_embedding_contexts_by_column_id": [
-      [
-        [
-          {
-            "column_description": null,
-            "description": "Primary key of film.",
-            "family_prefix": null,
-            "id": "<attr:Film/film id/film_id>",
-            "is_unique": null,
-            "name": "film id",
-            "sample_values": null,
-            "schema_name": "public",
-            "source_column": "film_id",
-            "table_id": "<table:pagila.public.film>",
-            "table_name": "film",
-            "term_name": "Film"
-          }
-        ],
-        {
-          "database_name": "pagila",
-          "description": "A motion picture available for rental.",
-          "id": "<term:Film>",
-          "name": "Film",
-          "synonyms": [
-            "movie",
-            "picture",
-            "title"
-          ]
-        }
-      ]
-    ],
     "terms.fetch_column_attributes_by_term_id": [
       {
         "certified": false,
@@ -7665,60 +7470,6 @@
       "store": "public",
       "top_films": "analytics"
     },
-    "terms.fetch_term_and_column_attributes_for_embedding": [
-      [
-        {
-          "column_description": null,
-          "description": "MPAA rating; an enum.",
-          "family_prefix": null,
-          "id": "<attr:Film/film rating/rating>",
-          "is_unique": null,
-          "name": "film rating",
-          "sample_values": null,
-          "source_column": "rating",
-          "table_id": "<table:pagila.public.film>",
-          "table_name": "film",
-          "term_name": "Film"
-        },
-        {
-          "column_description": null,
-          "description": "Primary key of film.",
-          "family_prefix": null,
-          "id": "<attr:Film/film id/film_id>",
-          "is_unique": null,
-          "name": "film id",
-          "sample_values": null,
-          "source_column": "film_id",
-          "table_id": "<table:pagila.public.film>",
-          "table_name": "film",
-          "term_name": "Film"
-        },
-        {
-          "column_description": null,
-          "description": "The film's title.",
-          "family_prefix": null,
-          "id": "<attr:Film/film title/title>",
-          "is_unique": null,
-          "name": "film title",
-          "sample_values": null,
-          "source_column": "title",
-          "table_id": "<table:pagila.public.film>",
-          "table_name": "film",
-          "term_name": "Film"
-        }
-      ],
-      {
-        "database_name": "pagila",
-        "description": "A motion picture available for rental.",
-        "id": "<term:Film>",
-        "name": "Film",
-        "synonyms": [
-          "movie",
-          "picture",
-          "title"
-        ]
-      }
-    ],
     "terms.fetch_term_synonyms": {
       "Film": [
         "movie",

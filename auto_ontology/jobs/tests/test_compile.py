@@ -40,7 +40,6 @@ def calls(monkeypatch: pytest.MonkeyPatch) -> list[object]:
     monkeypatch.setattr(compile_job, "record_progress", lambda *args: None)
     monkeypatch.setattr(compile_job, "record_run_finish", lambda *args: None)
     monkeypatch.setattr(compile_job, "run_semantic_compilation", compiled)
-    monkeypatch.setattr(compile_job.embed, "reconcile_all", lambda: 0)
     monkeypatch.setattr(compile_job, "run_pii_propagation", lambda stage: None)
     monkeypatch.setattr(compile_job, "replay_rules", lambda stage: None)
     monkeypatch.setattr(

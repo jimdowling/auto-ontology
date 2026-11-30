@@ -116,6 +116,12 @@ def clear_values_of_pii_columns(column_ids: list[str] | None = None) -> int:
     return len(ids)
 
 
+def fetch_pii_column_ids(column_ids: list[str] | None = None) -> list[str]:
+    """The ids of every ``PII``-tagged column, or of those among
+    *column_ids*, in no order."""
+    return [str(row["id"]) for row in _tagged_columns(column_ids, "RETURN c.id AS id")]
+
+
 def fetch_attributes_of_pii_columns(
     column_ids: list[str] | None = None,
 ) -> list[dict[str, Any]]:

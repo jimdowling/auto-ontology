@@ -607,44 +607,6 @@ def fetch_tables_from_sql_attributes(
 # ---------------------------------------------------------------------------
 
 
-def fetch_sql_attribute_docs(attr_id: str) -> list[dict[str, Any]]:
-    """The attribute as an embedding-ready doc, or ``[]`` when it has no
-    statement or no Term.
-
-    The text is what gets embedded, so its separators and the order of its
-    parts are fixed; a blank description is left out.
-    """
-    rows = cypher.read(
-        "MATCH (q:SqlAttribute {id: $attr_id})\n"
-        f"WHERE {_HAS_SQL}\n"
-        "MATCH (q)-[:PROPERTY_OF]->(t:Term)\n"
-        "RETURN q.id AS id, q.name AS name, q.description AS description,\n"
-        "  q.source AS source, t.name AS term_name,\n"
-        f"  {_STATEMENTS} AS statements\n"
-        "ORDER BY t.id",
-        attr_id=attr_id,
-    )
-    docs: list[dict[str, Any]] = []
-    for row in rows:
-        description = row["description"]
-        text = f"sql_attribute: {row['name']}"
-        if description is not None and str(description).strip():
-            text += f", description: {description}"
-        if row["term_name"] is not None:
-            text += f", term: {row['term_name']}"
-        text += f", sql: {_sql_text(row['statements'])}"
-        docs.append(
-            {
-                "text": text,
-                "name": row["name"],
-                "label": "SqlAttribute",
-                "id": row["id"],
-                "source": row["source"] or "",
-            }
-        )
-    return docs
-
-
 #: ``SqlAttributeSqlError`` is an alias of a class defined elsewhere, so only
 #: this list makes it part of the module's surface.
 __all__ = [
@@ -657,7 +619,6 @@ __all__ = [
     "delete_sql_attribute_node",
     "detach_existing_sql_edges",
     "fetch_sql_attribute_counts",
-    "fetch_sql_attribute_docs",
     "fetch_sql_attributes_by_term_id",
     "fetch_sql_attributes_with_sql",
     "fetch_tables_from_sql_attributes",

@@ -47,9 +47,6 @@ class OntologyConfig:
     name: str
     app: str
     feature_store: str | None
-    data_objects_fg: str
-    semantic_fg: str
-    fg_version: int
     embedding: EmbeddingConfig
     llm: ModelConfig
     sources: tuple[Source, ...] = ()
@@ -66,27 +63,13 @@ class OntologyConfig:
     describe_tables: bool = False
     #: Entity resolution may resolve columns tagged as personal data.
     entity_resolution_pii: bool = False
-    #: The conversation tiers' feature groups. Optional in ``ontology.yaml``:
-    #: left out, they are named after ``data_objects_fg`` and created by the
-    #: first conversation ingest.
-    conversation_fg: str = ""
-    conversation_semantic_fg: str = ""
-    one_hop_paths_fg: str = ""
-
-    @property
-    def feature_group_stem(self) -> str:
-        """What every feature group of this system is named after."""
-        return self.data_objects_fg.removesuffix("_data_objects")
+    #: What every feature group of this system is named after: the slug with
+    #: ``_`` for ``-`` unless given.
+    feature_group_stem: str = ""
 
     def __post_init__(self) -> None:
-        stem = self.feature_group_stem
-        for attribute, suffix in (
-            ("conversation_fg", "conversation"),
-            ("conversation_semantic_fg", "conversation_semantic"),
-            ("one_hop_paths_fg", "one_hop_paths"),
-        ):
-            if not getattr(self, attribute):
-                object.__setattr__(self, attribute, f"{stem}_{suffix}")
+        if not self.feature_group_stem:
+            object.__setattr__(self, "feature_group_stem", self.name.replace("-", "_"))
 
 
 class ConfigError(ValueError):
@@ -153,7 +136,10 @@ def parse(document: dict[str, Any]) -> OntologyConfig:
             raise ConfigError(
                 f"unsupported schema_version {document.get('schema_version')!r}"
             )
-        groups = document["feature_groups"]
+        # A system built while the vectors were feature groups names them
+        # here; its stem is still what its entity feature groups are named
+        # after.
+        groups = document.get("feature_groups") or {}
         embedding = document["embedding"]
         llm = document["llm"]
         if embedding["mode"] not in ("local", "external"):
@@ -176,9 +162,6 @@ def parse(document: dict[str, Any]) -> OntologyConfig:
             name=document["name"],
             app=document["app"],
             feature_store=document.get("feature_store"),
-            data_objects_fg=groups["data_objects"],
-            semantic_fg=groups["semantic"],
-            fg_version=int(groups.get("version", 1)),
             embedding=EmbeddingConfig(
                 mode=embedding["mode"],
                 deployment=embedding.get("deployment"),
@@ -206,9 +189,9 @@ def parse(document: dict[str, Any]) -> OntologyConfig:
             mount_tables=mount_tables,
             describe_tables=describe_tables,
             entity_resolution_pii=bool(document.get("entity_resolution_pii", False)),
-            conversation_fg=groups.get("conversation") or "",
-            conversation_semantic_fg=groups.get("conversation_semantic") or "",
-            one_hop_paths_fg=groups.get("one_hop_paths") or "",
+            feature_group_stem=str(groups.get("data_objects") or "").removesuffix(
+                "_data_objects"
+            ),
         )
     except KeyError as missing:
         raise ConfigError(f"ontology.yaml is missing {missing}") from None

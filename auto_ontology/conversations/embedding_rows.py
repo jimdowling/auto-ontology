@@ -42,9 +42,8 @@ class ConversationEmbeddingRowsOp:
     -- ``id``, ``conversation_id``, ``turn_index``, ``question``, ``answer``,
     and optionally ``session_index`` and ``time_anchor``.
 
-    Output columns: ``text, path, page_number, metadata`` -- the same shape
-    :class:`~auto_ontology.utils.embedding_rows.CatalogEmbeddingRowsOp`
-    produces, so both feed the same embed and VDB write path.
+    Output columns: ``text, path, page_number, metadata`` -- the shape of
+    :func:`~auto_ontology.utils.embedding_rows.build_embed_row`.
     """
 
     def __init__(self, *, database_name: str) -> None:

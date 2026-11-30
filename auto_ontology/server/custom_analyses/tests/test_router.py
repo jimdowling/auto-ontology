@@ -107,12 +107,7 @@ def jobs(monkeypatch: pytest.MonkeyPatch) -> Jobs:
 def vectors(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str]]:
     seen: list[tuple[str, str]] = []
     monkeypatch.setattr(
-        module,
-        "_embed",
-        lambda row: seen.append(("embed", row["structured_query"]["database"])),
-    )
-    monkeypatch.setattr(
-        module, "_unembed", lambda found: seen.append(("unembed", found))
+        module, "_update_vector", lambda found: seen.append(("refresh", found))
     )
     return seen
 
@@ -225,7 +220,7 @@ def test_certifying_embeds_it_and_starts_the_publication(
     assert body["analysis"]["state"] == "certified"
     assert body["publication"] == module.STARTED
     assert ca.get_suggestion(row["id"])["state"] == "certified"
-    assert vectors == [("embed", database)]
+    assert vectors == [("refresh", row["id"])]
     assert jobs.started == [("compile", "--publish-only")]
 
 
@@ -251,7 +246,7 @@ def test_rejecting_removes_its_vector_and_says_how_publication_went(
     assert response.status_code == 200
     assert response.json()["data"]["publication"] == publication
     assert ca.get_suggestion(row["id"])["state"] == "rejected"
-    assert vectors == [("unembed", row["id"])]
+    assert vectors == [("refresh", row["id"])]
 
 
 def test_only_a_suggestion_is_certified(

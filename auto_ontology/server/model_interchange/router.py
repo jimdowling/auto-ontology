@@ -19,8 +19,8 @@ from auto_ontology.dal.model_interchange import (
     UnknownDatabaseIdsError,
 )
 from auto_ontology.server import graph_binding
+from auto_ontology.vectors import bound as bound_vectors
 from auto_ontology.server.model_interchange import service
-from auto_ontology.server.model_interchange.embed import ImportEmbedBuffer
 from auto_ontology.server.model_interchange.schemas import ExportRequest, ModelFormat
 from auto_ontology.server.responses import ModelImportResponse
 
@@ -113,7 +113,10 @@ async def import_model(
     The import is all or nothing, and a document too large to import within
     a request is handed to the import job instead, which imports and embeds
     it: 202, with ``job``, ``file``, ``objects`` and ``format`` in the
-    summary; 409 when an import job is already queued or running.
+    summary; 409 when an import job is already queued or running. With
+    ``embed`` the response waits for the vectors of what was imported and
+    reports them under ``embeddings``; without, they are built after the
+    response and ``embeddings`` says they are pending.
     """
     if file is not None:
         raw = await file.read()
@@ -145,11 +148,14 @@ def _import(
         )
         if weight > IMPORT_IN_REQUEST_LIMIT:
             return _hand_to_job(yaml_text, replace, source_format, objects)
-        embed_buffer = ImportEmbedBuffer() if embed else None
         with graph_binding.writing(request):
-            summary = service.apply_document(
-                document, replace=replace, embed_buffer=embed_buffer
-            )
+            summary = service.apply_document(document, replace=replace)
+            if embed:
+                graph_binding.after_commit(
+                    lambda: summary.update(embeddings=service.embed_imported())
+                )
+            else:
+                graph_binding.after_commit(bound_vectors.reconcile_soon)
     except ValidationError as exc:
         raise HTTPException(status_code=422, detail=exc.errors()) from exc
     except AutoOntologyConversionError as exc:
@@ -165,9 +171,7 @@ def _import(
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     summary["format"] = source_format.value
-    if embed_buffer is not None:
-        with graph_binding.reading(request):
-            summary["embeddings"] = service.embed_imported(embed_buffer)
+    summary.setdefault("embeddings", {"pending": True})
     return {"success": True, "summary": summary}
 
 

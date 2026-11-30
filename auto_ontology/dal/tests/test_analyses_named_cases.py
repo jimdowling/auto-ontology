@@ -22,6 +22,7 @@ from unittest import mock
 import pytest
 import relate
 
+from auto_ontology.vectors import render
 from auto_ontology.catalog.model import CatalogNode
 from auto_ontology.dal import (
     candidates,
@@ -271,7 +272,7 @@ def test_an_attribute_needs_a_statement_and_a_term_to_be_seen(job: Writer) -> No
     assert [r["name"] for r in sql_attributes.list_sql_attributes()] == ["seen"]
     assert sql_attributes.count_sql_attributes_by_term_id(ids["Revenue"]) == 1
     assert sql_attributes.find_attr_by_name("no term", None) is not None
-    assert sql_attributes.fetch_sql_attribute_docs(ids["no statement"]) == []
+    assert render.rows(render.SQL_ATTRIBUTE, [ids["no statement"]]) == []
     # The statement outlives the detach: the query history shares it.
     assert _sql_id("SELECT 3") is not None
 
@@ -527,9 +528,6 @@ def test_a_read_or_write_by_id_name_or_key_scans_no_label(job: Writer) -> None:
         "fetch_tables_from_sql_attributes": lambda: (
             sql_attributes.fetch_tables_from_sql_attributes([attr_id])
         ),
-        "fetch_sql_attribute_docs": lambda: sql_attributes.fetch_sql_attribute_docs(
-            attr_id
-        ),
         "update_sql_attribute": lambda: sql_attributes.update_sql_attribute(
             attr_id, certified=True
         ),
@@ -555,12 +553,6 @@ def test_a_read_or_write_by_id_name_or_key_scans_no_label(job: Writer) -> None:
         "fetch_tables_from_custom_analyses": lambda: (
             custom_analyses.fetch_tables_from_custom_analyses([analysis])
         ),
-        "fetch_database_name_for_analysis": lambda: (
-            custom_analyses.fetch_database_name_for_analysis(analysis)
-        ),
-        "_custom_analysis_docs": lambda: custom_analyses._custom_analysis_docs(
-            analysis
-        ),
         "list_suggestions": lambda: custom_analyses.list_suggestions("shop"),
         "get_suggestion": lambda: custom_analyses.get_suggestion(suggestion["id"]),
         "set_suggestion_state": lambda: custom_analyses.set_suggestion_state(
@@ -576,7 +568,6 @@ def test_a_read_or_write_by_id_name_or_key_scans_no_label(job: Writer) -> None:
         "fetch_pql_analyses_by_ids": lambda: pql_analyses.fetch_pql_analyses_by_ids(
             ["p"]
         ),
-        "_pql_analysis_docs": lambda: pql_analyses._pql_analysis_docs("p"),
         "upsert_pql_analysis_node": lambda: pql_analyses.upsert_pql_analysis_node(
             "p", "churn", "x", "PREDICT x"
         ),

@@ -4,16 +4,20 @@
 
 """Vector collections: the data layer, the semantic layer and the conversation tiers.
 
-On Hopsworks each collection is an embedding feature group named in
-``ontology.yaml``. Setting ``AUTO_ONTOLOGY_VDB=memory`` swaps in an in-process
-store, for tests and local runs without a cluster.
+The data and semantic layers are two collections of the ontology's vectors
+store (:mod:`auto_ontology.vectors`), searched through
+:class:`~auto_ontology.vdb.relate.RelateVDB` over the vectors bound with the
+calling context's graph. The conversation tiers are not offered by this fork
+(plan D30): asking for one of their collections raises ``ValueError``.
 """
 
 from __future__ import annotations
 
 import functools
-import os
-from typing import Any
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from auto_ontology.vdb.relate import BoundRelateVDB
 
 DATA_VDB_COLLECTION: str = "data_objects_layer"
 SEMANTIC_VDB_COLLECTION: str = "semantic_layer"
@@ -62,57 +66,41 @@ def get_vdb(
     database_name: str | None = None,
     collection_name: str = DATA_VDB_COLLECTION,
     reset: bool = False,
-) -> Any:
-    """The vector store for ``collection_name``.
+) -> BoundRelateVDB:
+    """The collection ``collection_name`` of the vectors bound with the
+    calling context's graph (:meth:`RelateVDB.bound
+    <auto_ontology.vdb.relate.RelateVDB.bound>`), resolved at each call.
 
-    With ``database_name`` and ``reset``, that database's vectors are deleted
-    first, before an ingest rewrites them.
+    ``reset`` is refused: a writer refreshes its objects' vectors
+    (:func:`auto_ontology.vectors.bound.refresh`) and deletes none by hand.
+    Raises ``ValueError`` for a collection the vectors store does not hold.
     """
-    if os.environ.get("AUTO_ONTOLOGY_VDB") == "memory":
-        from auto_ontology.vdb.memory import MemoryVDB
-
-        return MemoryVDB.collection(
-            collection_name, database_name=database_name, reset=reset
+    if reset:
+        raise ValueError(
+            "the vectors are derived from the graph: refresh them, never reset them"
         )
+    from auto_ontology.vdb.relate import RelateVDB
 
-    from auto_ontology.hopsworks.config import load
-    from auto_ontology.vdb.feature_group import FeatureGroupVDB
-
-    config = load()
-    feature_group = {
-        DATA_VDB_COLLECTION: config.data_objects_fg,
-        CONVERSATION_VDB_COLLECTION: config.conversation_fg,
-        CONVERSATION_SEMANTIC_VDB_COLLECTION: config.conversation_semantic_fg,
-        ONE_HOP_PATH_VDB_COLLECTION: config.one_hop_paths_fg,
-    }.get(collection_name, config.semantic_fg)
-    return FeatureGroupVDB(
-        collection_name=collection_name,
-        feature_group=feature_group,
-        version=config.fg_version,
-        dimension=config.embedding.dimension,
-        feature_store=config.feature_store,
-        database_name=database_name,
-        reset=reset,
-    )
+    return RelateVDB.bound(collection_name, database_name=database_name)
 
 
 @functools.cache
-def shared_vdb(collection_name: str) -> Any:
-    """One store per collection for searching, shared by the whole process.
-
-    A search scopes itself with a ``where`` filter, so the store needs no
-    database of its own; writes still build theirs, because ``reset`` is what
-    binds one to a database.
-    """
+def shared_vdb(collection_name: str) -> BoundRelateVDB:
+    """One adapter per collection for searching, shared by the whole
+    process; each search reads the vectors bound with its caller's graph."""
     return get_vdb(collection_name=collection_name)
 
 
-def get_data_vdb(*, database_name: str | None = None, reset: bool = False) -> Any:
+def get_data_vdb(
+    *, database_name: str | None = None, reset: bool = False
+) -> BoundRelateVDB:
     """The data-layer collection (tables and columns)."""
     return get_vdb(database_name=database_name, reset=reset)
 
 
-def get_semantic_vdb(*, database_name: str | None = None, reset: bool = False) -> Any:
+def get_semantic_vdb(
+    *, database_name: str | None = None, reset: bool = False
+) -> BoundRelateVDB:
     """The semantic-layer collection (terms, attributes, analyses)."""
     return get_vdb(
         database_name=database_name,
@@ -123,8 +111,8 @@ def get_semantic_vdb(*, database_name: str | None = None, reset: bool = False) -
 
 def get_conversation_vdb(
     *, database_name: str | None = None, reset: bool = False
-) -> Any:
-    """The collection of chat transcripts, one vector per turn."""
+) -> BoundRelateVDB:
+    """The collection of chat transcripts: refused, ``ValueError``."""
     return get_vdb(
         database_name=database_name,
         collection_name=CONVERSATION_VDB_COLLECTION,
@@ -134,8 +122,8 @@ def get_conversation_vdb(
 
 def get_conversation_semantic_vdb(
     *, database_name: str | None = None, reset: bool = False
-) -> Any:
-    """The collection of a transcript's graph nodes."""
+) -> BoundRelateVDB:
+    """The collection of a transcript's graph nodes: refused, ``ValueError``."""
     return get_vdb(
         database_name=database_name,
         collection_name=CONVERSATION_SEMANTIC_VDB_COLLECTION,
@@ -145,8 +133,8 @@ def get_conversation_semantic_vdb(
 
 def get_one_hop_path_vdb(
     *, database_name: str | None = None, reset: bool = False
-) -> Any:
-    """The collection of a transcript's edges, embedded as paths."""
+) -> BoundRelateVDB:
+    """The collection of a transcript's edges: refused, ``ValueError``."""
     return get_vdb(
         database_name=database_name,
         collection_name=ONE_HOP_PATH_VDB_COLLECTION,

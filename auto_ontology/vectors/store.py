@@ -283,7 +283,7 @@ class _Index:
         return hits[:k]
 
 
-class _SharedLock:
+class SharedLock:
     """Held by many at once on its shared side, or by one on its exclusive
     side."""
 
@@ -338,7 +338,7 @@ class VectorsStore:
         self._lock = threading.Lock()
         #: Shared by searches, which run at once, exclusive to a write of the
         #: index's contents. Taken after ``_lock``.
-        self._contents = _SharedLock()
+        self._contents = SharedLock()
         self._index: _Index | None = None
         self._state: State | None = None
 
@@ -639,6 +639,31 @@ class VectorsStore:
         with self._contents.shared():
             mask = index.mask(collection, where, exclude)
             return index.search(query, top_k, mask)
+
+    def search_documents(
+        self,
+        space: EmbeddingSpace,
+        collection: str,
+        vector: Sequence[float],
+        top_k: int,
+        where: Mapping[str, Any] | None = None,
+        *,
+        exclude: Collection[str] = (),
+    ) -> list[tuple[Hit, Stored]]:
+        """:meth:`search`, each hit with its stored document, for a caller
+        that embeds in ``space``.
+
+        Raises :class:`VectorsNotReadyError` when the store is not of
+        ``space``, and what :meth:`search` raises.
+        """
+        if self.state().space != space:
+            raise VectorsNotReadyError(
+                f"the vectors are not of {space}: they are rebuilt before they "
+                "are served"
+            )
+        hits = self.search(collection, vector, top_k, where, exclude=exclude)
+        stored = self.stored(hit.id for hit in hits)
+        return [(hit, stored[hit.id]) for hit in hits if hit.id in stored]
 
     def _loaded(self, space: EmbeddingSpace) -> _Index:
         if self._index is not None and self._index.dimension == space.dimension:

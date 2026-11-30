@@ -16,8 +16,6 @@ from typing import Any
 
 import pytest
 
-from auto_ontology.vdb.memory import MemoryVDB
-
 
 class _Connector:
     def __init__(self, name: str) -> None:
@@ -59,16 +57,11 @@ def _stub_ingest(monkeypatch: pytest.MonkeyPatch) -> None:
     """Neutralise everything run_ingest touches except the logging."""
     import auto_ontology.ingestion_service.ingest as mod
 
-    monkeypatch.setattr(mod, "get_embed_params", lambda: {})
     monkeypatch.setattr(mod, "ingest_catalog", lambda c: ([1, 2, 3], [1, 2]))
     monkeypatch.setattr(mod, "is_pii_detection_enabled", lambda: True)
     monkeypatch.setattr(mod, "detect_and_tag_pii", lambda columns: None)
     monkeypatch.setattr(mod, "run_pii_propagation", lambda label: None)
-    monkeypatch.setattr(mod, "CatalogEmbeddingRowsOp", lambda **kw: lambda pair: [])
-    monkeypatch.setattr(mod, "get_data_vdb", lambda: MemoryVDB.collection("data"))
-    monkeypatch.setattr(
-        mod, "batch_embed_chunks", lambda rows, params, label="": iter(())
-    )
+    monkeypatch.setattr(mod.bound_vectors, "refresh_database", lambda name: None)
 
 
 def test_run_ingest_logs_success_with_counts(
@@ -86,7 +79,7 @@ def test_run_ingest_logs_success_with_counts(
     assert "3 table(s), 2 column(s)" in text
 
 
-def test_run_ingest_logs_the_empty_embed_case(
+def test_run_ingest_logs_what_the_vectors_refresh_did(
     _stub_ingest: None, caplog: pytest.LogCaptureFixture
 ) -> None:
     """An empty embed result used to log nothing at all."""
@@ -95,7 +88,7 @@ def test_run_ingest_logs_the_empty_embed_case(
     with caplog.at_level(logging.INFO):
         run_ingest(_Connector("pagila"))
 
-    assert "No changed rows embedded for database pagila" in _messages(caplog)
+    assert "Vectors of database pagila: None" in _messages(caplog)
 
 
 def test_run_ingest_logs_no_success_when_extraction_raises(
@@ -130,12 +123,8 @@ def test_run_ingest_tags_persisted_columns_before_embedding(
     def detect(_columns: Any) -> None:
         order.append("pii")
 
-    def embedding_rows(**_kwargs: Any) -> Any:
-        def build(pair: Any) -> Any:
-            order.append("embedding")
-            return []
-
-        return build
+    def refresh_database(_name: str) -> None:
+        order.append("embedding")
 
     def propagate(_label: str) -> None:
         order.append("propagate")
@@ -143,7 +132,7 @@ def test_run_ingest_tags_persisted_columns_before_embedding(
     monkeypatch.setattr(mod, "ingest_catalog", ingest)
     monkeypatch.setattr(mod, "detect_and_tag_pii", detect)
     monkeypatch.setattr(mod, "run_pii_propagation", propagate)
-    monkeypatch.setattr(mod, "CatalogEmbeddingRowsOp", embedding_rows)
+    monkeypatch.setattr(mod.bound_vectors, "refresh_database", refresh_database)
 
     mod.run_ingest(_Connector("pagila"))
 

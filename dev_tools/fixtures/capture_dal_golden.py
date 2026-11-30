@@ -512,12 +512,6 @@ def capture_arg_reads(cap: Capture, ids: dict[str, Any]) -> None:
         "datasources.fetch_node_properties_by_id",
         lambda: datasources.fetch_node_properties_by_id(film, "Table"),
     )
-    run(
-        "datasources.fetch_tables_and_columns_by_node_ids",
-        lambda: datasources.fetch_tables_and_columns_by_node_ids(
-            [film, ids["col_film_title"]]
-        ),
-    )
     # Unknown ids must stay empty rather than raise -- the store returned [] where
     # a careless SQL port might return None or blow up.
     run(
@@ -555,20 +549,10 @@ def capture_arg_reads(cap: Capture, ids: dict[str, Any]) -> None:
         lambda: terms.fetch_terms_and_attributes_for_table(film),
     )
     run("terms.fetch_table_schema_map", lambda: terms.fetch_table_schema_map("pagila"))
-    run(
-        "terms.fetch_term_and_column_attributes_for_embedding",
-        lambda: terms.fetch_term_and_column_attributes_for_embedding(term_film),
-    )
     run("terms.fetch_term_synonyms", lambda: terms.fetch_term_synonyms([attr]))
     run(
         "terms.find_column_attribute_by_column_id",
         lambda: terms.find_column_attribute_by_column_id(ids["col_film_film_id"]),
-    )
-    run(
-        "terms.fetch_column_attribute_embedding_contexts_by_column_id",
-        lambda: terms.fetch_column_attribute_embedding_contexts_by_column_id(
-            ids["col_film_film_id"]
-        ),
     )
     run(
         "terms.get_full_term_by_id__unknown",
@@ -629,10 +613,6 @@ def capture_arg_reads(cap: Capture, ids: dict[str, Any]) -> None:
     run(
         "sql_attributes.count_sql_attributes_by_term_id",
         lambda: sql_attributes.count_sql_attributes_by_term_id(term_film),
-    )
-    run(
-        "sql_attributes.fetch_sql_attribute_docs",
-        lambda: sql_attributes.fetch_sql_attribute_docs(sqlattr),
     )
     run(
         "sql_attributes.fetch_sql_attributes_with_sql",

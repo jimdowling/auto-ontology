@@ -24,10 +24,7 @@ from ossie_nvidia_auto_ontology import (
 
 from auto_ontology.connectors import get_connectors
 from auto_ontology.dal import model_interchange as dal
-from auto_ontology.server.model_interchange.embed import (
-    ImportEmbedBuffer,
-    flush_import_embeddings,
-)
+from auto_ontology.vectors import bound as bound_vectors
 from auto_ontology.server.model_interchange.schemas import (
     ExportRequest,
     AutoOntologyModelDocument,
@@ -214,13 +211,14 @@ def import_model(
     replace: bool = True,
     embed: bool = True,
 ) -> dict[str, Any]:
-    """Validate and apply a YAML model document in either supported format."""
+    """Validate and apply a YAML model document in either supported format,
+    and with ``embed`` bring the vectors up to date with it
+    (:func:`embed_imported`)."""
     document, source_format = read_document(yaml_text)
-    embed_buffer = ImportEmbedBuffer() if embed else None
-    summary = apply_document(document, replace=replace, embed_buffer=embed_buffer)
+    summary = apply_document(document, replace=replace)
     summary["format"] = source_format.value
-    if embed_buffer is not None:
-        summary["embeddings"] = embed_imported(embed_buffer)
+    if embed:
+        summary["embeddings"] = embed_imported()
     return summary
 
 
@@ -250,23 +248,25 @@ def read_document(yaml_text: str) -> tuple[AutoOntologyModelDocument, ModelForma
 
 
 def apply_document(
-    document: AutoOntologyModelDocument,
-    *,
-    replace: bool,
-    embed_buffer: ImportEmbedBuffer | None,
+    document: AutoOntologyModelDocument, *, replace: bool
 ) -> dict[str, Any]:
     """Write ``document`` into the store; returns the import's summary. The
-    vectors are left in ``embed_buffer`` for :func:`embed_imported`."""
-    return dal.apply_import_model(
-        document,
-        replace=replace,
-        embed_buffer=embed_buffer,
-    )
+    vectors are :func:`embed_imported`'s."""
+    return dal.apply_import_model(document, replace=replace)
 
 
-def embed_imported(embed_buffer: ImportEmbedBuffer) -> dict[str, Any]:
-    """Embed what an import left in ``embed_buffer``, once it is written."""
-    return flush_import_embeddings(embed_buffer)
+def embed_imported() -> dict[str, Any]:
+    """Bring the vectors up to date with what an import wrote, once it is
+    accepted: a reconciliation of every kind, since a replacing import
+    deletes too. ``{"pending": True}`` where no vectors are bound."""
+    found = bound_vectors.reconcile()
+    if found is None:
+        return {"pending": True}
+    return {
+        "embedded": found.embedded,
+        "failed": found.failed,
+        "deleted": found.deleted,
+    }
 
 
 def document_size(document: AutoOntologyModelDocument) -> int:

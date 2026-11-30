@@ -14,9 +14,9 @@ table, 2,500 ColumnAttributes, 300 SqlAttributes, 150 CustomAnalyses and 50
 PqlAnalyses, and prints what reconciling it into an empty vectors store
 takes with an embedder that answers at once, what the store costs on disk, to
 open and in memory in a fresh process, a search's latency per filter shape
-with the check against the graph and with four searches at once, and what a
-copy of the closed store takes: ``relate clone``, a plain copy, and the
-digests a publication's manifest computes.
+with the check against the graph, with four searches at once and through a
+chat worker's socket, and what a copy of the closed store takes: ``relate
+clone``, a plain copy, and the digests a publication's manifest computes.
 """
 
 from __future__ import annotations
@@ -43,6 +43,7 @@ from auto_ontology.vdb.relate import RelateVDB
 from auto_ontology.vectors import render, schema
 from auto_ontology.vectors.documents import EmbeddingSpace
 from auto_ontology.vectors.reconcile import reconcile
+from auto_ontology.vectors.remote import RemoteVectors, VectorsServer
 from auto_ontology.vectors.store import VectorsStore
 from auto_ontology.vectors.tests.support import LocalStore
 
@@ -355,7 +356,39 @@ def open_and_search(vectors_path: Path, graph_path: Path, dimension: int) -> Non
         print(
             f"  search Column of one database, checked, four at once: {_percentiles([t for times in found for t in times])}"
         )
+        _through_the_socket(vectors, space, where, dimension)
     snapshot.close()
+
+
+def _through_the_socket(
+    vectors: VectorsStore,
+    space: EmbeddingSpace,
+    where: dict[str, Any],
+    dimension: int,
+) -> None:
+    """A chat worker's search: over the app's socket, its hits checked
+    against the graph bound here, and the round trip of one search alone."""
+    server = VectorsServer(vectors, space)
+    remote = RemoteVectors(server.start())
+    try:
+        with context.with_vectors(remote):
+            vdb = RelateVDB.bound(DATA_VDB_COLLECTION)
+            print(
+                "  search Column of one database, checked, through the socket: "
+                f"{_percentiles(_searches(vdb, where, dimension, 9))}"
+            )
+        rng = np.random.default_rng(13)
+        for name, searcher in (("in the process", vectors), ("socket", remote)):
+            times = []
+            for _ in range(SEARCHES):
+                query = rng.standard_normal(dimension).tolist()
+                started = time.perf_counter()
+                searcher.search_documents(space, DATA_VDB_COLLECTION, query, 10, where)
+                times.append(time.perf_counter() - started)
+            print(f"  one search with its documents, {name}: {_percentiles(times)}")
+    finally:
+        remote.close()
+        server.stop()
 
 
 def main(root: Path, dimension: int) -> None:

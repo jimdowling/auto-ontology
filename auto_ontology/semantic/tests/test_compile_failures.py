@@ -30,7 +30,7 @@ _STAGES = (
 
 @pytest.fixture
 def stages(monkeypatch: pytest.MonkeyPatch) -> dict[str, MagicMock]:
-    """Stub every stage and the embedder; return the stage mocks by name."""
+    """Stub every stage and the vectors; return the stage mocks by name."""
     import auto_ontology.semantic.sql_attribute_suggester as suggester
 
     mocks = {name: MagicMock(return_value=0) for name in _STAGES}
@@ -41,7 +41,10 @@ def stages(monkeypatch: pytest.MonkeyPatch) -> dict[str, MagicMock]:
         suggester, "suggest_sql_attributes", mocks["suggest_sql_attributes"]
     )
     monkeypatch.setattr(compile_mod, "load_domain_summary", lambda db: None)
-    monkeypatch.setattr(compile_mod, "build_semantic_embedder", MagicMock())
+    mocks["refresh_database"] = MagicMock(return_value=None)
+    monkeypatch.setattr(
+        compile_mod.bound_vectors, "refresh_database", mocks["refresh_database"]
+    )
     monkeypatch.setattr(compile_mod, "is_cancelled", lambda: False)
     return mocks
 
@@ -92,3 +95,19 @@ def test_a_cancelled_pass_with_failures_still_raises(
         compile_mod.run_semantic_compilation("wwi")
 
     assert stages["resolve_semantic_fks"].call_count == 0
+
+
+def test_vectors_that_cannot_be_brought_up_to_date_fail_the_database_before_key_inference(
+    monkeypatch: pytest.MonkeyPatch, stages: dict[str, MagicMock]
+) -> None:
+    from auto_ontology.vectors.reconcile import Reconciled
+
+    monkeypatch.setattr(compile_mod, "compile_semantic_layer", lambda *_a, **_k: 5)
+    stages["refresh_database"].return_value = Reconciled(9, 7, 1, 1, 0)
+
+    with pytest.raises(compile_mod.VectorsBehindError, match="1 object"):
+        compile_mod.run_semantic_compilation("sales")
+
+    stages["resolve_term_families"].assert_called_once()
+    stages["refresh_database"].assert_called_once_with("sales")
+    stages["resolve_semantic_fks"].assert_not_called()

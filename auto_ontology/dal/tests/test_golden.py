@@ -44,18 +44,9 @@ GOLDEN = capture_dal_golden.load_golden()
 
 
 def _seed() -> None:
-    from auto_ontology.server.custom_analyses import service as ca_service
-    from auto_ontology.server.sql_attributes import service as sa_service
     from dev_tools.fixtures import seed_graph_fixture
 
-    with pytest.MonkeyPatch.context() as patch:
-        for module, name in (
-            (sa_service, "_embed_sql_attribute"),
-            (sa_service, "_reembed_sql_attribute"),
-            (ca_service, "embed_custom_analyses"),
-        ):
-            patch.setattr(module, name, lambda *args, **kwargs: None)
-        seed_graph_fixture.build(reset=True)
+    seed_graph_fixture.build(reset=True)
 
 
 @pytest.fixture(scope="module")
@@ -177,8 +168,9 @@ def test_read_matches_golden(name: str, live) -> None:
     assert actual == expected, f"{name} diverged from its recorded output"
 
 
-#: The reads recorded, each replayed and compared.
-RECORDED_READS = 122
+#: The reads recorded, each replayed and compared. Four went with the
+#: builders the vectors' renderers replaced (plan D17).
+RECORDED_READS = 118
 
 
 def test_every_recorded_read_ran(live: capture_dal_golden.Capture) -> None:

@@ -475,56 +475,6 @@ def test_column_descriptions_never_replace_a_certified_one(world: World) -> None
 
 
 # --------------------------------------------------------------------------
-# fetch_tables_and_columns_by_node_ids
-# --------------------------------------------------------------------------
-
-
-def test_a_table_id_pulls_in_all_of_its_columns(world) -> None:
-    tables, columns, database = d.fetch_tables_and_columns_by_node_ids(
-        [world.tables["orders"]]
-    )
-    assert list(tables["table_name"]) == ["orders"]
-    assert sorted(columns["column_name"]) == ["customer_id", "order_id", "total"]
-    assert database == world.prefix
-
-
-def test_a_column_id_pulls_in_only_itself(world) -> None:
-    tables, columns, database = d.fetch_tables_and_columns_by_node_ids(
-        [world.columns["orders.total"]]
-    )
-    assert tables.empty
-    assert list(columns["column_name"]) == ["total"]
-    # The database name still resolves, from the column frame.
-    assert database == world.prefix
-
-
-def test_no_ids_yields_empty_frames_and_no_database() -> None:
-    tables, columns, database = d.fetch_tables_and_columns_by_node_ids([])
-    assert tables.empty and columns.empty
-    assert database == ""
-
-
-def test_node_ids_uses_the_fallback_for_columns_but_not_tables(world) -> None:
-    """Asymmetric, deliberately.
-
-    These frames feed embeddings. Widening what gets embedded — by applying the
-    table fallback here too — would shift retrieval results with no test
-    anywhere failing.
-    """
-    order = world.term("Order", "a purchase", represents=("orders",))
-    world.attribute(
-        "order-total", order, column="orders.total", description="money, in cents"
-    )
-
-    tables, columns, _ = d.fetch_tables_and_columns_by_node_ids(
-        [world.tables["orders"]]
-    )
-    assert tables.iloc[0]["description"] is None
-    by_name = columns.set_index("column_name")["description"].to_dict()
-    assert by_name["total"] == "money, in cents"
-
-
-# --------------------------------------------------------------------------
 # fetch_bridge_table_candidates
 # --------------------------------------------------------------------------
 

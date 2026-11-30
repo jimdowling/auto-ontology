@@ -40,12 +40,6 @@ from auto_ontology.semantic.constants import (
     SQL_ATTR_SOURCE_TABLE,
 )
 from auto_ontology.server.model_interchange import service
-from auto_ontology.server.model_interchange.embed import (
-    ImportEmbedBuffer,
-    build_column_data_row,
-    build_table_data_row,
-    flush_import_embeddings,
-)
 from auto_ontology.server.model_interchange.router import router
 from auto_ontology.server.model_interchange.schemas import (
     ExportRequest,
@@ -853,14 +847,16 @@ def test_import_model_reports_auto_ontology_format(mock_apply: MagicMock) -> Non
     assert summary["format"] == ModelFormat.AUTO_ONTOLOGY.value
 
 
-@patch("auto_ontology.server.model_interchange.service.flush_import_embeddings")
+@patch("auto_ontology.server.model_interchange.service.bound_vectors.reconcile")
 @patch("auto_ontology.server.model_interchange.service.dal.apply_import_model")
-def test_import_model_flushes_embeddings_when_embed_true(
+def test_import_model_reconciles_the_vectors_when_embed_true(
     mock_apply: MagicMock,
-    mock_flush: MagicMock,
+    mock_reconcile: MagicMock,
 ) -> None:
+    from auto_ontology.vectors.reconcile import Reconciled
+
     mock_apply.return_value = {"terms": 1}
-    mock_flush.return_value = {"skipped": False, "data_rows": 2, "semantic_rows": 3}
+    mock_reconcile.return_value = Reconciled(5, 2, 3, 0, 1)
     document = assemble_export_document(
         _export_rows(),
         dialect_by_db_name={"retail": "sqlite"},
@@ -870,15 +866,15 @@ def test_import_model_flushes_embeddings_when_embed_true(
 
     summary = service.import_model(yaml_text, replace=True, embed=True)
 
-    mock_flush.assert_called_once()
-    assert summary["embeddings"]["semantic_rows"] == 3
+    mock_reconcile.assert_called_once_with()
+    assert summary["embeddings"] == {"embedded": 3, "failed": 0, "deleted": 1}
 
 
-@patch("auto_ontology.server.model_interchange.service.flush_import_embeddings")
+@patch("auto_ontology.server.model_interchange.service.bound_vectors.reconcile")
 @patch("auto_ontology.server.model_interchange.service.dal.apply_import_model")
-def test_import_model_skips_flush_when_embed_false(
+def test_import_model_leaves_the_vectors_when_embed_false(
     mock_apply: MagicMock,
-    mock_flush: MagicMock,
+    mock_reconcile: MagicMock,
 ) -> None:
     mock_apply.return_value = {"terms": 1}
     document = assemble_export_document(
@@ -888,47 +884,15 @@ def test_import_model_skips_flush_when_embed_false(
     )
     yaml_text = yaml.safe_dump(document.model_dump(mode="python"))
 
-    service.import_model(yaml_text, replace=True, embed=False)
+    summary = service.import_model(yaml_text, replace=True, embed=False)
 
-    mock_flush.assert_not_called()
+    mock_reconcile.assert_not_called()
     mock_apply.assert_called_once()
-    assert mock_apply.call_args.kwargs["embed_buffer"] is None
+    assert "embeddings" not in summary
 
 
-@patch("auto_ontology.server.model_interchange.embed.resolve", return_value="")
-def test_flush_import_embeddings_skips_without_api_key(
-    _mock_resolve: MagicMock,
-) -> None:
-    buffer = ImportEmbedBuffer(data_rows=[{"text": "x"}])
-    result = flush_import_embeddings(buffer)
-    assert result["skipped"] is True
-    assert result["data_rows"] == 0
-
-
-def test_build_catalog_embed_rows_match_tabular_shape() -> None:
-    column_row = build_column_data_row(
-        live_id="col-live",
-        column_name="id",
-        column_description="pk",
-        data_type="INTEGER",
-        sample_values=["1", "2"],
-        table_name="orders",
-        schema_name="main",
-        database_name="retail",
-    )
-    table_row = build_table_data_row(
-        live_id="tbl-live",
-        table_name="orders",
-        table_description="Orders",
-        schema_name="main",
-        database_name="retail",
-        columns=[{"column_name": "id", "data_type": "INTEGER", "description": "pk"}],
-    )
-    assert column_row["metadata"]["label"] == "Column"
-    assert column_row["metadata"]["id"] == "col-live"
-    assert "column_name: id" in column_row["text"]
-    assert table_row["metadata"]["label"] == "Table"
-    assert "columns:" in table_row["text"]
+def test_without_vectors_bound_an_import_reports_them_pending() -> None:
+    assert service.embed_imported() == {"pending": True}
 
 
 @patch("auto_ontology.dal.model_interchange.get_schemas")

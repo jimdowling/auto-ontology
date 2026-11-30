@@ -17,9 +17,6 @@ def _config(mode: str, dimension: int, llm_mode: str = "external") -> OntologyCo
         name="sales-ontology",
         app="sales-ontology",
         feature_store=None,
-        data_objects_fg="sales_ontology_data_objects",
-        semantic_fg="sales_ontology_semantic",
-        fg_version=1,
         embedding=EmbeddingConfig(
             mode=mode, deployment="nemotronembed", dimension=dimension
         ),
@@ -49,15 +46,10 @@ def _endpoints(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(models, "_ca_bundle", lambda: None)
 
 
-def test_an_external_embedding_model_is_asked_for_the_feature_groups_size() -> None:
-    models.configure(_config("external", 1024))
+@pytest.mark.parametrize("mode", ["external", "local"])
+def test_every_embedding_model_is_asked_for_the_vectors_stores_size(mode: str) -> None:
+    models.configure(_config(mode, 1024))
     assert models.os.environ["EMBED_DIMENSIONS"] == "1024"
-
-
-def test_the_local_deployment_is_not_asked_for_a_size() -> None:
-    models.os.environ["EMBED_DIMENSIONS"] = "1024"
-    models.configure(_config("local", 2048))
-    assert "EMBED_DIMENSIONS" not in models.os.environ
 
 
 def test_thinking_is_switched_off_only_for_the_local_deployment() -> None:

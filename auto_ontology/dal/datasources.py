@@ -28,7 +28,6 @@ import logging
 from collections.abc import Iterable, Sequence
 from typing import Any
 
-import pandas as pd
 
 from auto_ontology.dal.tags import TARGET_COLUMN, TARGET_TABLE, fetch_tags_map
 from auto_ontology.dal.users import resolve_accessible_catalog_ids
@@ -1038,82 +1037,6 @@ def fetch_table_context(table_id: str) -> dict[str, Any]:
         table_id=table_id,
     )
     return {"columns": columns, "fks": fks}
-
-
-def fetch_tables_and_columns_by_node_ids(
-    node_ids: list[str],
-) -> tuple[pd.DataFrame, pd.DataFrame, str]:
-    """Table and column frames for ``CatalogEmbeddingRowsOp``.
-
-    *node_ids* mixes table and column ids freely. A table id pulls in all of
-    its columns; a column id pulls in only itself. Both frames carry
-    ``database_name``, and the third return value is the first one found, or
-    ``""``: the caller assumes a single database and nothing here enforces it.
-    A column's description falls back through its attributes; a table's is
-    its own.
-    """
-    ids = list(dict.fromkeys(node_ids))
-    column = (
-        f"{_TABLE_PARENTS}"
-        "RETURN c.id AS id, t.name AS table_name, s.name AS table_schema,\n"
-        "  c.name AS column_name, c.data_type AS data_type,\n"
-        "  c.description AS description,\n"
-        f"  {_OWN_ATTRIBUTES} AS attributes,\n"
-        f"  {_REFERENCED_ATTRIBUTES} AS referenced,\n"
-        "  c.sample_values AS sample_values, d.name AS database_name"
-    )
-    # An id is a table's or a column's: one lookup on each key, never an OR
-    # across the two, which relate plans as a scan.
-    of_tables = cypher.read_rows(
-        "UNWIND $rows AS node_id\n"
-        "MATCH (t:Table {id: node_id})\n"
-        f"MATCH (t)-[:CONTAINS]->(c:Column)\n{column}",
-        ids,
-    )
-    by_id = cypher.read_rows(
-        "UNWIND $rows AS node_id\n"
-        "MATCH (c:Column {id: node_id})\n"
-        f"MATCH (t:Table)-[:CONTAINS]->(c)\n{column}",
-        ids,
-    )
-    columns = {row["id"]: row for row in (*of_tables, *by_id)}
-    columns_df = pd.DataFrame(
-        [
-            {
-                "id": row["id"],
-                "table_name": row["table_name"],
-                "table_schema": row["table_schema"],
-                "column_name": row["column_name"],
-                "data_type": row["data_type"],
-                "description": _column_description(
-                    row["description"], row["attributes"], row["referenced"]
-                ),
-                # Rendered here: the operator downstream slices it to five
-                # values, and on JSON text that takes five characters.
-                "sample_values": stringify_sample_values(row["sample_values"]),
-                "database_name": row["database_name"],
-            }
-            for row in columns.values()
-        ]
-    )
-    tables_df = pd.DataFrame(
-        cypher.read_rows(
-            "UNWIND $rows AS node_id\n"
-            "MATCH (t:Table {id: node_id})\n"
-            f"{_TABLE_PARENTS}"
-            "RETURN t.id AS id, t.name AS table_name, s.name AS table_schema,\n"
-            "  t.table_type AS table_type, t.description AS description,\n"
-            "  d.name AS database_name",
-            ids,
-        )
-    )
-
-    database_name = ""
-    for frame in (tables_df, columns_df):
-        if not frame.empty:
-            database_name = str(frame.iloc[0].get("database_name") or "")
-            break
-    return tables_df, columns_df, database_name
 
 
 def fetch_bridge_table_candidates(database_name: str) -> list[dict[str, Any]]:

@@ -8,10 +8,10 @@ metadata, no ORM.
 The ontology itself is in the relate store (:mod:`auto_ontology.store`, its
 labels and steps in :mod:`auto_ontology.store.graph_schema`). RonDB keeps what
 any member or job writes at any moment, outside the ontology's generations:
-configurations, prompts, chats and their analytics, the job lease, the graph's
-accepted history (``ontology_checkpoint``), the description-suggestion cache,
-the compile history, the vector bookkeeping, the schema steps, and the
-conversation transcript tables, which the fork does not offer (plan D30) and
+configurations, prompts, chats and their analytics, the job lease, the
+accepted history of the graph and of its vectors (``ontology_checkpoint``),
+the description-suggestion cache, the compile history, the schema steps, and
+the conversation transcript tables, which the fork does not offer (plan D30) and
 keeps as they were.
 
 The store is RonDB through the MySQL protocol. On Hopsworks the tables belong
@@ -534,41 +534,6 @@ semantic_compilation_history = _table(
 
 
 # ---------------------------------------------------------------------------
-# Vector bookkeeping
-# ---------------------------------------------------------------------------
-
-# What each embedding feature group holds. The vector index can only be searched
-# by similarity, so this is how a reset finds a database's vectors to delete,
-# and how reconciliation finds outstanding work: an ontology row with no entry
-# here, or whose current text hashes differently, has not been embedded.
-vector_row = _table(
-    "vector_row",
-    Column("collection", SHORT, primary_key=True),
-    Column("id", ID, primary_key=True),
-    Column("database_name", NAME, nullable=True),
-    Column("label", SHORT, nullable=True),
-    Column("text_hash", String(64), nullable=False),
-    Column("written_at", UTCDateTime, nullable=False, server_default=_NOW),
-    # The transcript a conversation-tier vector belongs to, so one transcript's
-    # vectors can be removed without the others that share its database.
-    Column(
-        "conversation_id",
-        NAME,
-        nullable=True,
-        info={ADDED_BY: "alter:vector_row:conversation_content"},
-    ),
-    # The text the vector was embedded from, for "which of these vectors still
-    # say X" (PII withholding asks it of sample values): the feature group
-    # answers only similarity. Null on a row written before the column existed.
-    Column(
-        "content",
-        MEDIUMTEXT,
-        nullable=True,
-        info={ADDED_BY: "alter:vector_row:conversation_content"},
-    ),
-)
-
-# ---------------------------------------------------------------------------
 # Chat and settings (owned by Prisma upstream)
 # ---------------------------------------------------------------------------
 
@@ -710,11 +675,6 @@ schema_version = _table(
 # Indexes for the read paths
 # ---------------------------------------------------------------------------
 
-Index(
-    "ix_vector_row_collection_database",
-    vector_row.c.collection,
-    vector_row.c.database_name,
-)
 Index("ix_conversations_user_id", conversations.c.user_id)
 Index(
     "ix_messages_conversation_id_created_at",
@@ -767,5 +727,4 @@ __all__ = [
     "schema_version",
     "semantic_compilation_history",
     "sql_attribute_suggestion",
-    "vector_row",
 ]

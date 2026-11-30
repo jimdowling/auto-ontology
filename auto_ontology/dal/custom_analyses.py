@@ -30,7 +30,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Collection, Mapping
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from auto_ontology.dal.schema import (
     ANALYSIS_STATE_CERTIFIED,
@@ -43,10 +43,6 @@ from auto_ontology.dal.users import resolve_accessible_catalog_ids
 from auto_ontology.server.sql_utils import SqlParseError
 from auto_ontology.store import cypher, graph_schema
 from auto_ontology.store.context import GraphContextError, graph_transaction
-
-if TYPE_CHECKING:
-    from auto_ontology.utils.embedding import EmbedParams
-    from auto_ontology.vdb.feature_group import FeatureGroupVDB
 
 logger = logging.getLogger(__name__)
 
@@ -397,112 +393,6 @@ def _semantic_query_text(query: Mapping[str, Any]) -> str:
     if query.get("limit") is not None:
         text += f" limit {query['limit']}"
     return text
-
-
-def _custom_analysis_docs(analysis_id: str | None) -> list[dict[str, Any]]:
-    """Embedding-ready docs, by id: the analyses with a statement, and the
-    certified suggestions, with their semantic-layer query in place of SQL.
-
-    The text is what gets embedded, so its separators and the order of its
-    parts are fixed; a blank description is left out.
-    """
-    anchor = (
-        "MATCH (ca:CustomAnalysis)\n"
-        if analysis_id is None
-        else "MATCH (ca:CustomAnalysis {id: $id})\n"
-    )
-    rows = cypher.read(
-        f"{anchor}"
-        f"WHERE {_HAS_SQL}\n"
-        "  OR (ca.structured_query IS NOT NULL AND ca.state = $certified)\n"
-        "RETURN ca.id AS id, ca.name AS name, ca.description AS description,\n"
-        f"  {_STATEMENTS} AS statements, ca.structured_query AS structured_query\n"
-        "ORDER BY id",
-        id=analysis_id,
-        certified=ANALYSIS_STATE_CERTIFIED,
-    )
-    docs: list[dict[str, Any]] = []
-    for row in rows:
-        description = row["description"]
-        text = f"custom_analysis: {row['name']}"
-        if description is not None and str(description).strip():
-            text += f", description: {description}"
-        sql = _sql_text(row["statements"])
-        query = _structured_query(row["structured_query"])
-        if sql is not None:
-            text += f", sql: {sql}"
-        elif query:
-            text += f", semantic_query: {_semantic_query_text(query)}"
-        docs.append(
-            {
-                "text": text,
-                "name": row["name"],
-                "label": "CustomAnalysis",
-                "id": row["id"],
-            }
-        )
-    return docs
-
-
-def embed_custom_analyses(
-    embed_params: "EmbedParams",
-    vdb: "FeatureGroupVDB",
-    analysis_id: str | None = None,
-    database_name: str | None = None,
-) -> None:
-    """Embed CustomAnalysis docs and append them to *vdb*."""
-    from auto_ontology.utils.embedding import embed_rows_into_vdb
-
-    docs = _custom_analysis_docs(analysis_id)
-    if not docs:
-        logger.info(
-            "No CustomAnalysis rows found for analysis_id=%r; skipping VDB upsert.",
-            analysis_id,
-        )
-        return
-
-    rows = []
-    for item in docs:
-        node_id = item.get("id")
-        # A stored row key, not a reference to the store.
-        path = (
-            f"auto_ontology:{node_id}"
-            if node_id is not None
-            else "auto_ontology:unknown"
-        )
-        tabular_fields = {
-            "id": node_id,
-            "label": item.get("label", ""),
-            "name": item.get("name", ""),
-            "source_path": path,
-            "database_name": database_name,
-        }
-        rows.append(
-            {
-                "text": (item.get("text") or "").strip(),
-                "path": path,
-                "page_number": -1,
-                "metadata": {
-                    **tabular_fields,
-                    "content_metadata": dict(tabular_fields),
-                },
-            }
-        )
-    embed_rows_into_vdb(rows, embed_params, vdb, what="CustomAnalysis")
-
-
-def fetch_database_name_for_analysis(analysis_id: str) -> str | None:
-    """The database whose tables the analysis's statements read, or ``None``.
-    Of several, the first by name: the column it feeds holds one."""
-    rows = cypher.read(
-        "MATCH (ca:CustomAnalysis {id: $id})\n"
-        "MATCH (ca)-[:HAS_SQL]->(:Sql)-[:SQL]->(x:Table)\n"
-        "MATCH (s:Schema)-[:CONTAINS]->(x)\n"
-        "MATCH (d:Database)-[:CONTAINS]->(s)\n"
-        "RETURN DISTINCT d.name AS name ORDER BY name LIMIT 1",
-        id=analysis_id,
-    )
-    return str(rows[0]["name"]) if rows else None
 
 
 # ---------------------------------------------------------------------------

@@ -18,9 +18,9 @@ otherwise be discovered by a user:
   database, so there is no scope to match it by -- and a scoped reset silently
   wiping every predictive analysis in the deployment would be worse.
 
-The vector side is stubbed. These tests are about which rows the store keeps,
-and a real embedding round trip would only add a way for them to fail for an
-unrelated reason.
+The vectors are a store on local disk with an embedder that answers at once
+(:mod:`auto_ontology.vectors.tests.support`): a reset reconciles them with
+the graph it leaves.
 
 **The unscoped variants delete every database in the store.** They are not
 scoped to a test fixture by construction — ``delete_all_data(None)`` means
@@ -31,6 +31,7 @@ candidate, discarded when the test ends.
 from __future__ import annotations
 
 from collections.abc import Callable
+from pathlib import Path
 
 import pytest
 
@@ -43,41 +44,10 @@ from auto_ontology.dal.sql_attributes import get_sql_attribute_by_id
 from auto_ontology.dal.term_families import fetch_table_families, replace_term_families
 from auto_ontology.dal.terms import fetch_terms_by_ids
 from auto_ontology.dal.tests.builders import Ontology
-
-
-class _StubVdb:
-    def __init__(self) -> None:
-        self.deleted_all = 0
-        self.deleted_databases: list[str] = []
-
-    def delete_all(self) -> int:
-        self.deleted_all += 1
-        return 7
-
-    def delete_by_database(self, database_name: str) -> list[str]:
-        self.deleted_databases.append(database_name)
-        return ["a", "b", "c"]
-
-
-#: The data-tier collections besides the catalog's: a reset that leaves one
-#: out keeps answering searches for rows the cascade removed.
-CONVERSATION_VDBS = (
-    "get_conversation_vdb",
-    "get_conversation_semantic_vdb",
-    "get_one_hop_path_vdb",
-)
-
-
-@pytest.fixture(autouse=True)
-def stub_vdbs(monkeypatch):
-    data, semantic = _StubVdb(), _StubVdb()
-    monkeypatch.setattr(r, "get_data_vdb", lambda: data)
-    monkeypatch.setattr(r, "get_semantic_vdb", lambda: semantic)
-    stubs = {"data": data, "semantic": semantic}
-    for factory in CONVERSATION_VDBS:
-        stub = stubs[factory] = _StubVdb()
-        monkeypatch.setattr(r, factory, lambda stub=stub: stub)
-    return stubs
+from auto_ontology.store import context
+from auto_ontology.vectors.bound import LocalVectors, reconcile
+from auto_ontology.vectors.store import VectorsStore
+from auto_ontology.vectors.tests.support import SPACE, FakeEmbedder, LocalStore
 
 
 def _exists(label: str, node_id: str) -> bool:
@@ -330,39 +300,41 @@ def test_delete_all_data_removes_the_semantic_rows_too(world) -> None:
     assert result.database_name == shop.name
 
 
-def test_the_result_reports_pgvector_rows_from_both_layers(world, stub_vdbs) -> None:
+def test_a_reset_deletes_the_vectors_of_what_it_removed_and_says_how_many(
+    world, tmp_path: Path
+) -> None:
+    _, make = world
+    shop, warehouse = make("shop"), make("warehouse")
+    shop.column_attribute("order-id")
+    kept = warehouse.term("Stock")
+    store = LocalStore(tmp_path / "vectors")
+    try:
+        vectors = LocalVectors(VectorsStore.on(store), FakeEmbedder(), SPACE)
+        with context.with_vectors(vectors):
+            reconcile()
+            before = set(vectors.store.fingerprints())
+
+            result = r.delete_all_data(shop.name)
+
+        after = set(vectors.store.fingerprints())
+    finally:
+        store.close()
+
+    gone = before - after
+    assert shop.table in gone and shop.column in gone
+    assert {warehouse.table, warehouse.column, kept} <= after
+    # Its Table and Column, and the attribute with its Term.
+    assert (result.data_rows, result.semantic_rows) == (2, 2)
+    assert result.data_rows + result.semantic_rows == len(gone)
+
+
+def test_without_vectors_a_reset_deletes_none(world) -> None:
     _, make = world
     shop = make("shop")
 
     result = r.delete_all_data(shop.name)
 
-    # Three from each data-tier collection: the catalog's and the three
-    # conversation ones.
-    assert result.data_rows == 3 * 4
-    assert result.semantic_rows == 3
-    assert stub_vdbs["data"].deleted_databases == [shop.name]
-    assert stub_vdbs["semantic"].deleted_databases == [shop.name]
-    for factory in CONVERSATION_VDBS:
-        assert stub_vdbs[factory].deleted_databases == [shop.name], factory
-
-
-def test_an_unscoped_reset_clears_both_collections(world, stub_vdbs) -> None:
-    """`delete_all` rather than a per-database filter — a different call.
-
-    Getting this wrong would leave every embedding in place after a full wipe,
-    and nothing in the store would show it.
-    """
-    _, make = world
-    make("shop")
-
-    result = r.delete_all_data(None)
-    assert result.data_rows == 7 * 4
-
-    assert stub_vdbs["data"].deleted_all == 1
-    assert stub_vdbs["semantic"].deleted_all == 1
-    assert stub_vdbs["data"].deleted_databases == []
-    for factory in CONVERSATION_VDBS:
-        assert stub_vdbs[factory].deleted_all == 1, factory
+    assert (result.data_rows, result.semantic_rows) == (0, 0)
 
 
 def test_resetting_a_database_that_does_not_exist_is_harmless(world) -> None:

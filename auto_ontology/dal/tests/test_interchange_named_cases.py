@@ -24,7 +24,6 @@ import relate
 from auto_ontology.dal import model_interchange as mi
 from auto_ontology.dal.tests import support
 from auto_ontology.server.model_interchange import schemas as m
-from auto_ontology.server.model_interchange.embed import ImportEmbedBuffer
 from auto_ontology.store import cypher, graph_schema, provenance
 from auto_ontology.store.context import graph, graph_transaction
 from auto_ontology.store.provenance import Source
@@ -617,17 +616,6 @@ def test_an_export_round_trips_through_an_import(job: Writer) -> None:
     assert [(fk.use_in_join_paths,) for fk in copied.semantic_layer.semantic_fks] == [
         (False,)
     ]
-
-
-def test_an_import_buffers_embeddings_only_for_what_it_created(job: Writer) -> None:
-    buffer = ImportEmbedBuffer()
-    mi.apply_import_model(_document(), replace=False, embed_buffer=buffer)
-    again = ImportEmbedBuffer()
-    mi.apply_import_model(_document(), replace=False, embed_buffer=again)
-
-    assert len(buffer.data_rows) == 5, "two tables and three columns"
-    assert len(buffer.semantic_rows) >= 4
-    assert (again.data_rows, again.semantic_rows) == ([], [])
 
 
 # ---------------------------------------------------------------------------

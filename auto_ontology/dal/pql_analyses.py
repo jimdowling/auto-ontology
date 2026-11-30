@@ -19,15 +19,11 @@ when no graph is bound: a programming error.
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from auto_ontology.semantic.constants import LABEL_PQL_ANALYSIS
 from auto_ontology.store import cypher, graph_schema
 from auto_ontology.store.context import GraphContextError
-
-if TYPE_CHECKING:
-    from auto_ontology.utils.embedding import EmbedParams
-    from auto_ontology.vdb.feature_group import FeatureGroupVDB
 
 logger = logging.getLogger(__name__)
 
@@ -186,75 +182,3 @@ def delete_pql_analysis_node(analysis_id: str) -> None:
 # ---------------------------------------------------------------------------
 # Embedding
 # ---------------------------------------------------------------------------
-
-
-def _pql_analysis_docs(analysis_id: str | None) -> list[dict[str, Any]]:
-    """Embedding-ready docs, by id: **the question text only**, the name and
-    a non-blank description. Retrieval is question to question; the PQL is
-    payload, fetched by id once a question matches."""
-    anchor = (
-        "MATCH (p:PqlAnalysis)"
-        if analysis_id is None
-        else "MATCH (p:PqlAnalysis {id: $id})"
-    )
-    docs: list[dict[str, Any]] = []
-    for row in cypher.read(
-        f"{anchor}\nRETURN p.id AS id, p.name AS name, p.description AS description\n"
-        "ORDER BY id",
-        id=analysis_id,
-    ):
-        description = row["description"]
-        text = row["name"]
-        if description is not None and str(description).strip():
-            text += f": {description}"
-        docs.append({"text": text, "name": row["name"], "id": row["id"]})
-    return docs
-
-
-def embed_pql_analyses(
-    embed_params: "EmbedParams",
-    vdb: "FeatureGroupVDB",
-    analysis_id: str | None = None,
-    database_name: str | None = None,
-) -> None:
-    """Embed PqlAnalysis docs and append them to *vdb*."""
-    from auto_ontology.utils.embedding import embed_rows_into_vdb
-
-    docs = _pql_analysis_docs(analysis_id)
-    if not docs:
-        logger.info(
-            "No PqlAnalysis rows found for analysis_id=%r; skipping VDB upsert.",
-            analysis_id,
-        )
-        return
-
-    rows = []
-    for item in docs:
-        node_id = item.get("id")
-        # An opaque provenance key. Nothing matches on it: deletes go through
-        # `metadata["id"]`, but changing it leaves rows already written with
-        # the old value.
-        path = (
-            f"auto_ontology:{node_id}"
-            if node_id is not None
-            else "auto_ontology:unknown"
-        )
-        tabular_fields = {
-            "id": node_id,
-            "label": _LABEL,
-            "name": item.get("name", ""),
-            "source_path": path,
-            "database_name": database_name,
-        }
-        rows.append(
-            {
-                "text": (item.get("text") or "").strip(),
-                "path": path,
-                "page_number": -1,
-                "metadata": {
-                    **tabular_fields,
-                    "content_metadata": dict(tabular_fields),
-                },
-            }
-        )
-    embed_rows_into_vdb(rows, embed_params, vdb, what="PqlAnalysis")

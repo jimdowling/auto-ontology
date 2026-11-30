@@ -14,7 +14,6 @@ import pandas as pd
 import pytest
 
 from auto_ontology.semantic import semantic_fk
-from auto_ontology.semantic.embed import _build_rows
 from auto_ontology.semantic.models import SemanticFkJoinDefaultSelection
 
 
@@ -465,31 +464,6 @@ def test_join_validation_rejects_an_unknown_target() -> None:
 
     assert not semantic_fk._join_returns_rows(keys, _fk_column([1]), "missing")
     keys.connector.execute.assert_not_called()
-
-
-def test_column_attribute_embedding_includes_physical_table() -> None:
-    rows = _build_rows(
-        "database",
-        {},
-        [
-            {
-                "id": "attr-1",
-                "name": "Tag id",
-                "term_name": "Tag",
-                "source_column": "id",
-                "table_id": "table-1",
-                "table_name": "tags",
-                "is_unique": True,
-            }
-        ],
-    )
-
-    assert rows[0]["metadata"]["table_id"] == "table-1"
-    assert rows[0]["metadata"]["table_name"] == "tags"
-    assert rows[0]["metadata"]["is_unique"] is True
-    assert rows[0]["metadata"]["content_metadata"]["table_id"] == "table-1"
-    assert rows[0]["metadata"]["content_metadata"]["table_name"] == "tags"
-    assert rows[0]["metadata"]["content_metadata"]["is_unique"] is True
 
 
 def test_resolution_logs_candidate_progress(caplog: pytest.LogCaptureFixture) -> None:

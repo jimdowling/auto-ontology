@@ -35,6 +35,10 @@ worker of the generation the service serves; a new generation replaces the
 standby (:meth:`GraphService.on_served
 <auto_ontology.store.serving.GraphService.on_served>`), and a chat in flight
 finishes on the generation it started on.
+
+A worker holds no vectors: its searches go to the app's over a local socket
+(:mod:`auto_ontology.vectors.remote`), and their hits are checked against the
+generation the worker reads.
 """
 
 from __future__ import annotations
@@ -56,6 +60,7 @@ from auto_ontology.store.errors import ServiceStoppedError
 if TYPE_CHECKING:
     from auto_ontology.store.history import Head
     from auto_ontology.store.serving import GraphService
+    from auto_ontology.vectors.remote import Address
 
 logger = logging.getLogger(__name__)
 
@@ -90,10 +95,12 @@ _TERMINATE_GRACE_S = 1.0
 class Pinned:
     """The accepted generation a worker reads: the directory it opens
     read-only, which the app keeps while the worker lives, and the
-    generation's checkpoint id."""
+    generation's checkpoint id; and where it searches the app's vectors,
+    ``None`` in an app that keeps none."""
 
     path: str
     generation: str
+    vectors: Address | None = None
 
 
 def _refusals_since() -> Callable[[], None]:
@@ -122,19 +129,25 @@ def _refusals_since() -> Callable[[], None]:
 @contextmanager
 def _graph_of(pinned: Pinned | None) -> Iterator[None]:
     """Bind the generation ``pinned`` names for the block, opened read-only by
-    this process on a reader thread of its own. Without ``pinned`` nothing is
-    bound, and the worker's first read of the graph is refused. Raises what
-    opening the directory raises."""
+    this process on a reader thread of its own, with the app's vectors.
+    Without ``pinned`` nothing is bound, and the worker's first read of the
+    graph is refused. Raises what opening the directory raises."""
     if pinned is None:
         yield
         return
     from auto_ontology.store import context
+    from auto_ontology.vectors.remote import RemoteVectors
 
     # As the app's graph service does: relate 1.4.0 otherwise loads on a pool
     # of threads, one per core, that stays after the open.
     os.environ.setdefault("RELATE_LOAD_THREADS", "1")
-    with context.reading_snapshot(Path(pinned.path)):
-        yield
+    vectors = None if pinned.vectors is None else RemoteVectors(pinned.vectors)
+    try:
+        with context.reading_snapshot(Path(pinned.path), vectors=vectors):
+            yield
+    finally:
+        if vectors is not None:
+            vectors.close()
 
 
 def _worker_loop(
@@ -342,12 +355,15 @@ class PrewarmedWorker:
         worker.kill()               # SIGTERM → SIGKILL, then the loan ends; idempotent
     """
 
-    def __init__(self, service: GraphService | None = None) -> None:
+    def __init__(
+        self, service: GraphService | None = None, vectors: Address | None = None
+    ) -> None:
         """Spawn the subprocess and return at once.
 
-        With ``service``, the app's graph service, the subprocess opens the generation the service serves now and reads it
-        for its whole life; the service keeps its directory until
-        :meth:`kill`. Raises
+        With ``service``, the app's graph service, the subprocess opens the
+        generation the service serves now and reads it for its whole life;
+        the service keeps its directory until :meth:`kill`. ``vectors`` is
+        where it searches the app's vectors. Raises
         :class:`~auto_ontology.store.errors.ServiceStoppedError` unless the
         service is running.
         """
@@ -356,7 +372,7 @@ class PrewarmedWorker:
         self._pin = ExitStack()
         if service is not None:
             loan = self._pin.enter_context(service.lend())
-            self.pinned = Pinned(str(loan.path), loan.head.id)
+            self.pinned = Pinned(str(loan.path), loan.head.id, vectors)
         # Set by ``drain_until_ready`` when the subprocess reports an init
         # error or exits before sending READY; ``events()`` raises it.
         self._startup_error: str | None = None
@@ -537,11 +553,15 @@ class WarmPool:
     pool's.
     """
 
-    def __init__(self, service: GraphService | None = None) -> None:
+    def __init__(
+        self, service: GraphService | None = None, vectors: Address | None = None
+    ) -> None:
         self._lock = threading.Lock()
         #: The app's graph service the workers read; ``None`` only in the
         #: pool's own tests, whose workers read no graph.
         self.service = service
+        #: Where the workers search the app's vectors.
+        self.vectors = vectors
         self._standby: PrewarmedWorker | None = None
         self._stop_listening: Callable[[], None] | None = None
         if service is not None:
@@ -562,7 +582,7 @@ class WarmPool:
         threading.Thread(target=self._spawn_sync, daemon=True).start()
 
     def _spawn_sync(self) -> None:
-        worker = PrewarmedWorker(self.service)
+        worker = PrewarmedWorker(self.service, self.vectors)
         # Block here (off the request path) until imports complete, so
         # ``acquire()`` is more likely to hand back a fully warm worker.
         # We don't enforce a timeout — initial imports can be slow on
@@ -608,7 +628,7 @@ class WarmPool:
         if w is not None:
             w.kill()
         # Standby missing/dead/stale — pay cold start synchronously this once.
-        w = PrewarmedWorker(self.service)
+        w = PrewarmedWorker(self.service, self.vectors)
         if not w.drain_until_ready():
             # Hand the failed worker back anyway: its ``events()`` raises the
             # startup error, which the router streams as an error event, and
@@ -656,19 +676,19 @@ _pool: WarmPool | None = None
 _pool_lock = threading.Lock()
 
 
-def start_pool(service: GraphService) -> WarmPool:
+def start_pool(service: GraphService, vectors: Address | None = None) -> WarmPool:
     """Start the app's pool, for the app's lifespan, and its first standby.
 
     ``service`` is the app's running graph service, whose generations the
-    workers read (:class:`WarmPool`); the lifespan calls
-    :func:`shutdown_pool` before it stops the service. Raises
-    ``RuntimeError`` when the pool is running already.
+    workers read (:class:`WarmPool`), and ``vectors`` where they search the
+    app's vectors; the lifespan calls :func:`shutdown_pool` before it stops
+    the service. Raises ``RuntimeError`` when the pool is running already.
     """
     global _pool
     with _pool_lock:
         if _pool is not None:
             raise RuntimeError("the chat worker pool is running already")
-        _pool = WarmPool(service)
+        _pool = WarmPool(service, vectors)
         return _pool
 
 

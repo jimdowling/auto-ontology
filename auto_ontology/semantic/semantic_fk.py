@@ -86,6 +86,7 @@ from auto_ontology.semantic.models import (
     SemanticFkJoinDefaultSelection,
 )
 from auto_ontology.vdb import get_semantic_vdb
+from auto_ontology.vectors import bound as bound_vectors
 
 logger = logging.getLogger(__name__)
 
@@ -441,8 +442,10 @@ def _resolve_connector(database_name: str) -> SQLDatabase | None:
 
 
 def _build_retriever(database_name: str) -> Retriever | None:
-    """Build a Retriever backed by the semantic VDB, or None when the API key is absent."""
-    if not _NVIDIA_API_KEY:
+    """A Retriever over the semantic vectors bound with the caller's graph
+    (:class:`~auto_ontology.vdb.relate.RelateVDB`), or None when no vectors
+    are bound or the embedding key is absent."""
+    if not _NVIDIA_API_KEY or bound_vectors.bound() is None:
         return None
 
     return Retriever(

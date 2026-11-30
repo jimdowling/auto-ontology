@@ -73,16 +73,12 @@ def empty_store() -> None:
 def _seams(clock: Clock) -> Iterator[None]:
     """Everything the scenario replaces, at the seams the existing tests use.
 
-    Embedding and Hopsworks are out of reach locally and are no part of what
-    the oracle grades; the clock is the DAL's own source of Python time.
+    Hopsworks is out of reach locally and no part of what the oracle grades,
+    nor are the vectors, which no binding of the scenario carries; the clock
+    is the DAL's own source of Python time.
     """
     from auto_ontology.connectors import sources
     from auto_ontology.dal import types as dal_types
-    from auto_ontology.server.custom_analyses import service as analyses
-    from auto_ontology.server.datasources import service as catalog
-    from auto_ontology.server.pql_analyses import service as pql
-    from auto_ontology.server.sql_attributes import service as sql_attributes
-    from auto_ontology.server.terms import service as terms
 
     def nothing(*args: Any, **kwargs: Any) -> None:
         return None
@@ -94,14 +90,6 @@ def _seams(clock: Clock) -> Iterator[None]:
 
     replaced = [
         (dal_types, "datetime", SimpleNamespace(now=clock.now)),
-        (sql_attributes, "_embed_sql_attribute", nothing),
-        (sql_attributes, "_reembed_sql_attribute", nothing),
-        (analyses, "embed_custom_analyses", nothing),
-        (pql, "embed_pql_analyses", nothing),
-        (catalog, "_refresh_vdb_embeddings", nothing),
-        (catalog, "_refresh_semantic_column_attribute_embeddings", nothing),
-        (catalog, "build_semantic_embedder", nothing),
-        (terms, "build_semantic_embedder", nothing),
         (sources, "create_connector", connector),
         (sources.hopsworks, "connection_string", lambda source: source["data_source"]),
     ]

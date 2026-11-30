@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import pytest
 
+from auto_ontology.vectors import render
 from auto_ontology.catalog.model.node import CatalogNode
 from auto_ontology.catalog.store.queries import get_sql_by_full_query
 from auto_ontology.dal import sql_attributes as sa
@@ -428,7 +429,7 @@ def test_detaching_sql_leaves_the_statement_alone(world) -> None:
 
     sa.detach_existing_sql_edges(attr)
 
-    assert sa.fetch_sql_attribute_docs(attr) == []
+    assert _docs(attr) == []
     assert get_sql_by_full_query(statement) is not None
 
 
@@ -561,7 +562,7 @@ def test_delete_cascades_its_links(world) -> None:
     sa.delete_sql_attribute_node(attr)
 
     assert sa.get_sql_attribute_by_id(attr) is None
-    assert sa.fetch_sql_attribute_docs(attr) == []
+    assert _docs(attr) == []
     assert sa.fetch_sql_attributes_by_term_id(world.terms["Revenue"], None) == []
     assert sa.count_sql_attributes_by_term_id(world.terms["Revenue"], None) == 0
     assert sa.fetch_sql_attribute_counts(None, term_ids=[world.terms["Revenue"]]) == []
@@ -612,8 +613,12 @@ def test_tables_from_attributes_is_empty_for_an_empty_list() -> None:
 
 
 # --------------------------------------------------------------------------
-# Embedding docs
+# The vector's document (auto_ontology.vectors.render)
 # --------------------------------------------------------------------------
+
+
+def _docs(attr: str) -> list[dict]:
+    return render.rows(render.SQL_ATTRIBUTE, [attr])
 
 
 def test_doc_text_format_is_reproduced_exactly(world) -> None:
@@ -627,22 +632,21 @@ def test_doc_text_format_is_reproduced_exactly(world) -> None:
     attr = world.attribute("revenue", "Revenue", sql="SELECT 1")
     sa.update_sql_attribute(attr, description="total revenue")
 
-    assert sa.fetch_sql_attribute_docs(attr) == [
-        {
-            "text": (
-                f"sql_attribute: {world.prefix}-revenue, "
-                f"description: total revenue, "
-                f"term: {world.prefix}-Revenue, sql: SELECT 1"
-            ),
-            "name": f"{world.prefix}-revenue",
-            "label": "SqlAttribute",
-            "id": attr,
-            # No source set, and the empty string is deliberate: it rides into
-            # the VDB metadata, where a None would have to be special-cased by
-            # every reader.
-            "source": "",
-        }
-    ]
+    [doc] = _docs(attr)
+    assert doc["text"] == (
+        f"sql_attribute: {world.prefix}-revenue, "
+        f"description: total revenue, "
+        f"term: {world.prefix}-Revenue, sql: SELECT 1"
+    )
+    assert {key: doc["metadata"][key] for key in ("name", "label", "id")} == {
+        "name": f"{world.prefix}-revenue",
+        "label": "SqlAttribute",
+        "id": attr,
+    }
+    # No source set, and the empty string is deliberate: it rides into the
+    # vector's metadata, where a None would have to be special-cased by every
+    # reader.
+    assert doc["metadata"]["source"] == ""
 
 
 def test_doc_carries_the_attribute_source(world) -> None:
@@ -652,7 +656,7 @@ def test_doc_carries_the_attribute_source(world) -> None:
         "bridge", "Revenue", sql="SELECT 1", source=SQL_ATTR_SOURCE_BRIDGE
     )
 
-    assert sa.fetch_sql_attribute_docs(attr)[0]["source"] == SQL_ATTR_SOURCE_BRIDGE
+    assert _docs(attr)[0]["metadata"]["source"] == SQL_ATTR_SOURCE_BRIDGE
 
 
 def test_a_blank_description_is_omitted_not_rendered_empty(world) -> None:
@@ -660,11 +664,11 @@ def test_a_blank_description_is_omitted_not_rendered_empty(world) -> None:
     attr = world.attribute("revenue", "Revenue", sql="SELECT 1")
     sa.update_sql_attribute(attr, description="   ")
 
-    text = sa.fetch_sql_attribute_docs(attr)[0]["text"]
+    text = _docs(attr)[0]["text"]
     assert "description:" not in text
     assert text.startswith(f"sql_attribute: {world.prefix}-revenue, term:")
 
 
 def test_docs_are_empty_without_a_statement(world) -> None:
     world.term("Revenue")
-    assert sa.fetch_sql_attribute_docs(world.attribute("orphan", "Revenue")) == []
+    assert _docs(world.attribute("orphan", "Revenue")) == []

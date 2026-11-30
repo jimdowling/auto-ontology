@@ -546,22 +546,6 @@ def test_a_property_above_16_mb_is_refused_before_anything_is_written(
     assert len(_props("Table", ids["public.orders"])["description"]) == 1500
 
 
-def test_an_id_that_names_a_table_or_a_column_is_looked_up_on_both_keys(
-    job: Writer,
-) -> None:
-    ids = _shop()
-    tables, columns, database = ds.fetch_tables_and_columns_by_node_ids(
-        [ids["public.customers"], ids["archive.orders.note"]]
-    )
-    assert list(tables["id"]) == [ids["public.customers"]]
-    assert set(columns["id"]) == {
-        ids["public.customers.id"],
-        ids["public.customers.name"],
-        ids["archive.orders.note"],
-    }
-    assert database == "shop"
-
-
 # ---------------------------------------------------------------------------
 # A read that names what it wants seeks an index
 # ---------------------------------------------------------------------------
@@ -602,9 +586,6 @@ def test_a_read_by_id_name_or_key_scans_no_label(job: Writer) -> None:
         "fetch_tables_by_ids": lambda: ds.fetch_tables_by_ids([table]),
         "fetch_table_column_names": lambda: ds.fetch_table_column_names("shop"),
         "fetch_table_context": lambda: ds.fetch_table_context(table),
-        "fetch_tables_and_columns_by_node_ids": lambda: (
-            ds.fetch_tables_and_columns_by_node_ids([table, column])
-        ),
         "fetch_bridge_table_candidates": lambda: ds.fetch_bridge_table_candidates(
             "shop"
         ),

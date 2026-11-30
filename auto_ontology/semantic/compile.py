@@ -16,7 +16,6 @@ from auto_ontology.semantic.attribute_descriptions import describe_column_attrib
 from auto_ontology.semantic.bridge_tables import build_bridge_tables_sql_attributes
 from auto_ontology.semantic.cancellation import is_cancelled
 from auto_ontology.semantic.domain import DomainSummary, load_domain_summary
-from auto_ontology.semantic.embed import build_semantic_embedder
 from auto_ontology.semantic.semantic_fk import resolve_semantic_fks
 from auto_ontology.semantic.term_families import resolve_term_families
 from auto_ontology.semantic.unmatched_fks import attach_unmatched_fk_columns
@@ -26,6 +25,7 @@ from auto_ontology.semantic.pipeline import (
     compile_semantic_layer,
 )
 from auto_ontology.utils.llm_invoke import limit_inflight
+from auto_ontology.vectors import bound as bound_vectors
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +37,24 @@ logger = logging.getLogger(__name__)
 # limit their own concurrency.
 SEMANTIC_LLM_MAX_INFLIGHT = int(os.environ.get("SEMANTIC_LLM_MAX_INFLIGHT", "6"))
 _FALLBACK_TERM_LOG_LIMIT = 20
+
+
+class VectorsBehindError(RuntimeError):
+    """The database's vectors could not be brought up to date before key
+    inference, which searches them (plan D17): the database fails."""
+
+
+def _bring_vectors_up_to_date(database_name: str) -> None:
+    found = bound_vectors.refresh_database(database_name)
+    if found is None:
+        logger.info("No vectors bound: key inference searches none")
+        return
+    logger.info("Vectors of %s: %s", database_name, found)
+    if found.failed:
+        raise VectorsBehindError(
+            f"{found.failed} object(s) of {database_name} did not embed, so key "
+            "inference would search stale vectors"
+        )
 
 
 def _report_fallback_terms(database_name: str) -> None:
@@ -64,12 +82,14 @@ def run_semantic_compilation(
     domain_summary: DomainSummary | None = None,
     on_progress: Callable[[int, int], None] | None = None,
 ) -> int:
-    """Compile semantic taxonomy, embed all nodes into the VDB, then resolve FK edges.
+    """Compile semantic taxonomy, bring the database's vectors up to date, then
+    resolve FK edges.
 
     Returns the number of tables processed. Raises
     :class:`~auto_ontology.semantic.pipeline.TableCompilationError` when any
     table failed, after the later stages have run over the tables that did
-    compile. ``on_progress`` follows the table-by-table pass, as
+    compile, and :class:`VectorsBehindError` when the vectors could not be
+    brought up to date before key inference, which then does not run. ``on_progress`` follows the table-by-table pass, as
     :func:`~auto_ontology.semantic.pipeline.compile_semantic_layer` calls it.
     """
     with limit_inflight(SEMANTIC_LLM_MAX_INFLIGHT):
@@ -88,7 +108,6 @@ def _run_semantic_compilation(
     summary = domain_summary or load_domain_summary(database_name)
 
     started = time.monotonic()
-    embedder = build_semantic_embedder(database_name, reset=False)
 
     logger.info("=" * 60)
     logger.info(
@@ -106,7 +125,6 @@ def _run_semantic_compilation(
         count = compile_semantic_layer(
             database_name,
             domain_summary=summary,
-            embedder=embedder,
             on_progress=on_progress,
         )
     except TableCompilationError as exc:
@@ -141,8 +159,10 @@ def _run_semantic_compilation(
         logger.info("=" * 60)
         logger.info("Resolving term families…")
         logger.info("=" * 60)
-        family_count = resolve_term_families(database_name, embedder)
+        family_count = resolve_term_families(database_name)
         logger.info("Term families found: %d", family_count)
+
+        _bring_vectors_up_to_date(database_name)
 
         logger.info("=" * 60)
         logger.info("Resolving semantic FK edges…")
@@ -154,7 +174,7 @@ def _run_semantic_compilation(
         logger.info("Attaching unmatched FK columns…")
         logger.info("=" * 60)
         unmatched_count = attach_unmatched_fk_columns(
-            database_name, embedder, domain_summary=summary
+            database_name, domain_summary=summary
         )
         logger.info("Unmatched FK columns attached: %d", unmatched_count)
 

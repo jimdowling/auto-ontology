@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Per-database reset on the relate store: a database's catalog, its semantic
-layer, or both, and their embeddings.
+layer, or both, and their vectors.
 
 What a delete takes with it is :data:`auto_ontology.store.graph_schema.OWNED`,
 through :func:`~auto_ontology.store.cypher.delete_nodes`: a Database owns its
@@ -12,17 +12,15 @@ relationship of a deleted node goes with it. Nothing owns a Term, a
 ColumnAttribute, a SqlAttribute, a CustomAnalysis or a Sql: a catalog reset
 leaves them without their links, as the SQL cascade left their rows.
 
-**The graph and the vectors are deleted apart.** The vector store is outside
-the graph's transactions, and a job publishes the graph before it deletes
-vectors (plan D15): a vector whose node is gone is dead weight the next embed
-pass overwrites, a node whose vector is gone is a hit retrieval cannot
-explain. So each layer has a function for its nodes
+**The graph and the vectors are deleted apart.** The vectors are derived from
+the graph (plan D17): each layer has a function for its nodes
 (:func:`delete_semantic_graph`, :func:`delete_data_graph`,
-:func:`delete_all_graph`) and one for its vectors
+:func:`delete_all_graph`) and one that then reconciles its vectors with the
+graph bound, which deletes the vectors of the objects that are gone
 (:func:`delete_semantic_vectors`, :func:`delete_data_vectors`,
 :func:`delete_all_vectors`); :func:`delete_semantic_layer`,
-:func:`delete_data_layer` and :func:`delete_all_data` run both, nodes first,
-with no publish between.
+:func:`delete_data_layer` and :func:`delete_all_data` run both, nodes first.
+Without vectors bound the second deletes nothing.
 
 **Run outside** :func:`~auto_ontology.store.context.graph_transaction`. The
 deletes go in batches of :data:`~auto_ontology.store.cypher.BATCH` nodes, each
@@ -59,13 +57,8 @@ from auto_ontology.store.graph_schema import (
     TERM,
     TERM_FAMILY,
 )
-from auto_ontology.vdb import (
-    get_conversation_semantic_vdb,
-    get_conversation_vdb,
-    get_data_vdb,
-    get_one_hop_path_vdb,
-    get_semantic_vdb,
-)
+from auto_ontology.vectors import bound as bound_vectors
+from auto_ontology.vectors import render
 
 logger = logging.getLogger(__name__)
 
@@ -239,21 +232,34 @@ def delete_semantic_graph(database_name: str | None = None) -> int:
     return deleted
 
 
-def delete_semantic_vectors(database_name: str | None = None) -> int:
-    """Delete the semantic layer's embeddings of one database, or of all, and
-    return how many vector rows went. Call it after the graph delete has been
-    published (see the module)."""
-    semantic_vdb = get_semantic_vdb()
-    if database_name is None:
-        deleted = semantic_vdb.delete_all()
-    else:
-        deleted = len(semantic_vdb.delete_by_database(database_name))
+#: The kinds of vectors of each layer.
+SEMANTIC_KINDS = (
+    render.TERM,
+    render.COLUMN_ATTRIBUTE,
+    render.SQL_ATTRIBUTE,
+    render.CUSTOM_ANALYSIS,
+    render.PQL_ANALYSIS,
+)
+DATA_KINDS = (render.TABLE, render.COLUMN)
+
+
+def _reconcile(kinds: tuple[str, ...], layer: str, database_name: str | None) -> int:
+    found = bound_vectors.reconcile(kinds)
+    deleted = 0 if found is None else found.deleted
     logger.info(
-        "delete_semantic_layer: removed %d semantic vector rows for database %s",
+        "%s: removed %d vectors after the reset of database %s",
+        layer,
         deleted,
         database_name or "<all>",
     )
     return deleted
+
+
+def delete_semantic_vectors(database_name: str | None = None) -> int:
+    """Reconcile the semantic layer's vectors with the graph once its nodes
+    are deleted, of one database or of all, and return how many vectors went:
+    none without vectors bound."""
+    return _reconcile(SEMANTIC_KINDS, "delete_semantic_layer", database_name)
 
 
 def delete_semantic_layer(database_name: str | None = None) -> int:
@@ -262,10 +268,9 @@ def delete_semantic_layer(database_name: str | None = None) -> int:
     Custom analyses, SQL and predictive alike, are part of what goes: they are
     user-authored, so nothing recompiles them afterwards.
 
-    Returns the number of **vector rows** deleted, not nodes: the caller
-    reports it as "embeddings removed". The node count is logged. Runs
-    :func:`delete_semantic_graph` and then :func:`delete_semantic_vectors`
-    with no publish between; a job that publishes calls the two itself.
+    Returns the number of **vectors** deleted, not nodes: the caller reports
+    it as "embeddings removed". The node count is logged. Runs
+    :func:`delete_semantic_graph` and then :func:`delete_semantic_vectors`.
     """
     delete_semantic_graph(database_name)
     return delete_semantic_vectors(database_name)
@@ -347,32 +352,16 @@ def delete_data_graph(database_name: str | None = None) -> int:
 
 
 def delete_data_vectors(database_name: str | None = None) -> int:
-    """Delete the data tier's embeddings of one database, or of all, and
-    return how many vector rows went: the catalog's collection and the three
-    conversation ones. Call it after the graph delete has been published."""
-    deleted = 0
-    for vdb in (
-        get_data_vdb(),
-        get_conversation_vdb(),
-        get_conversation_semantic_vdb(),
-        get_one_hop_path_vdb(),
-    ):
-        if database_name is None:
-            deleted += vdb.delete_all()
-        else:
-            deleted += len(vdb.delete_by_database(database_name))
-    logger.info(
-        "delete_data_layer: removed %d data vector rows for database %s",
-        deleted,
-        database_name or "<all>",
-    )
-    return deleted
+    """Reconcile the catalog's vectors with the graph once its nodes are
+    deleted, of one database or of all, and return how many vectors went:
+    none without vectors bound."""
+    return _reconcile(DATA_KINDS, "delete_data_layer", database_name)
 
 
 def delete_data_layer(database_name: str | None = None) -> int:
-    """Delete a database's catalog and its embeddings, and return the number
-    of vector rows deleted. Runs :func:`delete_data_graph` and then
-    :func:`delete_data_vectors` with no publish between."""
+    """Delete a database's catalog and its vectors, and return the number of
+    vectors deleted. Runs :func:`delete_data_graph` and then
+    :func:`delete_data_vectors`."""
     delete_data_graph(database_name)
     return delete_data_vectors(database_name)
 
@@ -390,8 +379,8 @@ def delete_all_graph(database_name: str | None = None) -> None:
 
 
 def delete_all_vectors(database_name: str | None = None) -> ResetResult:
-    """Delete every embedding of a database, both layers, and say how many
-    went. Call it after :func:`delete_all_graph` has been published."""
+    """Reconcile both layers' vectors with the graph once a database's nodes
+    are deleted (:func:`delete_all_graph`), and say how many went."""
     result = ResetResult(
         database_name=database_name,
         semantic_rows=delete_semantic_vectors(database_name),
@@ -409,9 +398,8 @@ def delete_all_vectors(database_name: str | None = None) -> ResetResult:
 
 
 def delete_all_data(database_name: str | None = None) -> ResetResult:
-    """Delete every trace of a database, both layers and their embeddings:
-    :func:`delete_all_graph`, then :func:`delete_all_vectors`, with no
-    publish between.
+    """Delete every trace of a database, both layers and their vectors:
+    :func:`delete_all_graph`, then :func:`delete_all_vectors`.
 
     The semantic layer is user-authored, so nothing recompiles it; a reset
     that stopped after the semantic pass has still lost it.

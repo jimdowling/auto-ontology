@@ -13,15 +13,11 @@ from auto_ontology.dal import attributes as attributes_dal
 from auto_ontology.dal import sql_attributes as sql_attr_dal
 from auto_ontology.dal import terms as terms_dal
 from auto_ontology.dal.users import resolve_accessible_catalog_ids
-from auto_ontology.semantic.embed import build_semantic_embedder
 from auto_ontology.server import graph_binding
 from auto_ontology.server.datasources import service as datasources_service
-from auto_ontology.utils import (
-    get_embed_params,
-    sample_values_edit_error,
-    stringify_sample_values,
-)
-from auto_ontology.utils.embedding import embed_docs_into_vdb
+from auto_ontology.utils import sample_values_edit_error, stringify_sample_values
+from auto_ontology.vectors import bound as bound_vectors
+from auto_ontology.vectors import render
 
 logger = logging.getLogger(__name__)
 
@@ -100,16 +96,17 @@ def update_column_attribute(
     modified_by: str | None = None,
     touch: bool = False,
 ) -> dict[str, Any] | None:
-    """Update ColumnAttribute metadata and refresh related VDB rows once the
-    write is accepted (:func:`~auto_ontology.server.graph_binding.after_commit`).
+    """Update ColumnAttribute metadata and refresh the related vectors once
+    the write is accepted
+    (:func:`~auto_ontology.server.graph_binding.after_commit`).
 
     ``sample_values`` live on the owning Column. When provided, this updates
-    that Column (same path as catalog column edit), re-embeds the Column in
-    the data VDB, then re-embeds this ColumnAttribute in the semantic VDB.
+    that Column (same path as catalog column edit), which refreshes the
+    Column's vectors and those that read it, this attribute's among them.
 
     Neither the certification flag nor the description is embedding content —
     the attribute embeds its column's description — so an update touching only
-    those skips the VDB refresh entirely.
+    those refreshes nothing.
 
     Raises ``ValueError`` when the owning Column's declared SQL type does not
     accept hand-written samples.
@@ -147,10 +144,8 @@ def update_column_attribute(
             raise ValueError(
                 "ColumnAttribute has no owning Column; sample values cannot be updated"
             )
-        # Reuses catalog Column patch: writes Column.sample_values and
-        # refreshes the Column row in the data VDB. It also best-effort
-        # refreshes semantic ColumnAttribute rows; we still re-embed this
-        # attribute below so Term synonyms stay in the semantic text.
+        # The catalog Column patch: writes Column.sample_values and refreshes
+        # the vectors that read the column.
         datasources_service.update_node_properties(
             column_id,
             {"sample_values": sample_values},
@@ -159,71 +154,16 @@ def update_column_attribute(
     else:
         row["sample_values"] = stringify_sample_values(row.get("sample_values"))
 
-    attr = {
-        "id": row["id"],
-        "name": row["name"],
-        "column_description": row.get("column_description"),
-        "family_prefix": row.get("family_prefix"),
-        "term_name": row.get("term_name"),
-        "source_column": row.get("source_column"),
-        "sample_values": row.get("sample_values"),
-        "is_unique": row.get("is_unique"),
-        "table_id": row.get("table_id"),
-        "table_name": row.get("table_name"),
-        "schema_name": row.get("schema_name"),
-    }
-    # Pass Term synonyms only — omit Term name so we re-embed just this attr row.
-    term_ctx = {"synonyms": row.get("term_synonyms") or []}
-    database_name = row.get("database_name") or ""
+    attr_id = row["id"]
     graph_binding.after_commit(
-        lambda: _reembed_column_attribute(database_name, term_ctx, attr)
+        lambda: bound_vectors.refresh({render.COLUMN_ATTRIBUTE: [attr_id]})
     )
 
     return row
 
 
-def _reembed_column_attribute(
-    database_name: str, term_ctx: dict[str, Any], attr: dict[str, Any]
-) -> None:
-    embedder = build_semantic_embedder(database_name, reset=False)
-    if embedder is not None:
-        embedder.vdb.delete_by_id(attr["id"])
-        embedder.embed_term(term_ctx, [attr])
-
-
-def refresh_term_embeddings(term_id: str, *, refresh_dependent_attrs: bool) -> None:
-    """Best-effort semantic VDB refresh for one Term update."""
-    term, column_attrs = terms_dal.fetch_term_and_column_attributes_for_embedding(
-        term_id
-    )
-    if term is None:
-        return
-
-    embedder = build_semantic_embedder(term.get("database_name") or "", reset=False)
-    if embedder is None:
-        return
-
-    vdb = embedder.vdb
-    vdb.delete_by_id(term_id)
-    if refresh_dependent_attrs:
-        for attr in column_attrs:
-            attr_id = attr.get("id")
-            if attr_id:
-                vdb.delete_by_id(attr_id)
-
-    embedder.embed_term(term, column_attrs if refresh_dependent_attrs else [])
-
-    if refresh_dependent_attrs:
-        embed_params = get_embed_params()
-        sql_attrs = sql_attr_dal.fetch_sql_attributes_by_term_id(term_id)
-        for sql_attr in sql_attrs:
-            attr_id = sql_attr.get("id")
-            if not attr_id:
-                continue
-            vdb.delete_by_id(attr_id)
-            embed_docs_into_vdb(
-                sql_attr_dal.fetch_sql_attribute_docs(attr_id),
-                embed_params,
-                vdb,
-                term.get("database_name"),
-            )
+def refresh_term_vectors(term_id: str, *, refresh_dependent_attrs: bool) -> None:
+    """Refresh the Term's vector, and with ``refresh_dependent_attrs`` those
+    of its ColumnAttributes and SqlAttributes, whose text names it
+    (:func:`auto_ontology.vectors.bound.refresh`)."""
+    bound_vectors.refresh({render.TERM: [term_id]}, dependents=refresh_dependent_attrs)

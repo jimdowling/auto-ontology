@@ -32,7 +32,6 @@ from auto_ontology.semantic.deterministic import (
     fill_missing_column_descriptions,
 )
 from auto_ontology.semantic.domain import DomainSummary
-from auto_ontology.semantic.embed import SemanticEmbedder
 from auto_ontology.semantic.models import ColumnAttributeSpec
 from auto_ontology.semantic.term_extractor import (
     apply_display_names_to_specs,
@@ -44,14 +43,14 @@ from auto_ontology.semantic.visit_enter import (
     terms_with_assignments,
 )
 from auto_ontology.utils.sample_values import parse_sample_values
-from auto_ontology.vdb.records import write_embedded_rows
+from auto_ontology.vectors import bound as bound_vectors
+from auto_ontology.vectors import render
 
 logger = logging.getLogger(__name__)
 
 
 def attach_unmatched_fk_columns(
     database_name: str,
-    embedder: SemanticEmbedder | None = None,
     *,
     domain_summary: DomainSummary | None = None,
 ) -> int:
@@ -60,7 +59,8 @@ def attach_unmatched_fk_columns(
     The term step assigns every column it is given, so once all tables went
     through ``process_table`` a column with no ColumnAttribute is a suspected
     FK that resolution did not link. Returns the number of ColumnAttributes
-    written.
+    written. The vectors of a table's Terms and attributes are refreshed once
+    it has new ones.
     """
     by_table: dict[str, set[str]] = defaultdict(set)
     for row in find_unlinked_fk_columns(database_name):
@@ -76,7 +76,7 @@ def attach_unmatched_fk_columns(
             break
         try:
             written += _attach_table(
-                table_id, column_names, embedder, domain_summary=domain_summary
+                table_id, column_names, domain_summary=domain_summary
             )
         except Exception:
             logger.exception(
@@ -88,7 +88,6 @@ def attach_unmatched_fk_columns(
 def _attach_table(
     table_id: str,
     column_names: set[str],
-    embedder: SemanticEmbedder | None,
     *,
     domain_summary: DomainSummary | None,
 ) -> int:
@@ -112,8 +111,8 @@ def _attach_table(
             written = _attach_to_term(table, terms, specs)
         else:
             written = _attach_to_new_term(table, ctx, specs, domain_summary)
-        if written and embedder is not None:
-            _embed_table_terms(table, embedder)
+        if written:
+            _refresh_table_terms(table)
     return written
 
 
@@ -179,36 +178,16 @@ def _attach_to_new_term(
     return len(attr_names)
 
 
-def _embed_table_terms(table: dict[str, Any], embedder: SemanticEmbedder) -> None:
+def _refresh_table_terms(table: dict[str, Any]) -> None:
     try:
         terms, attrs = fetch_terms_and_attributes_for_table(table["id"])
-        attrs_by_term: dict[str, list[dict[str, Any]]] = defaultdict(list)
-        for attr in attrs:
-            if attr.get("term_name"):
-                attrs_by_term[attr["term_name"]].append(attr)
-        rows = [
-            row
-            for term in terms
-            for row in embedder.embed_term_rows(
-                term, attrs_by_term.get(term["name"], [])
-            )
-        ]
-        # The VDB appends and has no transaction, so replacements are embedded
-        # first and only a node that has one loses its old row.
-        replaced = {row["metadata"]["id"] for row in rows if row["metadata"].get("id")}
-        missing = sorted(
-            node["id"] for node in (*terms, *attrs) if node["id"] not in replaced
+        bound_vectors.refresh(
+            {
+                render.TERM: [term["id"] for term in terms],
+                render.COLUMN_ATTRIBUTE: [attr["id"] for attr in attrs],
+            }
         )
-        if missing:
-            logger.warning(
-                "[%s] no new embedding for %s; keeping their old vectors",
-                table["name"],
-                missing,
-            )
-        for node in (*terms, *attrs):
-            if node["id"] in replaced:
-                embedder.vdb.delete_by_id(node["id"])
-        if rows:
-            write_embedded_rows(embedder.vdb, rows)
     except Exception:
-        logger.warning("[%s] re-embedding after attaching failed", table["name"])
+        logger.warning(
+            "[%s] re-embedding after attaching failed", table["name"], exc_info=True
+        )

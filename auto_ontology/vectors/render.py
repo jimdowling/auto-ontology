@@ -26,10 +26,8 @@ a search. Where an object has several links of a kind, the choice is fixed:
                    database of its semantic-layer query
   PqlAnalysis      no database: retrieved for PQL generation, unscoped
 
-The text templates are today's builders' (``semantic.embed._build_rows``,
-``utils.embedding_rows``, ``dal.sql_attributes``,
-``dal.custom_analyses``, ``dal.pql_analyses``). A change of a
-kind's text or metadata bumps its renderer's version, which changes every
+The text templates are those of the builders the renderers replaced. A change
+of a kind's text or metadata bumps its renderer's version, which changes every
 fingerprint of the kind, so the next reconciliation embeds them again.
 """
 
@@ -42,7 +40,6 @@ from typing import Any
 
 from auto_ontology.dal.schema import ANALYSIS_STATE_CERTIFIED
 from auto_ontology.dal.custom_analyses import _semantic_query_text
-from auto_ontology.semantic.embed import SAMPLE_VALUES_MARKER
 from auto_ontology.store import cypher, graph_schema
 from auto_ontology.utils.embedding_rows import (
     build_column_text,
@@ -79,10 +76,13 @@ KINDS = (
     PQL_ANALYSIS,
 )
 
+#: Opens the sample values in a ColumnAttribute's text.
+SAMPLE_VALUES_MARKER = "Sample values:"
+
 # Longest sample value kept in an attribute's text: an ordinary column's, and
 # a JSON column's, whose samples are ``key [e.g. 'value']`` strings.
 _MAX_SAMPLE_LEN = 30
-_MAX_JSON_SAMPLE_LEN = 60
+MAX_JSON_SAMPLE_LEN = 60
 
 _decode_query = graph_schema.node(CUSTOM_ANALYSIS).property("structured_query").decode
 
@@ -170,7 +170,7 @@ def _row(text: str, path: str, fields: Row) -> Row:
 
 def _format_sample_values(raw: Any, data_type: str | None) -> str:
     max_len = (
-        _MAX_JSON_SAMPLE_LEN if "json" in (data_type or "").lower() else _MAX_SAMPLE_LEN
+        MAX_JSON_SAMPLE_LEN if "json" in (data_type or "").lower() else _MAX_SAMPLE_LEN
     )
     values = stringify_sample_values(raw, max_len=max_len)
     if not values:
@@ -686,6 +686,142 @@ def documents(
             )
             if made is not None:
                 found.append(made)
+    return found
+
+
+def _ids(
+    present: frozenset[str], kinds: Iterable[str], statement: str, **parameters: Any
+) -> set[str]:
+    return {row["id"] for row in _read(present, kinds, statement, **parameters)}
+
+
+def database_ids(database_name: str) -> dict[str, set[str]]:
+    """The objects of each kind whose document belongs to ``database_name``
+    in the bound graph: its Tables and Columns, the Terms its tables
+    represent, the ColumnAttributes of its columns, and the SqlAttributes and
+    CustomAnalyses whose statements read its tables or, for a SqlAttribute,
+    whose Term it is. A PqlAnalysis has no database."""
+    tables = (
+        "MATCH (d:Database) WHERE d.name = $name\n"
+        "MATCH (d)-[:CONTAINS]->(s:Schema)\n"
+        "MATCH (s)-[:CONTAINS]->(x:Table)\n"
+    )
+    columns = f"{tables}MATCH (x)-[:CONTAINS]->(c:Column)\n"
+    present = _present()
+    found = {
+        TABLE: _ids(
+            present, ["CONTAINS"], f"{tables}RETURN x.id AS id", name=database_name
+        ),
+        COLUMN: _ids(
+            present, ["CONTAINS"], f"{columns}RETURN c.id AS id", name=database_name
+        ),
+        TERM: _ids(
+            present,
+            [REPRESENTS],
+            f"{tables}MATCH (x)-[:REPRESENTS]->(t:Term)\nRETURN DISTINCT t.id AS id",
+            name=database_name,
+        ),
+        COLUMN_ATTRIBUTE: _ids(
+            present,
+            [HAS_ATTRIBUTE],
+            f"{columns}MATCH (c)-[:HAS_ATTRIBUTE]->(a:ColumnAttribute)\n"
+            "RETURN DISTINCT a.id AS id",
+            name=database_name,
+        ),
+    }
+    reading = f"{tables}MATCH (sql:Sql)-[:{SQL_READS}]->(x)\n"
+    found[SQL_ATTRIBUTE] = _ids(
+        present,
+        [SQL_READS, HAS_SQL],
+        f"{reading}MATCH (q:SqlAttribute)-[:HAS_SQL]->(sql)\nRETURN DISTINCT q.id AS id",
+        name=database_name,
+    ) | _ids(
+        present,
+        [REPRESENTS, PROPERTY_OF],
+        f"{tables}MATCH (x)-[:REPRESENTS]->(t:Term)\n"
+        "MATCH (q:SqlAttribute)-[:PROPERTY_OF]->(t)\nRETURN DISTINCT q.id AS id",
+        name=database_name,
+    )
+    found[CUSTOM_ANALYSIS] = _ids(
+        present,
+        [SQL_READS, HAS_SQL],
+        f"{reading}MATCH (ca:CustomAnalysis)-[:HAS_SQL]->(sql)\n"
+        "RETURN DISTINCT ca.id AS id",
+        name=database_name,
+    )
+    return found
+
+
+def dependents(ids: Mapping[str, Collection[str]]) -> dict[str, set[str]]:
+    """``ids`` with the objects whose documents read what an edit of them
+    changes, in the bound graph: a Term's ColumnAttributes and SqlAttributes
+    (its name and synonyms), a Column's Table and ColumnAttributes (its
+    description and samples), and a ColumnAttribute's Columns and their
+    Tables (its description stands in for a column's that has none). One
+    step from the objects listed, never two."""
+    listed = {kind: sorted(set(found)) for kind, found in ids.items() if found}
+    found = {kind: set(ids) for kind, ids in listed.items()}
+    present = _present()
+
+    def add(kind: str, more: set[str]) -> None:
+        if more:
+            found.setdefault(kind, set()).update(more)
+
+    if terms := listed.get(TERM):
+        owned = "MATCH (t:Term) WHERE t.id IN $ids\n"
+        add(
+            COLUMN_ATTRIBUTE,
+            _ids(
+                present,
+                [PROPERTY_OF],
+                f"{owned}MATCH (a:ColumnAttribute)-[:PROPERTY_OF]->(t)\nRETURN a.id AS id",
+                ids=terms,
+            ),
+        )
+        add(
+            SQL_ATTRIBUTE,
+            _ids(
+                present,
+                [PROPERTY_OF],
+                f"{owned}MATCH (q:SqlAttribute)-[:PROPERTY_OF]->(t)\nRETURN q.id AS id",
+                ids=terms,
+            ),
+        )
+
+    def tables_of(columns: list[str]) -> set[str]:
+        return _ids(
+            present,
+            ["CONTAINS"],
+            "MATCH (c:Column) WHERE c.id IN $ids\n"
+            "MATCH (x:Table)-[:CONTAINS]->(c)\nRETURN x.id AS id",
+            ids=columns,
+        )
+
+    if attributes := listed.get(COLUMN_ATTRIBUTE):
+        reading: set[str] = set()
+        for kind in (HAS_ATTRIBUTE, SEMANTIC_FK):
+            reading |= _ids(
+                present,
+                [kind],
+                "MATCH (a:ColumnAttribute) WHERE a.id IN $ids\n"
+                f"MATCH (c:Column)-[:{kind}]->(a)\nRETURN c.id AS id",
+                ids=attributes,
+            )
+        add(COLUMN, reading)
+        add(TABLE, tables_of(sorted(reading)))
+    if columns := listed.get(COLUMN):
+        owned = "MATCH (c:Column) WHERE c.id IN $ids\n"
+        add(TABLE, tables_of(columns))
+        add(
+            COLUMN_ATTRIBUTE,
+            _ids(
+                present,
+                [HAS_ATTRIBUTE],
+                f"{owned}MATCH (c)-[:HAS_ATTRIBUTE]->(a:ColumnAttribute)\n"
+                "RETURN a.id AS id",
+                ids=columns,
+            ),
+        )
     return found
 
 

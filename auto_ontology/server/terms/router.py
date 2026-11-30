@@ -261,9 +261,7 @@ def update_term(request: Request, term_id: str, body: TermUpdate) -> dict:
 
 def _refresh_vectors(term_id: str, name_changed: bool) -> None:
     try:
-        term_service.refresh_term_embeddings(
-            term_id, refresh_dependent_attrs=name_changed
-        )
+        term_service.refresh_term_vectors(term_id, refresh_dependent_attrs=name_changed)
     except Exception:
         logger.warning(
             "Failed to refresh Term embeddings for %r", term_id, exc_info=True

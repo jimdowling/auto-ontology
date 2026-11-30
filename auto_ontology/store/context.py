@@ -27,7 +27,8 @@ for a block:
 A binding that writes also says who writes (:func:`origin`): the provenance
 every write stamps (:mod:`auto_ontology.store.provenance`). What has to wait
 until a write is accepted, an embedding or a job start, is handed to
-:func:`after_commit`.
+:func:`after_commit`. A binding may carry the vectors that go with its graph
+(:func:`vectors`, :mod:`auto_ontology.vectors.bound`), which travel with it.
 
 ``reading`` and ``writing`` enter the service's block and bind it.
 :func:`bound_reading` and :func:`bound_write` only bind, for a caller that
@@ -41,6 +42,7 @@ caller's :func:`~auto_ontology.store.provenance.source` block.
 
 from __future__ import annotations
 
+import copy
 import logging
 import threading
 from collections.abc import Callable, Iterator
@@ -138,15 +140,17 @@ def refusals() -> Refusals:
 
 class Effects:
     """What a writing request deferred with :func:`after_commit`, to run
-    once its write has been accepted (:func:`bound_write`).
+    once its write has been accepted (:func:`bound_write`), with the
+    request's vectors bound.
 
     Safe to add to from several threads: work carried from the request
     defers into the request's effects.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, vectors: Any = None) -> None:
         self._lock = threading.Lock()
         self._pending: list[Effect] = []
+        self._vectors = vectors
 
     def add(self, effect: Effect) -> None:
         with self._lock:
@@ -166,7 +170,7 @@ class Effects:
             pending, self._pending = self._pending, []
         if not pending:
             return
-        with reading(service):
+        with reading(service, vectors=self._vectors):
             for effect in pending:
                 try:
                     effect()
@@ -175,6 +179,8 @@ class Effects:
 
 
 class _Binding(Graph, Protocol):
+    vectors: Any
+
     def transaction(self) -> AbstractContextManager[None]: ...
 
     def origin(self) -> Origin: ...
@@ -185,9 +191,10 @@ class _Binding(Graph, Protocol):
 
 
 class _ReadingRequest:
-    def __init__(self, view: Reading | Snapshot) -> None:
+    def __init__(self, view: Reading | Snapshot, vectors: Any) -> None:
         self.read = view.read
         self.head = view.head
+        self.vectors = vectors
 
     def write(self, query: str, parameters: dict[str, Any] | None = None) -> NoReturn:
         raise self._read_only()
@@ -215,11 +222,14 @@ class _ReadingRequest:
 
 
 class _WritingRequest:
-    def __init__(self, write: Write, by: str | None, effects: Effects) -> None:
+    def __init__(
+        self, write: Write, by: str | None, effects: Effects, vectors: Any
+    ) -> None:
         self.read = write.read
         self.write = write.write
         self.after_commit = effects.add
         self.confirm_writer = write.lease.confirm
+        self.vectors = vectors
         self._origin = Origin(
             Source.PERSON, by or write.operation_id, write.operation_id
         )
@@ -233,10 +243,11 @@ class _WritingRequest:
 
 
 class _Job:
-    def __init__(self, writer: Writer, kind: str) -> None:
+    def __init__(self, writer: Writer, kind: str, vectors: Any) -> None:
         self.read = writer.execute
         self.write = writer.execute
         self.transaction = writer.transaction
+        self.vectors = vectors
         self._writer = writer
         self._src = provenance.job_source(kind)
 
@@ -284,6 +295,16 @@ def bound_head() -> Head | None:
     binding. Never raises."""
     binding = _bound.get()
     return binding.head if isinstance(binding, _ReadingRequest) else None
+
+
+def vectors() -> Any:
+    """The vectors bound with the graph of the calling context
+    (:mod:`auto_ontology.vectors.bound`), or ``None`` when its binding has
+    none: a test, or a process that keeps no vectors.
+
+    Raises :class:`GraphNotBoundError` when no graph is bound.
+    """
+    return _require().vectors
 
 
 def graph() -> Graph:
@@ -381,24 +402,39 @@ def carry(work: Callable[P, T]) -> Callable[P, T]:
 
 
 @contextmanager
-def reading(service: GraphService) -> Iterator[Reading]:
-    """Bind one accepted generation of ``service`` for the block: an app
-    request that reads (:meth:`GraphService.reading
+def with_vectors(vectors: Any) -> Iterator[None]:
+    """Bind the calling context's graph again for the block, carrying
+    ``vectors``: a test that gives its graph a vectors store. Raises
+    :class:`GraphNotBoundError` without a graph binding."""
+    binding = copy.copy(_require())
+    binding.vectors = vectors
+    with _bind(binding):
+        yield
+
+
+@contextmanager
+def reading(service: GraphService, *, vectors: Any = None) -> Iterator[Reading]:
+    """Bind one accepted generation of ``service``, and ``vectors``, for the
+    block: an app request that reads (:meth:`GraphService.reading
     <auto_ontology.store.serving.GraphService.reading>`)."""
-    with service.reading() as view, bound_reading(view):
+    with service.reading() as view, bound_reading(view, vectors=vectors):
         yield view
 
 
 @contextmanager
-def bound_reading(view: Reading | Snapshot) -> Iterator[Reading | Snapshot]:
+def bound_reading(
+    view: Reading | Snapshot, *, vectors: Any = None
+) -> Iterator[Reading | Snapshot]:
     """Bind ``view`` for the block, as :func:`reading` does, without pinning
     anything: the caller pinned it and unpins it after the block."""
-    with _bind(_ReadingRequest(view)):
+    with _bind(_ReadingRequest(view, vectors)):
         yield view
 
 
 @contextmanager
-def reading_snapshot(path: Path, *, readers: int = 1) -> Iterator[Snapshot]:
+def reading_snapshot(
+    path: Path, *, readers: int = 1, vectors: Any = None
+) -> Iterator[Snapshot]:
     """Open the closed store at ``path`` read-only and bind it for the block,
     as :func:`reading` does: a process that reads one accepted generation by
     itself, a chat worker, for its whole life.
@@ -410,7 +446,10 @@ def reading_snapshot(path: Path, *, readers: int = 1) -> Iterator[Snapshot]:
     overlap; it closes them when it ends. Raises what ``relate.connect``
     raises, leaving nothing open.
     """
-    with Snapshot(path, readers, "snapshot") as snapshot, bound_reading(snapshot):
+    with (
+        Snapshot(path, readers, "snapshot") as snapshot,
+        bound_reading(snapshot, vectors=vectors),
+    ):
         yield snapshot
 
 
@@ -421,8 +460,10 @@ def writing(
     *,
     by: str | None = None,
     deadline_seconds: float = WRITE_DEADLINE_SECONDS,
+    vectors: Any = None,
 ) -> Iterator[Write]:
-    """Bind a write of ``service`` for the block: an app request that writes.
+    """Bind a write of ``service``, and ``vectors``, for the block: an app
+    request that writes.
 
     What the block writes is stamped as a person's, by ``by``, the member's
     user name, or by the operation when no user is given, and with the
@@ -436,13 +477,15 @@ def writing(
     before this returns (:meth:`Effects.run`).
     """
     with service.writing(operation_id, deadline_seconds=deadline_seconds) as write:
-        with bound_write(write, by=by) as effects:
+        with bound_write(write, by=by, vectors=vectors) as effects:
             yield write
     effects.run(service)
 
 
 @contextmanager
-def bound_write(write: Write, *, by: str | None = None) -> Iterator[Effects]:
+def bound_write(
+    write: Write, *, by: str | None = None, vectors: Any = None
+) -> Iterator[Effects]:
     """Bind ``write`` for the block, as :func:`writing` does, without
     entering or ending it: the caller entered it with
     :meth:`GraphService.writing
@@ -453,15 +496,15 @@ def bound_write(write: Write, *, by: str | None = None) -> Iterator[Effects]:
     runs it with :meth:`Effects.run` once the write is accepted, and drops it
     when the write fails.
     """
-    effects = Effects()
-    with _bind(_WritingRequest(write, by, effects)):
+    effects = Effects(vectors)
+    with _bind(_WritingRequest(write, by, effects, vectors)):
         yield effects
 
 
 @contextmanager
-def job(writer: Writer, kind: str) -> Iterator[Writer]:
-    """Bind the candidate of ``writer`` for the block: a job of ``kind``, or
-    a test.
+def job(writer: Writer, kind: str, *, vectors: Any = None) -> Iterator[Writer]:
+    """Bind the candidate of ``writer``, and ``vectors``, for the block: a
+    job of ``kind``, or a test.
 
     What the block writes is stamped with the kind's source
     (:data:`~auto_ontology.store.provenance.JOB_SOURCES`), by the lease's
@@ -474,5 +517,5 @@ def job(writer: Writer, kind: str) -> Iterator[Writer]:
     calls, outside any transaction block. Raises ``ValueError`` for a kind
     that has no source.
     """
-    with _bind(_Job(writer, kind)):
+    with _bind(_Job(writer, kind, vectors)):
         yield writer

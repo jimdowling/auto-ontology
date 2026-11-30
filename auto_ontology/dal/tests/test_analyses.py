@@ -16,12 +16,11 @@ Built and read through the public surface
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from typing import Any
-from unittest import mock
 
 import pytest
 
+from auto_ontology.vectors import render
 from auto_ontology.catalog.store.queries import get_sql_by_full_query
 from auto_ontology.dal import connections as conn
 from auto_ontology.dal import custom_analyses as ca
@@ -78,31 +77,23 @@ def world(ontology: Ontology) -> World:
     return World(ontology)
 
 
-def _embedded(
-    embed: Callable[..., None], analysis_id: str, fields: tuple[str, ...]
+def _rendered(
+    kind: str, analysis_id: str, fields: tuple[str, ...]
 ) -> list[dict[str, Any]]:
-    """The documents *embed* hands the embedder for *analysis_id*: each row's
-    text and the *fields* of its metadata."""
-    rows: list[dict[str, Any]] = []
-
-    def record(batch: list[dict[str, Any]], *_: object, **__: object) -> int:
-        rows.extend(batch)
-        return len(batch)
-
-    with mock.patch("auto_ontology.utils.embedding.embed_rows_into_vdb", record):
-        embed(None, None, analysis_id)
+    """The documents the renderer of *kind* makes of *analysis_id*: each
+    row's text and the *fields* of its metadata."""
     return [
         {"text": row["text"], **{name: row["metadata"][name] for name in fields}}
-        for row in rows
+        for row in render.rows(kind, [analysis_id])
     ]
 
 
 def _analysis_docs(analysis_id: str) -> list[dict[str, Any]]:
-    return _embedded(ca.embed_custom_analyses, analysis_id, ("name", "label", "id"))
+    return _rendered(render.CUSTOM_ANALYSIS, analysis_id, ("name", "label", "id"))
 
 
 def _pql_docs(analysis_id: str) -> list[dict[str, Any]]:
-    return _embedded(pa.embed_pql_analyses, analysis_id, ("name", "id"))
+    return _rendered(render.PQL_ANALYSIS, analysis_id, ("name", "id"))
 
 
 def _mine(rows, world):

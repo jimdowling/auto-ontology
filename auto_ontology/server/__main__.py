@@ -94,9 +94,9 @@ async def lifespan(_app: FastAPI):
     # app with no database at all, and the lifespan runs only when it is served.
     _prepare_store_on_hopsworks()
     graph_lifecycle.start(_app)
-    # The workers read the generations this service serves; the pool is shut
-    # down before the service stops.
-    start_pool(_app.state.graph)
+    # The workers read the generations this service serves, and search the
+    # app's vectors; the pool is shut down before the service stops.
+    start_pool(_app.state.graph, _app.state.vectors_server.address)
     try:
         yield
     finally:

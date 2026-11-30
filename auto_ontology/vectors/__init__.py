@@ -14,8 +14,15 @@
              for, and the exact filtered search
   reconcile  render, compare fingerprints, embed what changed, delete what is
              gone
+  bound      the vectors of the calling context, bound with its graph, and
+             what a writer calls once it wrote: refresh, reconcile
+  serving    the app's vectors: a candidate refreshed by its edits,
+             published on a debounce, following what the jobs publish
+  remote     a chat worker's searches of the app's vectors, over a local
+             socket
 
 The adapter behind the vector seam is :mod:`auto_ontology.vdb.relate`. The
 store's lineage is a second lineage of :mod:`auto_ontology.store`, named by
-:func:`auto_ontology.hopsworks.ontology_store.vectors_lineage`.
+:func:`auto_ontology.hopsworks.ontology_store.vectors_lineage`; a job writes
+it beside the graph's (:mod:`auto_ontology.jobs.runtime`).
 """

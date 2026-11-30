@@ -81,14 +81,6 @@ def _reads(
             lambda: terms.fetch_terms_and_attributes_for_table(table),
         ),
         (
-            "fetch_term_and_column_attributes_for_embedding",
-            lambda: terms.fetch_term_and_column_attributes_for_embedding(term),
-        ),
-        (
-            "fetch_column_attribute_embedding_contexts_by_column_id",
-            lambda: terms.fetch_column_attribute_embedding_contexts_by_column_id(owner),
-        ),
-        (
             "fetch_column_attribute_counts (300)",
             lambda: terms.fetch_column_attribute_counts(),
         ),
@@ -220,8 +212,6 @@ THRESHOLDS_MS: dict[str, float] = {
     "fetch_table_schema_map(db)": 12,
     "fetch_terms_with_sqls": 17,
     "fetch_terms_and_attributes_for_table": 6.0,
-    "fetch_term_and_column_attributes_for_embedding": 5.0,
-    "fetch_column_attribute_embedding_contexts_by_column_id": 5.0,
     "fetch_column_attribute_counts (300)": 12,
     "fetch_column_attributes_by_term_id": 6.3,
     "fetch_semantic_coverage(23, 10)": 5.4,

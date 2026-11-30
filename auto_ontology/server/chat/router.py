@@ -160,6 +160,13 @@ _SEMANTIC_MISSING_MSG = (
     "Enable semantic compilation to build it."
 )
 
+# Returned as the 409 detail while the vectors are being built: before the
+# first job built them, or after a change of model, dimension or prefix.
+_VECTORS_MISSING_MSG = (
+    "The ontology's vectors are being built, so I can't answer questions yet. "
+    "Try again once the compile or embed job has run."
+)
+
 # How often the watchdog polls the ASGI disconnect signal. Small enough that
 # a navigate-away → come-back-and-ask flow always finds the slot free.
 _DISCONNECT_POLL_S = 0.1
@@ -604,8 +611,9 @@ async def chat_completions(
     and end time). It is stored with the turn, so the conversation's history
     returns it too.
 
-    Requires a compiled semantic layer; without one the request is rejected with
-    409 rather than run against a bare schema. ``conversation_id`` persists the
+    Requires a compiled semantic layer and vectors built for it; without
+    either the request is rejected with 409 rather than run against a bare
+    schema. ``conversation_id`` persists the
     turn and claims that conversation's single run slot — a second concurrent
     request for the same conversation gets 409 too. Omitting ``conversation_id``
     runs the question statelessly: no history, no persisted turn, and no chart
@@ -617,6 +625,9 @@ async def chat_completions(
     # run happens. The chat page gates on the status API; this is the backstop.
     if not await asyncio.to_thread(semantic_layer_calculated):
         raise HTTPException(status_code=409, detail=_SEMANTIC_MISSING_MSG)
+    vectors = getattr(http_request.app.state, "vectors", None)
+    if vectors is not None and not await asyncio.to_thread(vectors.ready):
+        raise HTTPException(status_code=409, detail=_VECTORS_MISSING_MSG)
 
     target_db = await asyncio.to_thread(_resolve_chat_target_db, request.target_db)
 

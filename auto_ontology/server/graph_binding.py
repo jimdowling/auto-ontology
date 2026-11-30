@@ -19,6 +19,9 @@ with what :func:`bind_graph` gives it:
           :func:`reading`, around the part of its work that needs the graph
   none    nothing: the route touches RonDB only, or no store
 
+Each binding carries the app's vectors (``app.state.vectors``), searched by
+the request and refreshed by its writes' effects.
+
 All of it only in an app that has a graph service (:func:`install`).
 Otherwise :func:`bind_graph`, :func:`writing` and :func:`reading` bind
 nothing, so a test that binds its own graph keeps its binding.
@@ -91,6 +94,8 @@ class _Writes:
     lease_name: str | None
     holder: str | None
     lock: anyio.Lock = field(default_factory=anyio.Lock)
+    #: The vectors bound with each of its bindings.
+    vectors: Any = None
 
 
 def install(
@@ -99,15 +104,17 @@ def install(
     *,
     lease_name: str | None = None,
     holder: str | None = None,
+    vectors: Any = None,
 ) -> None:
-    """Serve ``app``'s requests from ``service``: ``app.state.graph``.
+    """Serve ``app``'s requests from ``service``: ``app.state.graph``, with
+    ``vectors`` bound beside it.
 
     ``lease_name`` and ``holder`` are the lease the service writes under and
     its holder name; without them a write waits for a job's lease until the
     write deadline instead of being refused at once.
     """
     app.state.graph = service
-    app.state.graph_writes = _Writes(service, lease_name, holder)
+    app.state.graph_writes = _Writes(service, lease_name, holder, vectors=vectors)
 
 
 def _service(request: Request) -> GraphService | None:
@@ -120,6 +127,11 @@ def _writes(request: Request, service: GraphService) -> _Writes:
         writes = _Writes(service, None, None)
         request.app.state.graph_writes = writes
     return writes
+
+
+def _vectors(request: Request) -> Any:
+    writes = getattr(request.app.state, "graph_writes", None)
+    return None if writes is None else writes.vectors
 
 
 def _username(request: Request) -> str | None:
@@ -236,7 +248,7 @@ async def _gate(request: Request, service: GraphService) -> None:
     subject = subject_of(request.path_params, body)
     if subject is None:
         raise HTTPException(status_code=422, detail="The request names no object")
-    async with _reading(service):
+    async with _reading(service, _vectors(request)):
         await anyio.to_thread.run_sync(enforce_edit_of, request, *subject)
 
 
@@ -262,7 +274,7 @@ async def bind_graph(request: Request) -> AsyncIterator[None]:
     service = _service(request)
     kind = None if service is None else _kind(request)
     if kind == READ:
-        async with _reading(service):
+        async with _reading(service, _vectors(request)):
             yield
     elif kind == WRITE:
         async with _writing(request, service):
@@ -287,13 +299,13 @@ class _AsyncBlock:
         await self._leave(error)
 
 
-def _reading(service: GraphService) -> _AsyncBlock:
+def _reading(service: GraphService, vectors: Any) -> _AsyncBlock:
     pin = ExitStack()
     bound = ExitStack()
 
     async def enter() -> None:
         view = pin.enter_context(service.reading())
-        bound.enter_context(context.bound_reading(view))
+        bound.enter_context(context.bound_reading(view, vectors=vectors))
 
     async def leave(error: BaseException | None) -> None:
         bound.close()
@@ -346,7 +358,11 @@ def _writing(request: Request, service: GraphService) -> _AsyncBlock:
             locked = False
             raise
         effects.append(
-            bound.enter_context(context.bound_write(entered, by=_username(request)))
+            bound.enter_context(
+                context.bound_write(
+                    entered, by=_username(request), vectors=writes.vectors
+                )
+            )
         )
 
     async def leave(error: BaseException | None) -> None:
@@ -388,8 +404,11 @@ def writing(request: Request) -> Iterator[None]:
     if service is None:
         yield
         return
-    _refuse_if_held(_writes(request, service))
-    with context.writing(service, new_id(), by=_username(request)):
+    writes = _writes(request, service)
+    _refuse_if_held(writes)
+    with context.writing(
+        service, new_id(), by=_username(request), vectors=writes.vectors
+    ):
         yield
 
 
@@ -417,7 +436,9 @@ def reading(request: Request) -> AbstractContextManager[Any]:
     """Pin the accepted generation for the block, for a ``manual`` route.
     In an app without a graph service, binds nothing."""
     service = _service(request)
-    return nullcontext() if service is None else context.reading(service)
+    if service is None:
+        return nullcontext()
+    return context.reading(service, vectors=_vectors(request))
 
 
 def after_commit(effect: Callable[[], object]) -> None:

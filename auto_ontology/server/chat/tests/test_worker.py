@@ -512,7 +512,9 @@ def test_acquire_cold_start_fails_fast_when_the_worker_dies(
     monkeypatch.setattr(
         worker_module,
         "PrewarmedWorker",
-        lambda _service=None: _fake_worker(_FakeProc(alive=False, exitcode=1)),
+        lambda _service=None, _vectors=None: _fake_worker(
+            _FakeProc(alive=False, exitcode=1)
+        ),
     )
     pool = worker_module.WarmPool()
 
@@ -527,7 +529,9 @@ def test_standby_that_fails_to_start_is_not_kept(monkeypatch: MonkeyPatch) -> No
     monkeypatch.setattr(
         worker_module,
         "PrewarmedWorker",
-        lambda _service=None: _fake_worker(_FakeProc(alive=False, exitcode=1)),
+        lambda _service=None, _vectors=None: _fake_worker(
+            _FakeProc(alive=False, exitcode=1)
+        ),
     )
     pool = worker_module.WarmPool()
 

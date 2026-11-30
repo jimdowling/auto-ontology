@@ -9,10 +9,10 @@ the YAML is read from the project path given with ``--file``, applied, and
 embedded. ``--merge`` keeps existing definitions the file does not mention,
 instead of replacing them.
 
-The import is all or nothing through the job's candidate (plan D30): it is
-applied statement by statement, stamped as imported from the file, published
-once, and embedded after the publication; an import that fails publishes
-nothing.
+The import is all or nothing through the job's candidates (plan D30): it is
+applied statement by statement, stamped as imported from the file, its
+vectors are reconciled with the candidate, and both are published once; an
+import that fails publishes nothing.
 """
 
 from __future__ import annotations
@@ -20,12 +20,9 @@ from __future__ import annotations
 import argparse
 import logging
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from auto_ontology.jobs.runtime import pipeline
-
-if TYPE_CHECKING:
-    from auto_ontology.server.model_interchange.embed import ImportEmbedBuffer
 
 logger = logging.getLogger(__name__)
 
@@ -41,13 +38,10 @@ def _read(path: str) -> str:
     return local.read_text(encoding="utf-8")
 
 
-def apply_model(
-    yaml_text: str, *, replace: bool
-) -> tuple[dict[str, Any], ImportEmbedBuffer]:
+def apply_model(yaml_text: str, *, replace: bool) -> dict[str, Any]:
     """:func:`auto_ontology.server.model_interchange.service.import_model`
-    without its embedding: the summary, and what is to be embedded once the
-    import is accepted (:func:`~auto_ontology.server.model_interchange.embed.flush_import_embeddings`).
-    Raises what ``import_model`` raises."""
+    without its embedding: the summary. Raises what ``import_model``
+    raises."""
     import yaml
     from ossie_nvidia_auto_ontology import (
         AutoOntologyConversionError,
@@ -55,7 +49,6 @@ def apply_model(
     )
 
     from auto_ontology.dal import model_interchange
-    from auto_ontology.server.model_interchange.embed import ImportEmbedBuffer
     from auto_ontology.server.model_interchange.schemas import (
         AutoOntologyModelDocument,
         ModelFormat,
@@ -76,12 +69,9 @@ def apply_model(
             )
         payload = yaml.safe_load(convert_ossie_to_auto_ontology(yaml_text))
     document = AutoOntologyModelDocument.model_validate(payload)
-    buffer = ImportEmbedBuffer()
-    summary = model_interchange.apply_import_model(
-        document, replace=replace, embed_buffer=buffer
-    )
+    summary = model_interchange.apply_import_model(document, replace=replace)
     summary["format"] = source_format.value
-    return summary, buffer
+    return summary
 
 
 def main(argv: list[str]) -> int:
@@ -91,15 +81,15 @@ def main(argv: list[str]) -> int:
     )
     parser.add_argument("--merge", action="store_true")
     args = parser.parse_args(argv)
-    from auto_ontology.server.model_interchange.embed import flush_import_embeddings
+    from auto_ontology.server.model_interchange.service import embed_imported
     from auto_ontology.store import provenance
     from auto_ontology.store.provenance import Source
 
     yaml_text = _read(args.file)
     with pipeline("import_model") as run:
         with provenance.source(Source.IMPORT, args.file):
-            summary, buffer = apply_model(yaml_text, replace=not args.merge)
+            summary = apply_model(yaml_text, replace=not args.merge)
+        summary["embeddings"] = embed_imported()
         run.publish(f"the import of {args.file}")
-        summary["embeddings"] = flush_import_embeddings(buffer)
     logger.info("Imported %s: %s", args.file, summary)
     return 0

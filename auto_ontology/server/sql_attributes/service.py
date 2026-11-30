@@ -6,13 +6,14 @@
 
 All direct store access lives in auto_ontology/dal/sql_attributes.py.
 This module keeps orchestration: connector resolution, SQL validation,
-node persistence via add_query, and VDB embedding lifecycle.
+node persistence via add_query, and the refresh of the attribute's vector
+once a write is accepted.
 """
 
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from auto_ontology.catalog.store.queries import add_query
 from auto_ontology.catalog.model import CatalogNode
@@ -28,7 +29,6 @@ from auto_ontology.dal.sql_attributes import (
     clear_sql_attribute_description_suggestion,
     delete_sql_attribute_node,
     detach_existing_sql_edges,
-    fetch_sql_attribute_docs,
     find_attr_by_expression,
     find_attr_by_name,
     get_full_sql_attribute_by_id,
@@ -44,13 +44,8 @@ from auto_ontology.server.sql_attributes.description_suggester import (
     suggest_sql_attribute_description,
 )
 from auto_ontology.server.sql_utils import get_dialects, get_schemas, validate_sql
-from auto_ontology.utils import get_embed_params
-from auto_ontology.utils.embedding import embed_docs_into_vdb
-from auto_ontology.vdb import get_semantic_vdb
-
-if TYPE_CHECKING:
-    from auto_ontology.utils.embedding import EmbedParams
-    from auto_ontology.vdb.feature_group import FeatureGroupVDB
+from auto_ontology.vectors import bound as bound_vectors
+from auto_ontology.vectors import render
 
 logger = logging.getLogger(__name__)
 
@@ -134,21 +129,12 @@ def _persist_attr_with_sql(
     }
 
 
-def _embed_sql_attribute(
-    embed_params: "EmbedParams",
-    vdb: "FeatureGroupVDB",
-    attr_id: str,
-    database_name: str | None = None,
-) -> None:
-    """Fetch docs from the store, embed them, and upsert into *vdb*."""
-    docs = fetch_sql_attribute_docs(attr_id)
-    if not docs:
-        logger.info(
-            "No SqlAttribute rows found for attr_id=%r; skipping VDB upsert.",
-            attr_id,
-        )
-        return
-    embed_docs_into_vdb(docs, embed_params, vdb, database_name)
+def _refresh_vector(attr_id: str) -> None:
+    """Once the write is accepted, the attribute's vector is refreshed, or
+    deleted when the attribute is gone."""
+    graph_binding.after_commit(
+        lambda: bound_vectors.refresh({render.SQL_ATTRIBUTE: [attr_id]})
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -194,17 +180,6 @@ def validate_sql_attribute(
         get_schemas(database_name),
     )
     return {"valid": True, "expression": expression}
-
-
-def _reembed_sql_attribute(attr_id: str, database_name: str | None) -> None:
-    vdb = get_semantic_vdb()
-    vdb.delete_by_id(attr_id)
-    _embed_sql_attribute(
-        embed_params=get_embed_params(),
-        vdb=vdb,
-        attr_id=attr_id,
-        database_name=database_name,
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -285,14 +260,7 @@ def create_sql_attribute(
     row["term_id"] = term_id
     row["database_name"] = database_name
 
-    graph_binding.after_commit(
-        lambda: _embed_sql_attribute(
-            embed_params=get_embed_params(),
-            vdb=get_semantic_vdb(),
-            attr_id=row["id"],
-            database_name=database_name,
-        )
-    )
+    _refresh_vector(row["id"])
 
     return row
 
@@ -400,9 +368,7 @@ def update_sql_attribute(
                 attr_id,
                 str(pii_tag["id"]) if pii_tag else None,
             )
-        graph_binding.after_commit(
-            lambda: _reembed_sql_attribute(attr_id, database_name)
-        )
+        _refresh_vector(attr_id)
 
         return {
             "id": attr_id,
@@ -458,16 +424,13 @@ def update_sql_attribute(
         touch=touch,
     )
     if name_changed or description_changed:
-        database_name = existing.get("database_name")
-        graph_binding.after_commit(
-            lambda: _reembed_sql_attribute(attr_id, database_name)
-        )
+        _refresh_vector(attr_id)
 
     return get_full_sql_attribute_by_id(attr_id)
 
 
 def delete_sql_attribute(attr_id: str) -> dict[str, Any] | None:
-    """Delete a SqlAttribute, its edges, and its VDB embedding.
+    """Delete a SqlAttribute, its edges, and, once accepted, its vector.
 
     Returns ``{"id": attr_id}`` on success, or ``None`` when not found.
     """
@@ -475,6 +438,6 @@ def delete_sql_attribute(attr_id: str) -> dict[str, Any] | None:
         return None
 
     delete_sql_attribute_node(attr_id)
-    graph_binding.after_commit(lambda: get_semantic_vdb().delete_by_id(attr_id))
+    _refresh_vector(attr_id)
 
     return {"id": attr_id}

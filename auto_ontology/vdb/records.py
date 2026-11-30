@@ -2,7 +2,9 @@
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Turn embedded rows into the records :meth:`FeatureGroupVDB.run` writes.
+"""Turn embedded rows into the records :meth:`RelateVDB.run
+<auto_ontology.vdb.relate.RelateVDB.run>` writes, the shape a document's
+metadata keeps (:func:`auto_ontology.vectors.documents.record_metadata`).
 
 An embedded row is the dict the row builders produce (``text``, ``path``,
 ``page_number``, ``metadata``) after the embed step has set
@@ -23,9 +25,7 @@ from typing import TYPE_CHECKING, Any, Iterable
 if TYPE_CHECKING:
     import pandas as pd
 
-    from auto_ontology.vdb.feature_group import FeatureGroupVDB
-
-__all__ = ["to_vdb_records", "write_embedded_rows"]
+__all__ = ["to_vdb_records"]
 
 
 def _text(row: dict[str, Any], metadata: dict[str, Any]) -> str:
@@ -99,11 +99,3 @@ def to_vdb_records(
         if isinstance(row, dict) and (record := _record(row)) is not None
     ]
     return [records] if records else []
-
-
-def write_embedded_rows(
-    vdb: "FeatureGroupVDB", rows: "Iterable[dict[str, Any]] | pd.DataFrame"
-) -> int:
-    """Write the embedded *rows* to *vdb*; returns the number of rows written."""
-    records = to_vdb_records(rows)
-    return vdb.run(records) if records else 0

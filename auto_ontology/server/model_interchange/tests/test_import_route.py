@@ -8,7 +8,7 @@ hands a document too large for a request to the import job (plan D30)."""
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from typing import Any
 
@@ -52,22 +52,30 @@ def client() -> TestClient:
 @pytest.fixture
 def events(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     seen: list[str] = []
+    effects: list[Callable[[], object]] = []
 
     @contextmanager
     def writing(request: Any) -> Iterator[None]:
         seen.append("write")
         yield
         seen.append("accepted")
+        for effect in effects:
+            effect()
 
-    def apply(document: Any, *, replace: bool, embed_buffer: Any) -> dict:
+    def apply(document: Any, *, replace: bool) -> dict:
         with pytest.raises(RuntimeError, match="no running event loop"):
             asyncio.get_running_loop()
         seen.append("apply")
         return {"created": {}}
 
+    def embedded() -> dict:
+        seen.append("embed")
+        return {"embedded": 0}
+
     monkeypatch.setattr(graph_binding, "writing", writing)
+    monkeypatch.setattr(graph_binding, "after_commit", effects.append)
     monkeypatch.setattr(service, "apply_document", apply)
-    monkeypatch.setattr(service, "embed_imported", lambda buffer: seen.append("embed"))
+    monkeypatch.setattr(service, "embed_imported", embedded)
     return seen
 
 
@@ -85,6 +93,7 @@ def test_an_import_is_one_write_off_the_event_loop_embedded_after_it(
     response = _post(client)
     assert response.status_code == 200, response.text
     assert events == ["write", "apply", "accepted", "embed"]
+    assert response.json()["summary"]["embeddings"] == {"embedded": 0}
 
 
 def test_a_document_too_large_for_a_request_goes_to_the_import_job(

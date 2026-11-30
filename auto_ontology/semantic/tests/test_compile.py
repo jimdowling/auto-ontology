@@ -28,9 +28,6 @@ def test_fallback_report_runs_after_unmatched_fk_can_create_a_term(
 
     with (
         patch.object(semantic_compile, "load_domain_summary", return_value=MagicMock()),
-        patch.object(
-            semantic_compile, "build_semantic_embedder", return_value=MagicMock()
-        ),
         patch.object(semantic_compile, "compile_semantic_layer", return_value=1),
         patch.object(semantic_compile, "is_cancelled", return_value=False),
         patch.object(semantic_compile, "resolve_term_families", return_value=0),

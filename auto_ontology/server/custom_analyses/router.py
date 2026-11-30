@@ -25,7 +25,6 @@ from fastapi.encoders import jsonable_encoder
 
 from auto_ontology.dal import schema as s
 from auto_ontology.dal.custom_analyses import (
-    embed_custom_analyses,
     get_suggestion,
     list_suggestions,
     set_suggestion_state,
@@ -33,6 +32,8 @@ from auto_ontology.dal.custom_analyses import (
 from auto_ontology.dal.types import utcnow
 from auto_ontology.server import graph_binding
 from auto_ontology.server.authz import current_caller
+from auto_ontology.vectors import bound as bound_vectors
+from auto_ontology.vectors import render
 from auto_ontology.server.chat.sources import build_sources
 from auto_ontology.server.models import SourceSemanticQuery
 from auto_ontology.store import context
@@ -68,36 +69,12 @@ def republish() -> str:
         return NOT_STARTED
 
 
-def _embed(row: dict[str, Any]) -> None:
-    """Write the certified suggestion ``row``'s vector, replacing any."""
-    from auto_ontology.utils import get_embed_params
-    from auto_ontology.vdb import get_semantic_vdb
-
-    vdb = get_semantic_vdb()
-    vdb.delete_by_id(row["id"])
-    embed_custom_analyses(
-        embed_params=get_embed_params(),
-        vdb=vdb,
-        analysis_id=row["id"],
-        database_name=row["structured_query"].get("database"),
-    )
-
-
-def _unembed(analysis_id: str) -> None:
-    from auto_ontology.vdb import get_semantic_vdb
-
-    get_semantic_vdb().delete_by_id(analysis_id)
-
-
-def _update_vector(row: dict[str, Any], state: str) -> None:
+def _update_vector(analysis_id: str) -> None:
     try:
-        if state == s.ANALYSIS_STATE_CERTIFIED:
-            _embed(row)
-        else:
-            _unembed(row["id"])
+        bound_vectors.refresh({render.CUSTOM_ANALYSIS: [analysis_id]})
     except Exception:
         # The decision stands without its vector: chat only loses the example.
-        logger.exception("Could not update the vector of analysis %s", row["id"])
+        logger.exception("Could not update the vector of analysis %s", analysis_id)
 
 
 def _decide(analysis_id: str, state: str, request: Request) -> dict[str, Any]:
@@ -109,7 +86,7 @@ def _decide(analysis_id: str, state: str, request: Request) -> dict[str, Any]:
             raise HTTPException(
                 status_code=404, detail=f"No suggested analysis {analysis_id!r}"
             )
-        graph_binding.after_commit(lambda: _update_vector(row, state))
+        graph_binding.after_commit(lambda: _update_vector(analysis_id))
     # The table has no column for who decided; the log is the record until
     # the graph store carries it (D29).
     logger.info(

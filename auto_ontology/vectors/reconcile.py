@@ -85,8 +85,10 @@ def _embed_changed(
     embed: Embedder,
     changed: list[Document],
     batch: int,
-) -> tuple[int, int]:
-    embedded = failed = 0
+) -> tuple[int, list[str]]:
+    """``(vectors written, ids of the documents that did not embed)``."""
+    embedded = 0
+    failed: list[str] = []
     for start in range(0, len(changed), batch):
         documents = changed[start : start + batch]
         try:
@@ -103,14 +105,18 @@ def _embed_changed(
                 "Embedding %d documents failed; they keep their stale vectors",
                 len(documents),
             )
-            failed += len(documents)
+            failed.extend(made.id for made in documents)
             continue
         pairs = [
             (made, vector)
             for made, vector in zip(documents, found, strict=True)
             if vector is not None
         ]
-        failed += len(documents) - len(pairs)
+        failed.extend(
+            made.id
+            for made, vector in zip(documents, found, strict=True)
+            if vector is None
+        )
         embedded += vectors.put(pairs)
     return embedded, failed
 
@@ -160,7 +166,7 @@ def reconcile(
         rendered=len(documents),
         unchanged=len(documents) - len(changed),
         embedded=embedded,
-        failed=failed,
+        failed=len(failed),
         deleted=len(deleted),
         emptied=emptied,
     )
@@ -175,10 +181,14 @@ def refresh(
     ids: Mapping[str, Collection[str]],
     *,
     batch: int = EMBED_BATCH,
+    drop_failed: bool = False,
 ) -> Reconciled:
     """:func:`reconcile` for the objects listed per kind in ``ids`` only:
     what a writer calls for the objects it has just written. A listed object
-    that is gone, or has no document any more, loses its vector.
+    that is gone, or has no document any more, loses its vector, and with
+    ``drop_failed`` so does one whose document did not embed, where it
+    otherwise keeps its stale vector: for a document that no longer may say
+    what its stale vector's text says.
 
     Only the objects listed are rendered. A write that changes what another
     object's document reads (a Term's name or synonyms its attributes and
@@ -204,12 +214,12 @@ def refresh(
         made for made in documents if stored.get(made.id) != made.fingerprint(space)
     ]
     embedded, failed = _embed_changed(vectors, embed, changed, batch)
-    current = {made.id for made in documents}
+    current = {made.id for made in documents} - set(failed if drop_failed else ())
     deleted = vectors.remove(node_id for node_id in stored if node_id not in current)
     return Reconciled(
         rendered=len(documents),
         unchanged=len(documents) - len(changed),
         embedded=embedded,
-        failed=failed,
+        failed=len(failed),
         deleted=len(deleted),
     )

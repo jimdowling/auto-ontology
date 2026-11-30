@@ -911,44 +911,6 @@ def test_terms_and_attributes_for_table(world) -> None:
     assert [row["name"] for row in attrs] == [f"{world.prefix}-order-id"]
 
 
-def test_term_and_attributes_for_embedding(world) -> None:
-    world.table("orders", columns=("id",))
-    term = world.term("Order", represents=("orders",))
-    world.column_attribute("order-id", "Order", table="orders", column="id")
-
-    row, attrs = t.fetch_term_and_column_attributes_for_embedding(term)
-    assert row["name"] == f"{world.prefix}-Order"
-    assert row["database_name"] == world.prefix
-    assert [a["name"] for a in attrs] == [f"{world.prefix}-order-id"]
-
-
-def test_embedding_context_for_a_missing_term_is_none() -> None:
-    assert t.fetch_term_and_column_attributes_for_embedding("no-such-term") == (
-        None,
-        [],
-    )
-
-
-def test_a_sample_value_update_invalidates_its_terms(world) -> None:
-    """Sample values are part of an attribute's embedding text.
-
-    Profiling a column stales every attribute on it and every term behind those,
-    which is what this resolves.
-    """
-    world.table("orders", columns=("id",))
-    world.term("Order", represents=("orders",))
-    world.column_attribute("order-id", "Order", table="orders", column="id")
-
-    contexts = t.fetch_column_attribute_embedding_contexts_by_column_id(
-        world.columns["orders.id"]
-    )
-    assert len(contexts) == 1
-    term_row, attrs = contexts[0]
-    assert term_row["id"] == world.terms["Order"]
-    assert term_row["database_name"] == world.prefix
-    assert [a["name"] for a in attrs] == [f"{world.prefix}-order-id"]
-
-
 def test_synonyms_are_keyed_by_name_and_skip_empty_ones(world) -> None:
     world.table("orders", columns=("id",))
     world.term("Order", represents=("orders",), synonyms=["purchase", "sale"])

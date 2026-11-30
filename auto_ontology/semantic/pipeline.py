@@ -23,7 +23,6 @@ from auto_ontology.infra.feature_flags import (
 )
 from auto_ontology.semantic.cancellation import is_cancelled
 from auto_ontology.semantic.domain import DomainSummary, load_domain_summary
-from auto_ontology.semantic.embed import SemanticEmbedder
 from auto_ontology.semantic.models import ProcessTableResult
 from auto_ontology.semantic.visit_enter import process_table, reset_sampling_breaker
 from auto_ontology.store.context import carry
@@ -165,7 +164,6 @@ def compile_semantic_layer(
     database_name: str,
     *,
     domain_summary: DomainSummary | None = None,
-    embedder: SemanticEmbedder | None = None,
     on_progress: Callable[[int, int], None] | None = None,
 ) -> int:
     """Run full taxonomy compilation over every table in the store.
@@ -258,7 +256,6 @@ def compile_semantic_layer(
                 table,
                 ctx,
                 domain_summary=summary,
-                embedder=embedder,
                 database_name=database_name,
                 probe_distinct_values=is_probe_distinct_values,
                 probe_key_values=is_probe_key_values,
@@ -274,9 +271,6 @@ def compile_semantic_layer(
     count = 0
     failed_tables: list[str] = []
     sql_attr_failures: dict[str, list[str]] = {}
-
-    if embedder is not None:
-        embedder.vdb.create_index()
 
     if on_progress is not None:
         on_progress(0, len(tables))

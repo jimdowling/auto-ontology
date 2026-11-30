@@ -2,20 +2,26 @@
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Vector search over a pgvector collection, and the app's two singletons."""
+"""Vector search over one collection of the ontology's vectors store, and the
+process's two singletons, which search the vectors bound with their caller's
+graph."""
 
 from __future__ import annotations
 
 import logging
 import random
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from openai import APIConnectionError, APIStatusError
 
 from auto_ontology.utils.embedding import EmbedParams, embed_texts, get_embed_params
 from auto_ontology.vdb import get_data_vdb, get_semantic_vdb
-from auto_ontology.vdb.feature_group import FeatureGroupVDB
+
+if TYPE_CHECKING:
+    # auto_ontology.vdb.relate reaches this module back through
+    # auto_ontology.utils.
+    from auto_ontology.vdb.relate import Hits, RelateVDB
 
 logger = logging.getLogger(__name__)
 
@@ -44,7 +50,7 @@ def _is_transient(exc: Exception) -> bool:
 
 
 class Retriever:
-    """Embed a query and run a k-NN search against one :class:`FeatureGroupVDB`.
+    """Embed a query and run a k-NN search against one :class:`RelateVDB`.
 
     ``vdb_kwargs["vdb"]`` is part of the interface, not an implementation
     detail: :func:`~auto_ontology.retrieval.data_access.semantic_search.search_semantic_index`
@@ -52,12 +58,12 @@ class Retriever:
     the ``where`` filter.
     """
 
-    def __init__(self, vdb: FeatureGroupVDB, embed_params: EmbedParams) -> None:
+    def __init__(self, vdb: RelateVDB, embed_params: EmbedParams) -> None:
         self.vdb_kwargs: dict[str, Any] = {"vdb": vdb}
         self.embed_params = embed_params
 
     @property
-    def vdb(self) -> FeatureGroupVDB:
+    def vdb(self) -> RelateVDB:
         return self.vdb_kwargs["vdb"]
 
     def query(
@@ -65,8 +71,10 @@ class Retriever:
         text: str,
         top_k: int = 10,
         vdb_kwargs: dict[str, Any] | None = None,
-    ) -> list[dict[str, Any]]:
-        """The *top_k* nearest rows to *text*, best first.
+    ) -> Hits:
+        """The *top_k* nearest rows to *text*, best first, as :class:`Hits`,
+        whose ``cut_short`` says that hits stale in the caller's graph were
+        left out and fewer than *top_k* remained.
 
         Each hit is ``{"text", "metadata", "_distance"}``, with ``metadata``
         the row's full stored metadata. ``vdb_kwargs["where"]``, when given,
@@ -76,19 +84,25 @@ class Retriever:
         HTTP status in the message, so callers can tell a failure from an
         empty result.
         """
+        from auto_ontology.vdb.relate import Hits
+
         vector = self._embed_query(text)
         if vector is None:
             raise ValueError("Cannot search for a blank query.")
         where = (vdb_kwargs or {}).get("where")
         hits = self.vdb.retrieval([vector], top_k=top_k, where=where)[0]
-        return [
-            {
-                "text": (hit.get("text") or "").strip(),
-                "metadata": hit.get("metadata") or {},
-                "_distance": float(hit.get("_distance", 0.0)),
-            }
-            for hit in hits[:top_k]
-        ]
+        return Hits(
+            (
+                {
+                    "text": (hit.get("text") or "").strip(),
+                    "metadata": hit.get("metadata") or {},
+                    "_distance": float(hit.get("_distance", 0.0)),
+                }
+                for hit in hits[:top_k]
+            ),
+            dropped=getattr(hits, "dropped", 0),
+            short=getattr(hits, "cut_short", False),
+        )
 
     def _embed_query(self, text: str) -> list[float] | None:
         return embed_query(text, self.embed_params)
@@ -145,21 +159,3 @@ def get_semantic_objects_retriever() -> Retriever:
     if _semantic_retriever is None:
         _semantic_retriever = Retriever(get_semantic_vdb(), get_embed_params())
     return _semantic_retriever
-
-
-def _close_retriever_vdb(retriever: Retriever | None) -> None:
-    if retriever is None:
-        return
-    try:
-        retriever.vdb.close()
-    except Exception:
-        logger.exception("Failed to close FeatureGroupVDB on retriever cleanup")
-
-
-def close_retrievers() -> None:
-    """Drop the singleton retrievers so the next use builds fresh ones."""
-    global _data_retriever, _semantic_retriever
-    _close_retriever_vdb(_data_retriever)
-    _close_retriever_vdb(_semantic_retriever)
-    _data_retriever = None
-    _semantic_retriever = None

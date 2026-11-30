@@ -287,9 +287,7 @@ def _edit_term(c: Context, term_id: str, *, by: str | None, **patch: Any) -> Any
             term_id,
         )
     if content:
-        c.call(
-            service.refresh_term_embeddings, term_id, refresh_dependent_attrs=renamed
-        )
+        c.call(service.refresh_term_vectors, term_id, refresh_dependent_attrs=renamed)
     return {**row, "certification": c.call(terms.get_term_certification, term_id)}
 
 
@@ -2112,8 +2110,8 @@ def _(c: Context) -> Any:
 #
 # The documents are built from the store's own export of ``pagila``, so they
 # name existing objects by their live ids, and are then edited. The route also
-# embeds what an import creates; ``embed=False`` is the service's own switch
-# for leaving that out.
+# brings the vectors up to date with an import; ``embed=False`` is the
+# service's own switch for leaving that out.
 
 
 def _export(c: Context, database: str) -> Any:

@@ -95,19 +95,35 @@ def test_an_ontology_in_rondb_refuses_the_start(
 def test_rondb_holds_the_earlier_ontology_when_its_tables_hold_a_database(
     lineage: Lineage, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from sqlalchemy import text
+
     from auto_ontology.dal import migrations
     from auto_ontology.dal import schema as s
     from auto_ontology.dal.session import store
 
-    database_id = new_id()
+    # The earlier layout's first table, as its create step made it; this
+    # build declares no such table.
+    table = f"{s.TABLE_PREFIX}catalog_database"
+    store().query_write(text(f"DROP TABLE IF EXISTS `{table}`"))
     store().query_write(
-        s.catalog_database.insert().values(id=database_id, name=f"legacy-{database_id}")
+        text(
+            f"CREATE TABLE IF NOT EXISTS `{table}` (`id` VARCHAR(64) NOT NULL, "
+            "`name` VARCHAR(191) NOT NULL, PRIMARY KEY (`id`)) ENGINE=ndbcluster"
+        )
+    )
+    applied = migrations.applied_steps()
+    monkeypatch.setattr(
+        migrations, "applied_steps", lambda: {*applied, graph_lifecycle.LEGACY_STEP}
     )
     try:
+        assert graph_lifecycle.legacy_rondb_ontology() is None
+        database_id = new_id()
+        store().query_write(
+            text(f"INSERT INTO `{table}` (`id`, `name`) VALUES (:id, :name)"),
+            {"id": database_id, "name": f"legacy-{database_id}"},
+        )
         assert "catalog_database" in (graph_lifecycle.legacy_rondb_ontology() or "")
-        monkeypatch.setattr(migrations, "applied_steps", lambda: set())
+        monkeypatch.setattr(migrations, "applied_steps", lambda: applied)
         assert graph_lifecycle.legacy_rondb_ontology() is None
     finally:
-        store().query_write(
-            s.catalog_database.delete().where(s.catalog_database.c.id == database_id)
-        )
+        store().query_write(text(f"DROP TABLE IF EXISTS `{table}`"))

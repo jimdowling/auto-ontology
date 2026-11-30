@@ -66,20 +66,22 @@ def test_every_string_column_states_its_character_set() -> None:
 
 
 def test_a_create_carries_the_tables_indexes() -> None:
-    term = next(step for step in migrations.steps() if step.table == s.term.name)
-    assert "INDEX `ix_term_name` (`name`)" in term.sql
-    assert "UNIQUE (name, source)" in term.sql
+    messages = next(
+        step for step in migrations.steps() if step.table == s.messages.name
+    )
+    assert (
+        "INDEX `ix_messages_conversation_id_created_at` "
+        "(`conversation_id`, `created_at`)" in messages.sql
+    )
 
 
 def test_what_an_alteration_adds_stays_out_of_the_create() -> None:
-    """A create's text is frozen: the alteration adds the columns and the check."""
+    """A create's text is frozen: the alteration adds the column."""
     by_id = {step.id: step for step in migrations.steps()}
-    create = by_id["create:term"].sql
-    alter = by_id["alter:term:generation_status"].sql
-    for added in ("generation_status", "generation_note"):
-        assert added not in create
-        assert f"ADD COLUMN `{added}`" in alter
-    assert "ck_term_generation_status_value" in alter
+    create = by_id["create:messages"].sql
+    alter = by_id["alter:messages:sources"].sql
+    assert "sources" not in create
+    assert "ADD COLUMN `sources`" in alter
 
 
 def test_every_alteration_step_is_named_in_the_schema() -> None:

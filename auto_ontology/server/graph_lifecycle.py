@@ -52,9 +52,9 @@ def legacy_rondb_ontology() -> str | None:
     """Why RonDB holds an ontology of the earlier layout, or ``None``.
 
     The ontology's tables were created (``schema_version`` records
-    :data:`LEGACY_STEP`) and hold a database. Both, because until the switch
-    moves the modules the migration runner still creates those tables in a
-    new system (switch design S9), where they stay empty.
+    :data:`LEGACY_STEP`) and hold a database. Both, because a system built on
+    the graph store before the move to it recorded the step and left the
+    tables empty; this build declares none of them and creates none.
     """
     from auto_ontology.dal.migrations import applied_steps
     from auto_ontology.dal.session import store

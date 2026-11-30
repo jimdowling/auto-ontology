@@ -25,7 +25,6 @@ def _connectors(monkeypatch: pytest.MonkeyPatch) -> None:
     from auto_ontology.dal import schema as s
     from auto_ontology.dal.session import store
 
-    store().query_write(s.catalog_database.delete())
     store().query_write(
         s.configurations.delete().where(
             s.configurations.c.key == sources.SOURCES_SEEDED

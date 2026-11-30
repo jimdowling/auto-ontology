@@ -66,25 +66,18 @@ def _added_name(constraint: Constraint) -> str:
     return _DIALECT.identifier_preparer.format_constraint(constraint)
 
 
-def _added_constraint(table: Table, step_id: str, name: str | None = None) -> str:
-    """The name of the constraint the schema says step ``step_id`` adds to
-    ``table``; ``name`` picks one when the step adds several."""
-    return _added_name(
-        next(
-            c
-            for c in table.constraints
-            if c.info.get(s.ADDED_BY) == step_id
-            and (name is None or str(c.name).endswith(f"_{name}"))
-        )
-    )
-
-
-_SUGGESTIONS = "alter:custom_analysis:suggestions"
-
 #: Schema changes after the first release, appended in order and never edited.
 #: A column or constraint one of them adds carries the step's id in its
 #: ``info`` in :mod:`~auto_ontology.dal.schema`, which keeps it out of its
 #: table's create.
+#:
+#: Three were retired with the tables they altered, when the ontology moved
+#: to the relate store (plan D30): ``alter:catalog_column:distinct_ratio``,
+#: ``alter:term:generation_status`` and ``alter:custom_analysis:suggestions``.
+#: The system was unreleased (plan D11), and a database that recorded them
+#: is still current, since :func:`~auto_ontology.dal.schema_version.schema_state`
+#: counts only the steps that are missing; their tables stay there, unused,
+#: until the system is deleted, since the app-tables API cannot drop a table.
 ALTERATIONS: list[Step] = [
     Step(
         id="alter:job_lease:token",
@@ -96,12 +89,6 @@ ALTERATIONS: list[Step] = [
         ),
     ),
     Step(
-        id="alter:catalog_column:distinct_ratio",
-        table=s.catalog_column.name,
-        kind="alter",
-        sql="ADD COLUMN `distinct_ratio` DOUBLE NULL",
-    ),
-    Step(
         id="alter:vector_row:conversation_content",
         table=s.vector_row.name,
         kind="alter",
@@ -110,39 +97,6 @@ ALTERATIONS: list[Step] = [
             "COLLATE utf8mb4_bin NULL, "
             "ADD COLUMN `content` MEDIUMTEXT CHARACTER SET utf8mb4 "
             "COLLATE utf8mb4_bin NULL"
-        ),
-    ),
-    Step(
-        id="alter:term:generation_status",
-        table=s.term.name,
-        kind="alter",
-        sql=(
-            "ADD COLUMN `generation_status` VARCHAR(128) CHARACTER SET utf8mb4 "
-            "COLLATE utf8mb4_bin NOT NULL DEFAULT 'generated', "
-            "ADD COLUMN `generation_note` TEXT CHARACTER SET utf8mb4 "
-            "COLLATE utf8mb4_bin NULL, "
-            "ADD CONSTRAINT "
-            f"{_added_constraint(s.term, 'alter:term:generation_status')} "
-            "CHECK (`generation_status` IN ('generated', 'fallback'))"
-        ),
-    ),
-    Step(
-        id=_SUGGESTIONS,
-        table=s.custom_analysis.name,
-        kind="alter",
-        sql=(
-            "ADD COLUMN `origin` VARCHAR(128) CHARACTER SET utf8mb4 "
-            "COLLATE utf8mb4_bin NOT NULL DEFAULT 'person', "
-            "ADD COLUMN `state` VARCHAR(128) CHARACTER SET utf8mb4 "
-            "COLLATE utf8mb4_bin NOT NULL DEFAULT 'certified', "
-            "ADD COLUMN `structured_query` TEXT CHARACTER SET utf8mb4 "
-            "COLLATE utf8mb4_bin NULL, "
-            "ADD CONSTRAINT "
-            f"{_added_constraint(s.custom_analysis, _SUGGESTIONS, 'origin_value')} "
-            "CHECK (`origin` IN ('person', 'suggested')), "
-            "ADD CONSTRAINT "
-            f"{_added_constraint(s.custom_analysis, _SUGGESTIONS, 'state_value')} "
-            "CHECK (`state` IN ('suggested', 'certified', 'rejected'))"
         ),
     ),
     Step(

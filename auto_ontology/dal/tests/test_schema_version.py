@@ -137,6 +137,29 @@ def test_schema_state_reports_the_steps_still_to_apply(monkeypatch) -> None:
     assert state.expected == ids[-1]
 
 
+#: What a database built before the ontology moved to the relate store
+#: recorded and this build no longer has: the ontology tables' creates and
+#: the three alterations of them (plan D30).
+_RETIRED = (
+    "create:catalog_database",
+    "create:term",
+    "create:column__names",
+    "alter:catalog_column:distinct_ratio",
+    "alter:term:generation_status",
+    "alter:custom_analysis:suggestions",
+)
+
+
+def test_a_database_that_recorded_the_retired_steps_is_current(monkeypatch) -> None:
+    ids = [step.id for step in migrations.steps()]
+    assert not set(_RETIRED) & set(ids)
+    monkeypatch.setattr(sv.migrations, "applied_steps", lambda: {*ids, *_RETIRED})
+    state = sv.schema_state()
+
+    assert state.current, state.detail
+    assert state.applied == ids[-1]
+
+
 def test_a_migrated_store_is_current() -> None:
     """Against the session's migrated store, every step is recorded."""
     if not os.environ.get("MYSQL_USER"):

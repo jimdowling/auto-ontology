@@ -155,20 +155,6 @@ def _table(
     )
 
 
-def current_generation() -> str | None:
-    """The published ontology checkpoint the app reads now, by name; ``None``
-    when none is published or it cannot be read. Never raises."""
-    try:
-        from auto_ontology.graph.reader import latest_checkpoint
-        from auto_ontology.hopsworks.config import graph_path
-
-        checkpoint = latest_checkpoint(graph_path())
-    except Exception:  # noqa: BLE001 — a question is not refused over its record
-        logger.warning("Could not read the published ontology", exc_info=True)
-        return None
-    return checkpoint.name if checkpoint is not None else None
-
-
 def configured_models() -> SourceModels:
     """The model names the runtime configuration resolves to."""
     from auto_ontology.utils.model_config import resolve
@@ -250,7 +236,6 @@ __all__ = [
     "MountFinder",
     "build_sources",
     "configured_models",
-    "current_generation",
     "data_sources_by_database",
     "mounts",
 ]

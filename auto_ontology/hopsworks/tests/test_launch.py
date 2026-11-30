@@ -62,16 +62,9 @@ def test_the_systems_own_tables_are_its_app_tables_and_vector_tables() -> None:
         assert not own.search(table), table
 
 
-def test_the_graph_step_runs_only_while_the_ontology_is_in_rondb(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv("AUTO_ONTOLOGY_DAL", "sql")
-    assert launch.job_modules() == launch.JOB_MODULES
-
-    monkeypatch.setenv("AUTO_ONTOLOGY_DAL", "graph")
-    assert launch.job_modules() == {
-        step: module for step, module in launch.JOB_MODULES.items() if step != "graph"
-    }
+def test_there_is_no_graph_step() -> None:
+    # The jobs and the app publish the graph as they write it.
+    assert "graph" not in launch.JOB_MODULES
 
 
 def test_a_step_the_launcher_does_not_run_exits_before_logging_in(
@@ -80,9 +73,8 @@ def test_a_step_the_launcher_does_not_run_exits_before_logging_in(
     def bootstrap(argv: list[str], *, job: bool) -> list[str]:
         raise AssertionError("logged in for a step that does not run")
 
-    monkeypatch.setenv("AUTO_ONTOLOGY_DAL", "graph")
     monkeypatch.setattr(launch, "_in_spawned_child", lambda: False)
     monkeypatch.setattr(launch, "bootstrap", bootstrap)
 
-    with pytest.raises(SystemExit, match="each step publishes the graph itself"):
+    with pytest.raises(SystemExit, match="No pipeline step 'graph': the steps are"):
         launch.job("graph")

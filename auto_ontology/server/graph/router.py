@@ -5,10 +5,8 @@
 """Which generation of the ontology graph the app serves, and where it is
 read without the app.
 
-With the ontology on relate the app serves one accepted generation of the
-graph store (:class:`~auto_ontology.store.serving.GraphService`). While it is
-in RonDB the route describes the projection the graph job publishes beside
-``ontology.yaml`` (until the switch, S9).
+The app serves one accepted generation of the graph store
+(:class:`~auto_ontology.store.serving.GraphService`).
 """
 
 from __future__ import annotations
@@ -17,9 +15,7 @@ from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
 
-from auto_ontology._dal_switch import graph_mode
 from auto_ontology.graph import reader
-from auto_ontology.hopsworks.config import graph_path
 from auto_ontology.store import history, manifest
 from auto_ontology.store.allowlist import ALLOWLIST
 from auto_ontology.store.files import CHECKPOINT_PREFIX
@@ -61,18 +57,6 @@ def _served(request: Request) -> dict[str, Any]:
     }
 
 
-def _projection() -> dict[str, Any]:
-    path = graph_path()
-    try:
-        db = reader.open_projection(path)
-    except reader.GraphNotPublishedError:
-        return {"path": str(path), "published": False}
-    try:
-        return {"path": str(path), "published": True, **reader.describe(db)}
-    finally:
-        db.close()
-
-
 @router.get("/graph")
 def get_graph(request: Request) -> dict[str, Any]:
     """Which generation of the ontology graph the app serves, and where to
@@ -89,12 +73,6 @@ def get_graph(request: Request) -> dict[str, Any]:
     ``checkpoint_id``, ``published_at``, ``graph_model`` and the counts per
     label and relationship type come from the served checkpoint's
     publication manifest; the counts cover the labels and types of the
-    project's copy.
-
-    While the ontology is in RonDB the response describes the graph job's
-    projection instead: its ``path``, and ``published`` false before the job
-    first ran. 503 when the app serves no graph.
+    project's copy. 503 when the app serves no graph.
     """
-    if graph_mode():
-        return _served(request)
-    return _projection()
+    return _served(request)

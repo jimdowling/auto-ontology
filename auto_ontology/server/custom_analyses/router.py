@@ -23,7 +23,6 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.encoders import jsonable_encoder
 
-from auto_ontology._dal_switch import graph_mode
 from auto_ontology.dal import schema as s
 from auto_ontology.dal.custom_analyses import (
     embed_custom_analyses,
@@ -34,7 +33,7 @@ from auto_ontology.dal.custom_analyses import (
 from auto_ontology.dal.types import utcnow
 from auto_ontology.server import graph_binding
 from auto_ontology.server.authz import current_caller
-from auto_ontology.server.chat.sources import build_sources, current_generation
+from auto_ontology.server.chat.sources import build_sources
 from auto_ontology.server.models import SourceSemanticQuery
 from auto_ontology.store import context
 from auto_ontology.server.responses import (
@@ -53,15 +52,6 @@ MAX_ROWS = 1000
 STARTED = "started"
 JOB_ACTIVE = "job_active"
 NOT_STARTED = "not_started"
-
-
-def _generation() -> str | None:
-    """The ontology checkpoint this request reads: the generation its binding
-    pinned on the relate store, the published projection otherwise."""
-    if not graph_mode():
-        return current_generation()
-    head = context.bound_head()
-    return head.id if head is not None else None
 
 
 def republish() -> str:
@@ -236,6 +226,8 @@ def run_suggestion(analysis_id: str) -> dict:
         ) from error
     finished_at = utcnow()
     columns = list(rows[0]) if rows else []
+    # The generation this request's binding pinned.
+    head = context.bound_head()
     record = build_sources(
         question=query.get("question") or row["name"],
         started_at=started_at,
@@ -243,7 +235,7 @@ def run_suggestion(analysis_id: str) -> dict:
         semantic_query=SourceSemanticQuery(
             project=name, saved_query=query["name"], build=_serving_build(project)
         ),
-        ontology_generation=_generation(),
+        ontology_generation=head.id if head is not None else None,
     )
     return {
         "data": {

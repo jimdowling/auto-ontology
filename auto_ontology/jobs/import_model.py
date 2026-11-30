@@ -9,11 +9,10 @@ the YAML is read from the project path given with ``--file``, applied, and
 embedded. ``--merge`` keeps existing definitions the file does not mention,
 instead of replacing them.
 
-With the ontology on relate the import is all or nothing through the job's
-candidate (plan D30): it is applied statement by statement, stamped as
-imported from the file, published once, and embedded after the publication;
-an import that fails publishes nothing. With the ontology in RonDB the graph
-job is started afterwards.
+The import is all or nothing through the job's candidate (plan D30): it is
+applied statement by statement, stamped as imported from the file, published
+once, and embedded after the publication; an import that fails publishes
+nothing.
 """
 
 from __future__ import annotations
@@ -23,7 +22,6 @@ import logging
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from auto_ontology.hopsworks.jobs import start_graph_job
 from auto_ontology.jobs.runtime import pipeline
 
 if TYPE_CHECKING:
@@ -108,6 +106,4 @@ def main(argv: list[str]) -> int:
         else:
             summary = import_model(yaml_text, replace=not args.merge, embed=True)
     logger.info("Imported %s: %s", args.file, summary)
-    if not run.publishes:
-        start_graph_job()
     return 0

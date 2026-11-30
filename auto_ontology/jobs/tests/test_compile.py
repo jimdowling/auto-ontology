@@ -51,11 +51,10 @@ def calls(monkeypatch: pytest.MonkeyPatch) -> list[object]:
         "publish_compiled",
         lambda names, suggester: seen.append(("publish", names, suggester.generate)),
     )
-    monkeypatch.setattr(compile_job, "start_graph_job", lambda: seen.append("graph"))
     return seen
 
 
-def test_compiled_databases_are_published_and_resolved_before_the_graph_job(
+def test_compiled_databases_are_published_then_resolved(
     calls: list[object],
 ) -> None:
     assert compile_job.main([]) == 1
@@ -67,7 +66,6 @@ def test_compiled_databases_are_published_and_resolved_before_the_graph_job(
         ("propose", ["retail", "sales"]),
         ("publish", ["retail", "sales"], True),
         "resolve",
-        "graph",
     ]
 
 
@@ -106,4 +104,4 @@ def test_publishing_only_compiles_nothing_and_suggests_nothing(
 
     assert compile_job.main(["--publish-only"]) == 0
 
-    assert calls == [("publish", ["retail", "sales"], False), "graph"]
+    assert calls == [("publish", ["retail", "sales"], False)]

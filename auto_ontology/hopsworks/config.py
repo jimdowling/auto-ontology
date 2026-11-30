@@ -130,11 +130,12 @@ def _system_directory() -> Path:
 
 
 def graph_path() -> Path:
-    """Where the graph job publishes the projection of the ontology in RonDB:
-    ``relate.db`` beside ``ontology.yaml``, absolute.
+    """Where the earlier layout's graph job published its projection of the
+    ontology in RonDB: ``relate.db`` beside ``ontology.yaml``, absolute.
 
-    With the ontology on relate nothing writes it, and a system directory
-    that holds one was built with the earlier layout.
+    Nothing writes it any more. A system directory that holds one was built
+    with the earlier layout, which the app and the jobs refuse
+    (:class:`~auto_ontology.store.errors.LegacyStoreError`).
     """
     return _system_directory() / "relate.db"
 

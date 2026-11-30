@@ -22,24 +22,17 @@ name, and no fallback.
 A read-only open loads the whole checkpoint into memory once and never
 writes, and no checkpoint is written again under its name, so a connection
 keeps the generation it opened whatever is published after it.
-
-The functions from :func:`latest_checkpoint` on read the projection the graph
-job publishes while the ontology is in RonDB, ``relate.db`` beside
-``ontology.yaml``. They go with it at the switch (S9).
 """
 
 from __future__ import annotations
 
 import os
-import time
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 
 import relate
 
-from auto_ontology.graph import model
 from auto_ontology.hopsworks import config, ontology_store
 from auto_ontology.store import history, manifest
 from auto_ontology.store.errors import CheckpointCorruptError
@@ -49,7 +42,6 @@ from auto_ontology.store.history import ACCEPTED, RETIRED, Head
 from auto_ontology.store.project_copy import copy_name
 
 OPEN_ATTEMPTS = 5
-OPEN_RETRY_SECONDS = 1.0
 
 
 class GraphNotPublishedError(LookupError):
@@ -197,70 +189,3 @@ def open_graph(*, member: bool = False) -> relate.Connection:
     raise GraphNotPublishedError(
         f"the project's copy was replaced {OPEN_ATTEMPTS} times while it was opened"
     )
-
-
-# region The projection, while the ontology is in RonDB (until S9)
-
-
-def latest_checkpoint(path: Path) -> Path | None:
-    """The newest projection checkpoint in the published directory ``path``,
-    or ``None``. Only the graph job writes there, so the newest is the one it
-    published last."""
-    if not path.is_dir():
-        return None
-    names = sorted(
-        entry.name
-        for entry in path.iterdir()
-        if entry.name.startswith(model.CHECKPOINT_PREFIX)
-    )
-    return path / names[-1] if names else None
-
-
-def open_projection(path: Path) -> relate.Connection:
-    """A read-only connection to the newest projection checkpoint in the
-    published directory ``path``.
-
-    The connection is bound to the calling thread. Raises
-    :class:`GraphNotPublishedError` when no checkpoint is published, and
-    retries while a publish removes the checkpoint it chose.
-    """
-    for _ in range(OPEN_ATTEMPTS):
-        checkpoint = latest_checkpoint(path)
-        if checkpoint is None:
-            break
-        try:
-            return relate.connect(str(checkpoint), read_only=True)
-        except relate.OperationalError:
-            if latest_checkpoint(path) == checkpoint:
-                raise
-        time.sleep(OPEN_RETRY_SECONDS)
-    raise GraphNotPublishedError(f"no ontology graph is published at {path}")
-
-
-def describe(db: relate.Connection) -> dict[str, Any]:
-    """What a projection holds: its ``Ontology`` node and counts per label
-    and type."""
-    ontology = next(
-        iter(
-            db.execute(
-                f"MATCH (o:{model.ONTOLOGY}) RETURN o.name AS name, "
-                "o.checkpoint AS checkpoint, o.published_at AS published_at, "
-                "o.graph_model AS graph_model"
-            )
-        ),
-        {},
-    )
-    nodes = {
-        row["label"]: row["n"]
-        for row in db.execute(
-            "MATCH (n) UNWIND labels(n) AS label RETURN label, count(*) AS n"
-        )
-    }
-    relationships = {
-        row["type"]: row["n"]
-        for row in db.execute("MATCH ()-[r]->() RETURN type(r) AS type, count(*) AS n")
-    }
-    return {**dict(ontology), "nodes": nodes, "relationships": relationships}
-
-
-# endregion

@@ -86,7 +86,6 @@ from uuid import UUID
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
 
-from auto_ontology._dal_switch import graph_mode
 from auto_ontology.dal import datasources as datasources_dal
 from auto_ontology.dal.terms import semantic_layer_calculated
 from auto_ontology.dal.types import utcnow
@@ -458,15 +457,13 @@ def _pump(slot: _Slot) -> None:
     whether anyone is currently watching.
 
     The ``result`` or ``error`` event that ends a run goes out, and is
-    persisted, with the answer's ``sources``; in graph mode they name the
-    generation the worker read. A run whose record met a missing binding ends
-    with an error event and no answer.
+    persisted, with the answer's ``sources``, which name the generation the
+    worker read. A run whose record met a missing binding ends with an error
+    event and no answer.
     """
 
     persisted = False
-    generation = (
-        slot.worker.generation if graph_mode() else sources.current_generation()
-    )
+    generation = slot.worker.generation
 
     def persist_event(event: dict) -> None:
         nonlocal persisted

@@ -89,7 +89,7 @@ def test_the_tables_are_mounted_after_the_rules_when_ontology_yaml_says_so(
     monkeypatch: pytest.MonkeyPatch, switch: bool
 ) -> None:
     from auto_ontology.connectors import sources
-    from auto_ontology.hopsworks import config, jobs, mounting
+    from auto_ontology.hopsworks import config, mounting
     from auto_ontology.infra import feature_flags
     from auto_ontology.ingestion_service import config as ingestion_config
     from auto_ontology.ingestion_service import rules
@@ -109,7 +109,6 @@ def test_the_tables_are_mounted_after_the_rules_when_ontology_yaml_says_so(
     monkeypatch.setattr(
         ingestion_config, "is_semantic_compilation_enabled", lambda: False
     )
-    monkeypatch.setattr(jobs, "start_graph_job", lambda: True)
 
     assert ingest.main(["--source", "sales_mysql"]) == 0
     expected = [("rules",), ("mount", "sales_mysql")] if switch else [("rules",)]

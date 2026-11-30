@@ -10,7 +10,6 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
-import relate
 from fastapi import Depends, FastAPI
 from fastapi.testclient import TestClient
 
@@ -24,46 +23,10 @@ from auto_ontology.store.writer import writer
 
 
 @pytest.fixture
-def projection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:
-    monkeypatch.setattr(graph, "graph_mode", lambda: False)
-    monkeypatch.setattr(graph, "graph_path", lambda: tmp_path / "relate.db")
-    app = FastAPI()
-    app.include_router(graph.router, prefix="/api")
-    return TestClient(app)
-
-
-def test_before_the_first_publish_the_projection_is_not_published(
-    projection: TestClient, tmp_path: Path
-) -> None:
-    assert projection.get("/api/graph").json() == {
-        "path": str(tmp_path / "relate.db"),
-        "published": False,
-    }
-
-
-def test_a_published_projection_is_described(
-    projection: TestClient, tmp_path: Path
-) -> None:
-    db = relate.connect(
-        str(tmp_path / "relate.db" / "checkpoint-20261128T000000000000Z-a")
-    )
-    db.execute(
-        "CREATE (:Ontology {name: 'sales', published_at: '2026-11-28T00:00:00', "
-        "graph_model: 1})"
-    )
-    db.close()
-    body = projection.get("/api/graph").json()
-    assert body["published"] is True
-    assert body["name"] == "sales"
-    assert body["nodes"] == {"Ontology": 1}
-
-
-@pytest.fixture
 def served(
     app_graph: AppGraph, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> Iterator[TestClient]:
     """The app's dependencies and route table, serving ``app_graph``."""
-    monkeypatch.setattr(graph, "graph_mode", lambda: True)
     monkeypatch.setattr(graph_binding, "graph_mode", lambda: True)
     monkeypatch.setattr(reader, "store_root", lambda: tmp_path / "relate" / "graph")
     monkeypatch.setattr(reader, "project_copy_root", lambda: tmp_path / "copies")
@@ -135,7 +98,6 @@ def test_a_generation_a_job_published_is_the_head_until_the_app_serves_it(
 def test_without_a_graph_service_the_route_answers_503(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(graph, "graph_mode", lambda: True)
     app = FastAPI()
     app.include_router(graph.router, prefix="/api")
     assert TestClient(app).get("/api/graph").status_code == 503

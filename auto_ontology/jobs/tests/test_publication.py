@@ -85,13 +85,9 @@ def started(monkeypatch: pytest.MonkeyPatch) -> list[object]:
     from auto_ontology.hopsworks import jobs
 
     seen: list[object] = []
-    monkeypatch.setattr(jobs, "start_graph_job", lambda: seen.append("graph"))
     monkeypatch.setattr(
         jobs, "start_pipeline_job", lambda step, args=None: seen.append(step)
     )
-    monkeypatch.setattr(compile_job, "start_graph_job", lambda: seen.append("graph"))
-    monkeypatch.setattr(reset, "start_graph_job", lambda: seen.append("graph"))
-    monkeypatch.setattr(import_model, "start_graph_job", lambda: seen.append("graph"))
     return seen
 
 

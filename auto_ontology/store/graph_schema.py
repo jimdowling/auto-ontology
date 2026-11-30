@@ -41,8 +41,9 @@ from auto_ontology.store.context import graph
 from auto_ontology.store.errors import UnknownCheckpointError
 
 #: Version of the labels, relationship types and properties below. Revision 4's
-#: projection (``auto_ontology.graph.model``) was 1. A renamed or removed
-#: label, type or property bumps it; a new step alone does not.
+#: projection of the RonDB ontology, which the graph job published, was 1. A
+#: renamed or removed label, type or property bumps it; a new step alone does
+#: not.
 GRAPH_MODEL = 2
 
 ONTOLOGY_ID = "ontology"

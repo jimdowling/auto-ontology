@@ -53,7 +53,7 @@ def _signed(username: str) -> dict[str, str]:
 class Worker:
     """A chat worker whose run ran ``ANSWER_SQL`` and answered."""
 
-    # In graph mode the record names the worker's generation.
+    # The record names the worker's generation.
     generation = "checkpoint-gen-1"
 
     def submit(self, *_args: Any, **_kwargs: Any) -> None:
@@ -111,7 +111,6 @@ def client(monkeypatch: pytest.MonkeyPatch) -> TestClient:
     monkeypatch.setattr(identity.member_roles, "role", lambda _user: "editor")
     monkeypatch.setattr(chat, "semantic_layer_calculated", lambda: True)
     monkeypatch.setattr(chat, "get_pool", Pool)
-    monkeypatch.setattr(sources, "current_generation", lambda: "checkpoint-gen-1")
     monkeypatch.setattr(
         sources, "data_sources_by_database", lambda: {"pagila": "pagila_pg"}
     )

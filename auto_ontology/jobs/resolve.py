@@ -21,8 +21,8 @@ column tagged ``PII``.
 Runs at the end of the compile job, after the semantic publication, in
 compile's run (:func:`run_after_compile`), and as the ``<slug>-resolve`` job
 in a run of its own (:mod:`.runtime`), which reads the graph and writes
-nothing to it, so it publishes nothing; with the ontology in RonDB the job
-then starts the graph job. The exit code is non-zero when any type failed.
+nothing to it, so it publishes nothing. The exit code is non-zero when any
+type failed.
 """
 
 from __future__ import annotations
@@ -522,12 +522,8 @@ def main(argv: list[str]) -> int:
     )
     args = parser.parse_args(argv)
 
-    from auto_ontology.hopsworks.jobs import start_graph_job
-
-    with pipeline("resolve") as run:
+    with pipeline("resolve"):
         resolver = configured_resolver()
         resolver.max_values = args.max_values
         _, failed = resolver.run(args.entity_type)
-    if not run.publishes:
-        start_graph_job()
     return 1 if failed else 0

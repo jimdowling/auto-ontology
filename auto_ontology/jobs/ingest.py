@@ -16,11 +16,10 @@ when semantic compilation is switched on, the compile job is started, so a new
 source reaches chat without waiting for the nightly compile. The exit code is
 non-zero when any source failed.
 
-With the ontology on relate the job publishes the graph (:mod:`.runtime`)
-after the seeding when it added a source, after each source that was
-ingested, and after the rules and the mounts; a source that fails is
-discarded, and the compile job starts only once the last publication was
-accepted. With it in RonDB the graph job is started when compilation is off.
+The job publishes the graph (:mod:`.runtime`) after the seeding when it
+added a source, after each source that was ingested, and after the rules and
+the mounts; a source that fails is discarded, and the compile job starts only
+once the last publication was accepted.
 """
 
 from __future__ import annotations
@@ -110,15 +109,13 @@ def main(argv: list[str]) -> int:
             run.publish("the tagging rules and the mounts")
     logger.info("Ingest finished: %d source(s) succeeded, %d failed", succeeded, failed)
 
-    # After the lease is released, which the compile and graph jobs take in
-    # their own pods, and after the last publication was accepted.
-    from auto_ontology.hopsworks.jobs import start_graph_job, start_pipeline_job
+    # After the lease is released, which the compile job takes in its own pod,
+    # and after the last publication was accepted.
+    from auto_ontology.hopsworks.jobs import start_pipeline_job
 
     if succeeded and is_semantic_compilation_enabled():
         try:
             start_pipeline_job("compile")
         except Exception:
             logger.exception("Could not start the compile job")
-    elif succeeded and not run.publishes:
-        start_graph_job()
     return 1 if failed else 0

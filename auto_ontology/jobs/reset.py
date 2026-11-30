@@ -9,14 +9,13 @@ otherwise of all) with its vectors, then compiles it again. ``--all`` deletes a
 database's catalog and semantic layer and their vectors, which is what removing
 a source does; it requires ``--database``.
 
-With the ontology on relate the job publishes the graph once (:mod:`.runtime`).
-``--all`` deletes the database's nodes, publishes, and only then deletes its
-vectors. ``--semantic`` deletes the semantic vectors first, since the compile
-embeds the new layer into the same store, then the semantic nodes, compiles,
-and publishes only when every database compiled and its vectors were brought
-up to date; otherwise the previous layer stays, its vectors are rebuilt as far
+The job publishes the graph once (:mod:`.runtime`). ``--all`` deletes the
+database's nodes, publishes, and only then deletes its vectors.
+``--semantic`` deletes the semantic vectors first, since the compile embeds
+the new layer into the same store, then the semantic nodes, compiles, and
+publishes only when every database compiled and its vectors were brought up
+to date; otherwise the previous layer stays, its vectors are rebuilt as far
 as the embed reconciliation goes (terms and attributes), and the job fails.
-With the ontology in RonDB the graph job is started afterwards.
 """
 
 from __future__ import annotations
@@ -25,7 +24,6 @@ import argparse
 import logging
 
 from auto_ontology.dal.reset import delete_all_data, delete_semantic_layer
-from auto_ontology.hopsworks.jobs import start_graph_job
 from auto_ontology.jobs import embed
 from auto_ontology.jobs.compile import compile_pass, finish_pass
 from auto_ontology.jobs.runtime import Run, pipeline
@@ -94,6 +92,4 @@ def main(argv: list[str]) -> int:
             status = 0
         else:
             status = 0 if reset_semantic(run, args.database) else 1
-    if not run.publishes:
-        start_graph_job()
     return status

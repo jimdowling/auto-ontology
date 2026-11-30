@@ -378,7 +378,7 @@ def test_the_job_resolves_under_the_lease_then_starts_the_graph_job(
 ) -> None:
     import contextlib
 
-    from auto_ontology.hopsworks import jobs, launch
+    from auto_ontology.hopsworks import launch
     from auto_ontology.jobs.runtime import UNPUBLISHED, Run
 
     calls: list[object] = []
@@ -398,8 +398,7 @@ def test_the_job_resolves_under_the_lease_then_starts_the_graph_job(
 
     monkeypatch.setattr(resolve, "pipeline", lease)
     monkeypatch.setattr(resolve, "configured_resolver", Stub)
-    monkeypatch.setattr(jobs, "start_graph_job", lambda: calls.append("graph"))
 
     assert resolve.main(["--entity-type", "Customer", "--max-values", "10"]) == 1
-    assert calls == ["lease", ("run", "Customer", 10), "released", "graph"]
+    assert calls == ["lease", ("run", "Customer", 10), "released"]
     assert launch.JOB_MODULES["resolve"] == "resolve"

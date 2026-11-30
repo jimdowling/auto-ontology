@@ -19,11 +19,10 @@ recorded, and the entities of the certified entity columns are resolved
 (:func:`auto_ontology.jobs.resolve.run_after_compile`), which never changes the
 outcome either. The exit code is non-zero when any database failed.
 
-With the ontology on relate the job publishes the graph (:mod:`.runtime`)
-after each database that compiled, after the vectors, tagging and entity
-columns, and after the suggested questions; a database that fails is
-discarded, and the recorded outcome names the last generation published.
-With it in RonDB a pass that ran starts the graph job.
+The job publishes the graph (:mod:`.runtime`) after each database that
+compiled, after the vectors, tagging and entity columns, and after the
+suggested questions; a database that fails is discarded, and the recorded
+outcome names the last generation published.
 
 ``--publish-only`` compiles nothing and suggests nothing: it publishes every
 database that has suggested questions again, with the ones members have not
@@ -39,7 +38,6 @@ import logging
 import time
 from dataclasses import dataclass, field
 
-from auto_ontology.hopsworks.jobs import start_graph_job
 from auto_ontology.dal.custom_analyses import list_suggestions
 from auto_ontology.hopsworks.semantic_publish import publish_compiled
 from auto_ontology.hopsworks.semantic_suggest import Suggester
@@ -188,6 +186,4 @@ def main(argv: list[str]) -> int:
             finish_pass(result, run)
             resolve_entities()
             succeeded = result.succeeded
-    if not run.publishes:
-        start_graph_job()
     return 0 if succeeded else 1

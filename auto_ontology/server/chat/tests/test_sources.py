@@ -271,20 +271,6 @@ def test_the_models_come_from_the_runtime_configuration(
     }
 
 
-def test_the_generation_is_the_newest_published_checkpoint(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
-) -> None:
-    from auto_ontology.hopsworks import config
-
-    published = tmp_path / "relate.db"
-    monkeypatch.setattr(config, "graph_path", lambda: published)
-    assert sources.current_generation() is None
-
-    (published / "checkpoint-20261128T100000Z-aa").mkdir(parents=True)
-    (published / "checkpoint-20261129T100000Z-bb").mkdir()
-    assert sources.current_generation() == "checkpoint-20261129T100000Z-bb"
-
-
 class HopsworksFakes:
     """The client objects :class:`sources.HopsworksMounts` asks."""
 
@@ -342,7 +328,6 @@ def persisted_fixture(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
     )
     monkeypatch.setattr(router, "_build_charts_event", lambda *_args: None)
     monkeypatch.setattr(router, "_release", lambda _slot: None)
-    monkeypatch.setattr(sources, "current_generation", lambda: "checkpoint-x")
     monkeypatch.setattr(
         sources, "data_sources_by_database", lambda: {"pagila": "pagila_pg"}
     )
@@ -357,7 +342,7 @@ def persisted_fixture(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
 
 def _pump(events: list[dict[str, Any]] | Exception) -> router._Slot:
     class Worker:
-        # In graph mode the record names the worker's generation.
+        # The record names the worker's generation.
         generation = "checkpoint-x"
 
         def events(self) -> Iterator[dict[str, Any]]:

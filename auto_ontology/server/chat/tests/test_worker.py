@@ -4,9 +4,12 @@
 
 """Tests for the prewarmed chat worker's request loop."""
 
+import threading
+import time
 from collections.abc import Callable
 from contextlib import ExitStack
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -597,5 +600,82 @@ def test_the_pool_hands_out_and_keeps_only_workers_of_the_generation_served(
         assert fresh.generation == service.head.id
         assert not stale.is_alive()
         fresh.kill()
+    finally:
+        pool.shutdown()
+
+
+class _Served:
+    """A graph service that serves the generations a test names, and nothing
+    else of a service."""
+
+    def __init__(self) -> None:
+        self.head = SimpleNamespace(id="g0")
+        self._listeners: list[Callable[[Any], None]] = []
+
+    def on_served(self, listener: Callable[[Any], None]) -> Callable[[], None]:
+        self._listeners.append(listener)
+        return lambda: self._listeners.remove(listener)
+
+    def serve(self, generation: str) -> None:
+        self.head = SimpleNamespace(id=generation)
+        for listener in list(self._listeners):
+            listener(self.head)
+
+
+class _Warming:
+    """A worker of the generation its service serves when it is made, ready
+    once the test says so."""
+
+    made: list["_Warming"] = []
+
+    def __init__(self, service: _Served, _vectors: Any = None) -> None:
+        self.generation = service.head.id
+        self.startup_error = None
+        self.warmed = threading.Event()
+        self.killed = False
+        _Warming.made.append(self)
+
+    def drain_until_ready(self, timeout: float | None = None) -> bool:
+        return self.warmed.wait(30)
+
+    def is_alive(self) -> bool:
+        return not self.killed
+
+    def kill(self) -> None:
+        self.killed = True
+
+
+def test_a_burst_of_generations_warms_one_replacement_at_a_time(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    from auto_ontology.store.tests.support import wait_for
+
+    monkeypatch.setattr(_Warming, "made", [])
+    monkeypatch.setattr(worker_module, "PrewarmedWorker", _Warming)
+    service = _Served()
+    pool = worker_module.WarmPool(service)  # type: ignore[arg-type]
+    try:
+        wait_for(lambda: len(_Warming.made) == 1)
+        _Warming.made[0].warmed.set()
+        wait_for(lambda: pool._standby is _Warming.made[0])
+
+        for generation in ("g1", "g2", "g3", "g4", "g5"):
+            service.serve(generation)
+        wait_for(lambda: len(_Warming.made) == 2)
+        time.sleep(0.2)
+        assert len(_Warming.made) == 2
+        assert _Warming.made[0].killed
+
+        # Ready after the burst, the replacement is of an older generation
+        # unless it was made after the last one: then one more, of the newest.
+        _Warming.made[1].warmed.set()
+        if _Warming.made[1].generation != "g5":
+            wait_for(lambda: len(_Warming.made) == 3)
+            _Warming.made[2].warmed.set()
+        wait_for(lambda: pool._standby is not None)
+        assert pool._standby.generation == "g5"
+        assert len(_Warming.made) <= 3
+        assert [w for w in _Warming.made if not w.killed] == [pool._standby]
+        assert not pool._renewing
     finally:
         pool.shutdown()

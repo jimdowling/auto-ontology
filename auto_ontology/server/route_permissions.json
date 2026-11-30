@@ -119,6 +119,9 @@
   "GET /api/graph": [
     "catalog:read"
   ],
+  "GET /api/graph/history": [
+    "checkpoint:read"
+  ],
   "GET /api/health": [],
   "GET /api/me": [],
   "GET /api/owners": [
@@ -237,6 +240,9 @@
   ],
   "POST /api/custom-prompts": [
     "prompt:create"
+  ],
+  "POST /api/graph/restore": [
+    "checkpoint:restore"
   ],
   "POST /api/model/export": [
     "modelInterchange:export"

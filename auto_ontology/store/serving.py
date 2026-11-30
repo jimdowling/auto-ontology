@@ -74,6 +74,7 @@ import relate
 from auto_ontology.dal.types import new_id
 from auto_ontology.store import history, manifest
 from auto_ontology.store import lease as leases
+from auto_ontology.store import restore as restoring
 from auto_ontology.store.checkout import verify_copy
 from auto_ontology.store.errors import (
     CandidateDiscardedError,
@@ -516,6 +517,10 @@ class GraphService:
         service is running."""
         return self._serving().head
 
+    @property
+    def lineage(self) -> Lineage:
+        return self._lineage
+
     def start(self) -> Head:
         """Install the history's head, open the readers on it and start the
         head check; returns the generation served.
@@ -726,6 +731,55 @@ class GraphService:
             # Also after a failed write: it may have served what a job
             # published before it began.
             self._announce()
+
+    def restore(
+        self,
+        checkpoint_id: str,
+        operation_id: str | None = None,
+        *,
+        deadline_seconds: float = WRITE_DEADLINE_SECONDS,
+    ) -> Head:
+        """Publish the generation ``checkpoint_id`` of the history again, as
+        the next generation and the first of a new epoch
+        (:func:`auto_ontology.store.restore.restore`), and serve it; returns
+        the restored head.
+
+        A write of its own: it takes the write mutex and the lease as
+        :meth:`writing` does, waiting ``deadline_seconds`` for both together,
+        and raises :class:`~auto_ontology.store.errors.LeaseHeldError` as it
+        does. Raises what ``restore`` raises; after any of it the head is
+        unchanged. Once the restore is accepted it stands: a failure to serve
+        it is logged, and the head check serves it within its interval.
+        """
+        self._serving()
+        started = time.monotonic()
+        if not self._write_mutex.acquire(timeout=max(deadline_seconds, 0.0)):
+            raise LeaseHeldError(self._lease_name, holder=self._holder)
+        try:
+            restored = restoring.restore(
+                self._lineage,
+                checkpoint_id,
+                # Under the write mutex no candidate exists, and the next
+                # write deletes what a killed restore left there.
+                self._candidates,
+                operation_id=new_id() if operation_id is None else operation_id,
+                holder=self._holder,
+                wait_seconds=max(started + deadline_seconds - time.monotonic(), 0.0),
+                lease_name=self._lease_name,
+                **self._lease_timings,
+            )
+        finally:
+            self._write_mutex.release()
+        try:
+            self.catch_up()
+        except Exception:
+            logger.exception(
+                "Restored generation %s of the %s store is not served yet; the "
+                "head check installs it",
+                restored.generation,
+                self._lineage.store,
+            )
+        return restored
 
     def catch_up(self) -> Head:
         """Serve the history's head if it is newer than the generation

@@ -3615,6 +3615,21 @@
         "title": "ResolvedEntity",
         "type": "object"
       },
+      "RestoreRequest": {
+        "properties": {
+          "checkpoint_id": {
+            "description": "The id of a generation, as GET /api/graph/history lists it.",
+            "pattern": "^[0-9a-f]{32}$",
+            "title": "Checkpoint Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "checkpoint_id"
+        ],
+        "title": "RestoreRequest",
+        "type": "object"
+      },
       "Rule": {
         "additionalProperties": true,
         "description": "A saved search, and the tags to apply to everything it matches.\n\n``search_term``, ``text_match_option`` and ``filters`` are the global-search\nrequest the rule replays; together they are what the rule *is*, which is why\nthey are required rather than optional like most of this module \u2014 a rule\nmissing any of the three matches nothing.\n\n``tags`` carry the name to show and the id to act by, both read from the tag\ntable on every read rather than from what the write that saved them sent \u2014\nso a renamed tag reads back renamed here, and a caller posting whole tag\nobjects is answered with the tags as they are rather than as it sent them.\nSee ``RuleTagRef`` in ``auto_ontology/server/rules/router.py``. The ids are checked\nagainst that table, so a rule cannot apply a tag that does not exist.\n\n``created_by`` is the id of the user who saved it, read from the trusted\ngateway header rather than from the request body \u2014 see\n``auto_ontology/server/chat/identity.py``. ``modified_by`` is the same for whoever\nlast renamed it, and null until somebody has \u2014 which is the same fact as\n``modified`` still equalling ``created``, and null again for a rename whose\nrequest carried no identity to record.\n\n``created`` and ``modified`` follow the convention :class:`Tag` sets: a\ntimezone-aware ``datetime`` serialised as ISO 8601, from one clock.",
@@ -9446,6 +9461,74 @@
           }
         },
         "summary": "Get Graph",
+        "tags": [
+          "graph"
+        ]
+      }
+    },
+    "/api/graph/history": {
+      "get": {
+        "description": "The generations of the ontology graph a restore can publish again,\nnewest first: each accepted, retired or lost generation whose checkpoint\ndirectory is in the graph store's root.\n\nEach has its ``checkpoint_id``, ``generation``, ``epoch`` (a restore\nstarts the next one), ``state``, ``accepted_at`` and ``origin`` (what a\nrestored generation was restored from, else ``null``); ``head`` marks the\nnewest accepted one. Retention keeps the last five generations, every\ngeneration younger than an hour and the last of each of the previous\nseven days; a retired one is listed until its directory is deleted. A\nlost one was found missing or damaged by an earlier restore, and is\nrestored only if what is left of it verifies. 503 when the app serves no\ngraph.",
+        "operationId": "get_graph_history_api_graph_history_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Get Graph History Api Graph History Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Graph History",
+        "tags": [
+          "graph"
+        ]
+      }
+    },
+    "/api/graph/restore": {
+      "post": {
+        "description": "Publish an earlier generation of the ontology graph again, as the next\ngeneration, and serve it.\n\nThe generation is named by its ``checkpoint_id`` in the history (GET\n/api/graph/history); its directory must still be in the graph store's\nroot, as retention left it or as a copy put back there under its\n``checkpoint-<id>`` name. It is verified against the manifest digest the\nhistory recorded, published under the writer's lease as the generation\nafter the current head and the first of a new epoch, and served; the\ngeneration it replaces stays in the history and can be restored in turn.\nThe vectors are reconciled with it in the background, and a job checks\nthem against it when it starts.\n\nReturns the new generation's ``checkpoint_id``, ``generation`` and\n``epoch``, and the ``restored_from`` id and ``restored_generation``. 404\nwhen the history has no accepted, retired or lost generation of that id,\nor its directory is not in the store root; 409 when the directory does\nnot verify, or this build cannot read its graph model, relate version or\nstore format; 423 while a job holds the lease; 503 when the app serves\nno graph.",
+        "operationId": "restore_graph_api_graph_restore_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RestoreRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Restore Graph Api Graph Restore Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Restore Graph",
         "tags": [
           "graph"
         ]

@@ -12,7 +12,8 @@
 		"semanticCompilation": ["read", "manage"],
 		"visualization": ["read", "manage"],
 		"pii": ["read", "manage"],
-		"modelInterchange": ["export", "import"]
+		"modelInterchange": ["export", "import"],
+		"checkpoint": ["read", "restore"]
 	},
 	"editor": {
 		"acronym": ["read"],

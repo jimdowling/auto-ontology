@@ -412,6 +412,17 @@ def writing(request: Request) -> Iterator[None]:
         yield
 
 
+def refuse_if_held(request: Request) -> None:
+    """Raise :class:`LeaseHeldError`, answered 423 and naming the holder,
+    when a job holds the lease the app's graph service writes under: for a
+    route that takes the lease itself, so it does not wait the write
+    deadline out for the same refusal. Blocking. In an app without a graph
+    service, checks nothing."""
+    service = _service(request)
+    if service is not None:
+        _refuse_if_held(_writes(request, service))
+
+
 def confirm_writer(request: Request) -> None:
     """Require the write a ``manual`` route entered with :func:`writing` to
     hold the lease still, by the database's clock, right before the route

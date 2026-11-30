@@ -19,7 +19,9 @@ as the graph service does, every :data:`FOLLOW_SECONDS`, and checks a newer
 one out in place of its candidate with what that held unpublished. Those
 refreshes were of edits accepted before the job took the lease, so the
 job's vectors cover them, or name an older graph generation than the one
-served, and then the service reconciles them in the background.
+served, and then the service reconciles them in the background. It does
+the same once the graph serves a generation of a new epoch, which only a
+restore publishes.
 
 **Threads.** The candidate is a :class:`~auto_ontology.store.writer.Writer`
 of the vectors lineage, whose connection lives on its owner thread. Writes
@@ -133,6 +135,9 @@ class VectorsService:
         #: The graph generation the candidate is current for, ``None`` when
         #: unknown: what a publication records.
         self._through: Head | None = None
+        #: The epoch of the graph served when the candidate was last checked
+        #: out or followed a restore.
+        self._epoch: int | None = None
         self._reconcile_due = False
         self._retry_at = 0.0
         self._stopping = threading.Event()
@@ -296,6 +301,7 @@ class VectorsService:
                     self.lineage.store,
                 )
                 self._check_out()
+            self._follow_restore()
             due = self._reconcile_due and time.monotonic() >= self._retry_at
             quiet = (
                 self._dirty_since is not None
@@ -349,6 +355,7 @@ class VectorsService:
         self._dirty_since = None
         built = self._store.state().graph
         served = self._graph.head
+        self._epoch = served.epoch
         if built is not None and built.checkpoint == served.id:
             self._through = served
             self._reconcile_due = False
@@ -356,6 +363,24 @@ class VectorsService:
             self._through = None
             self._reconcile_due = True
             self._retry_at = 0.0
+
+    def _follow_restore(self) -> None:
+        """Make the vectors due for a reconciliation when the graph served
+        is of another epoch than the one they were last made current in: a
+        restore published an earlier generation, which the refreshes since
+        were not about."""
+        served = self._graph.head
+        if served.epoch == self._epoch:
+            return
+        logger.info(
+            "Graph generation %d starts epoch %d: the vectors are reconciled with it",
+            served.generation,
+            served.epoch,
+        )
+        self._epoch = served.epoch
+        self._through = None
+        self._reconcile_due = True
+        self._retry_at = 0.0
 
     def _reopen(self) -> None:
         self._writer.reset()
@@ -368,6 +393,7 @@ class VectorsService:
         graph generation it is current for when that is known. Raises
         :class:`LeaseHeldError` when a job holds the lease; on any other
         failure the head is checked out again and the error raised."""
+        self._follow_restore()
         with leases.held(
             self._lease_name, self._holder, wait_seconds=0, **self._lease_timings
         ) as lease:

@@ -201,6 +201,37 @@ def test_the_stop_publishes_what_the_debounce_had_not(
     assert history.head(VECTORS_STORE).generation == before + 1
 
 
+def test_a_restored_generation_has_its_vectors_reconciled_and_published(
+    app_graph: AppGraph, vectors: VectorsService
+) -> None:
+    """D21: a restore publishes an earlier generation, which the vectors were
+    refreshed away from; they are reconciled with it, and published as
+    built for it."""
+    _until(vectors.ready)
+    shop = _seed(app_graph, vectors)
+    seeded = app_graph.service.head
+    with context.writing(app_graph.service, "later", by="test", vectors=vectors):
+        later = support.node("Term", name="Supplier", description="Sells to us.")
+        context.after_commit(lambda: bound_vectors.refresh({render.TERM: [later]}))
+    assert later in vectors._store.fingerprints(ids=[later])
+
+    restored = app_graph.service.restore(seeded.id)
+
+    def published_for_the_restore() -> bool:
+        head = history.head(VECTORS_STORE)
+        built = vectors._store.state().graph
+        return (
+            built is not None
+            and built.checkpoint == restored.id
+            and vectors._writer.head == head
+            and vectors._dirty_since is None
+        )
+
+    _until(published_for_the_restore)
+    assert vectors._store.fingerprints(ids=[later]) == {}
+    assert shop["Customer"] in vectors._store.fingerprints(ids=[shop["Customer"]])
+
+
 def test_a_chat_worker_searches_the_apps_vectors_and_checks_its_own_generation(
     app_graph: AppGraph, vectors: VectorsService, embedder: FakeEmbedder
 ) -> None:

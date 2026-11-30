@@ -550,7 +550,9 @@ class WarmPool:
     standby of an older one and cold-starts, ``return_alive`` kills a worker
     whose generation was superseded while it answered, and every generation
     the service serves from now on replaces the standby, on a thread of the
-    pool's.
+    pool's. One replacement warms at a time: the generations served while
+    it warms are covered by one more, for the newest, rather than by a
+    worker each, which a burst of edits would otherwise start at once.
     """
 
     def __init__(
@@ -563,6 +565,8 @@ class WarmPool:
         #: Where the workers search the app's vectors.
         self.vectors = vectors
         self._standby: PrewarmedWorker | None = None
+        #: Whether a replacement of the standby is warming; guarded by ``_lock``.
+        self._renewing = False
         self._stop_listening: Callable[[], None] | None = None
         if service is not None:
             self._stop_listening = service.on_served(self._served)
@@ -610,6 +614,11 @@ class WarmPool:
             if stale is not None and stale.generation == head.id:
                 return
             self._standby = None
+            renewing, self._renewing = self._renewing, True
+        if renewing:
+            if stale is not None:
+                threading.Thread(target=stale.kill, daemon=True).start()
+            return
         threading.Thread(target=self._renew, args=(stale,), daemon=True).start()
 
     def _renew(self, stale: PrewarmedWorker | None) -> None:
@@ -617,7 +626,40 @@ class WarmPool:
         # workers' graphs at once.
         if stale is not None:
             stale.kill()
-        self._spawn_sync()
+        while True:
+            try:
+                worker = PrewarmedWorker(self.service, self.vectors)
+            except ServiceStoppedError:
+                with self._lock:
+                    self._renewing = False
+                return
+            ready = worker.drain_until_ready()
+            with self._lock:
+                kept = ready and self._standby is None and self._current(worker)
+                if kept:
+                    self._standby = worker
+                again = ready and self._standby is None and self._superseded(worker)
+                if not again:
+                    self._renewing = False
+            if kept:
+                return
+            if not ready:
+                logger.error(
+                    "Standby chat worker failed to start: %s", worker.startup_error
+                )
+            worker.kill()
+            if not again:
+                return
+
+    def _superseded(self, worker: PrewarmedWorker) -> bool:
+        """Whether the service serves another generation than ``worker``
+        reads; never once the service has stopped."""
+        if self.service is None:
+            return False
+        try:
+            return worker.generation != self.service.head.id
+        except ServiceStoppedError:
+            return False
 
     def acquire(self) -> PrewarmedWorker:
         with self._lock:

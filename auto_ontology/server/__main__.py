@@ -29,6 +29,8 @@ logger = logging.getLogger(__name__)
 from auto_ontology.version import get_app_version  # noqa: E402
 from auto_ontology.dal import close_store  # noqa: E402
 from auto_ontology.dal.schema_version import require_current_schema  # noqa: E402
+from auto_ontology.hopsworks import ontology_store  # noqa: E402
+from auto_ontology.infra import chat_files  # noqa: E402
 from auto_ontology.server.chat.router import router as chat_router  # noqa: E402
 from auto_ontology.server.chat.worker import (  # noqa: E402
     shutdown_pool,
@@ -93,6 +95,9 @@ async def lifespan(_app: FastAPI):
     # Here rather than in `create_app`: the OpenAPI spec generator builds the
     # app with no database at all, and the lifespan runs only when it is served.
     _prepare_store_on_hopsworks()
+    # Before anything is served: a system whose directory may not hold chat
+    # transcripts does not start.
+    chat_files.install(ontology_store.chat_files())
     graph_lifecycle.start(_app)
     # The workers read the generations this service serves, and search the
     # app's vectors; the pool is shut down before the service stops.
@@ -103,6 +108,7 @@ async def lifespan(_app: FastAPI):
         # Tear down warm subprocesses before exiting so we don't leak them.
         shutdown_pool()
         graph_lifecycle.stop(_app)
+        chat_files.install(None)
         close_store()
 
 

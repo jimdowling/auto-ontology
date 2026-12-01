@@ -3,7 +3,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """An answer's sources on the chat's final event and in the conversation's
-history, through the app's identity check, against the session's store."""
+history, through the app's identity check, against the session's store and
+chat files in a directory of the test's own."""
 
 from __future__ import annotations
 
@@ -108,7 +109,7 @@ class Pool:
 
 
 @pytest.fixture(autouse=True)
-def require_store() -> None:
+def require_store(chat_directory: Any) -> None:
     if not os.environ.get("MYSQL_USER"):
         pytest.skip("MYSQL_* not set")
 

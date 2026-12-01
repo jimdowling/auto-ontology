@@ -9,8 +9,9 @@ SPDX-License-Identifier: Apache-2.0
 `auto_ontology/dal/` and `auto_ontology/catalog/store/` reach the ontology,
 a relate store, through `store/context.py` and `store/cypher.py` only;
 `session`, `ops`, `migrations`, `schema`, `schema_version` and the
-configurations, prompts and analytics of `settings` are RonDB's operational
-tables. Each module was ported from a SQL body, which stays the specification
+configurations and prompts of `settings` are RonDB's operational tables; the
+analytics `settings` lists are files (`auto_ontology/infra/chat_files.py`).
+Each module was ported from a SQL body, which stays the specification
 of what SQL did without being asked: it is in the history at the parent of the
 move, and the named cases (`tests/test_*_named_cases.py`) pin each of those
 guarantees. When you add or change a function:

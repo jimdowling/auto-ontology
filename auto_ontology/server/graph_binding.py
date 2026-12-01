@@ -17,7 +17,8 @@ with what :func:`bind_graph` gives it:
           accepted, before the response is sent
   manual  nothing: the route binds itself with :func:`writing` and
           :func:`reading`, around the part of its work that needs the graph
-  none    nothing: the route touches RonDB only, or no store
+  none    nothing: the route touches RonDB or the chat files only, or no
+          store
 
 Each binding carries the app's vectors (``app.state.vectors``), searched by
 the request and refreshed by its writes' effects.

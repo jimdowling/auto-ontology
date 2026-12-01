@@ -38,8 +38,9 @@ for a domain:
 The operational tables are RonDB's: ``schema`` holds their SQLAlchemy Core
 metadata, ``session`` the pooled engine, ``ops`` the write idioms MySQL lacks
 (``RETURNING``, targeted upserts), ``migrations`` the recorded schema steps and
-``schema_version`` the check of them; ``settings`` keeps its configurations,
-prompts and analytics there.
+``schema_version`` the check of them; ``settings`` keeps its configurations
+and prompts there, and lists the questions' analytics from the chat files
+(:mod:`auto_ontology.infra.chat_files`).
 """
 
 from __future__ import annotations

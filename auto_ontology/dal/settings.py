@@ -4,11 +4,13 @@
 
 """Instance settings: configuration flags, acronyms and custom prompts.
 
-Configurations, prompts and the questions' analytics are RonDB tables, which
-any member writes at any moment: upstream the frontend owned them through
-Prisma, on Hopsworks they are app tables and the API serves them.
-Configuration values are strings: flags are ``"true"``/``"false"``, numbers
-are decimal integer strings.
+Configurations and prompts are RonDB tables, which any member writes at any
+moment: upstream the frontend owned them through Prisma, on Hopsworks they
+are app tables and the API serves them. Configuration values are strings:
+flags are ``"true"``/``"false"``, numbers are decimal integer strings.
+
+The questions' analytics are files beside the chat transcripts
+(:mod:`auto_ontology.infra.chat_files`), and are listed from here.
 
 Acronyms are part of the ontology, on the relate store: an acronym is a name,
 unique and exact, and its expansion.
@@ -18,12 +20,13 @@ from __future__ import annotations
 
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import select
 
 from auto_ontology.dal import ops
 from auto_ontology.dal import schema as s
 from auto_ontology.dal.session import store, write_transaction
 from auto_ontology.dal.types import new_id, utcnow
+from auto_ontology.infra import chat_files
 from auto_ontology.store import cypher, graph_schema
 
 _ACRONYM = graph_schema.node(graph_schema.ACRONYM)
@@ -132,21 +135,12 @@ def get_prompt(prompt_id: str) -> dict[str, Any] | None:
 def list_analytics(
     since: Any, skip: int, limit: int | None
 ) -> tuple[list[dict[str, Any]], int]:
-    """Questions asked since ``since``, newest first, paged; and their total."""
-    table = s.conversation_analytics
-    where = table.c.question_timestamp >= since
-    total = store().query_read(
-        select(func.count().label("n")).select_from(table).where(where)
-    )[0]["n"]
-    query = (
-        select(*table.c)
-        .where(where)
-        .order_by(table.c.question_timestamp.desc())
-        .offset(skip)
-    )
-    if limit is not None:
-        query = query.limit(limit)
-    return store().query_read(query), int(total)
+    """Questions asked since ``since``, newest first, paged; and their total.
+
+    Raises :class:`~auto_ontology.infra.chat_files.ChatFilesNotInstalledError`
+    in a process that keeps no chat files.
+    """
+    return chat_files.files().questions(since, skip, limit)
 
 
 def create_prompt(content: str) -> dict[str, Any]:

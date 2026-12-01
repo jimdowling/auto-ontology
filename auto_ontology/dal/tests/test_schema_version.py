@@ -137,9 +137,11 @@ def test_schema_state_reports_the_steps_still_to_apply(monkeypatch) -> None:
     assert state.expected == ids[-1]
 
 
-#: What a database built before the ontology moved to the relate store
-#: recorded and this build no longer has: the ontology tables' creates and
-#: the three alterations of them (plan D30).
+#: What a database built by an earlier build recorded and this build no
+#: longer has: the ontology tables' creates and the three alterations of
+#: them, from before the ontology moved to the relate store (plan D30), and
+#: the chat transcript and analytics tables with their alteration, from
+#: before they became files (plan D50).
 _RETIRED = (
     "create:catalog_database",
     "create:term",
@@ -147,6 +149,9 @@ _RETIRED = (
     "alter:catalog_column:distinct_ratio",
     "alter:term:generation_status",
     "alter:custom_analysis:suggestions",
+    "create:messages",
+    "create:conversation_analytics",
+    "alter:messages:sources",
 )
 
 
@@ -158,6 +163,27 @@ def test_a_database_that_recorded_the_retired_steps_is_current(monkeypatch) -> N
 
     assert state.current, state.detail
     assert state.applied == ids[-1]
+
+
+def test_migrating_a_database_that_recorded_the_retired_steps_runs_nothing(
+    monkeypatch,
+) -> None:
+    """The app of a system built before a table was retired starts: no step
+    is missing, and the retired table is left where it is, unused."""
+    ids = [step.id for step in migrations.steps()]
+    asked: list[str] = []
+
+    class Recording:
+        def create_table(self, name: str, definition: str) -> None:
+            asked.append(name)
+
+        def alter_table(self, name: str, alteration: str) -> None:
+            asked.append(name)
+
+    monkeypatch.setattr(migrations, "applied_steps", lambda: {*ids, *_RETIRED})
+    assert migrations.migrate(Recording()) == []
+    # Only the idempotent create of the table the steps are recorded in.
+    assert asked == [migrations.steps()[0].table]
 
 
 def test_a_migrated_store_is_current() -> None:

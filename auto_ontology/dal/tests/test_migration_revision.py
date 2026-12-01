@@ -73,22 +73,35 @@ def test_every_string_column_states_its_character_set() -> None:
 
 
 def test_a_create_carries_the_tables_indexes() -> None:
-    messages = next(
-        step for step in migrations.steps() if step.table == s.messages.name
+    checkpoints = next(
+        step for step in migrations.steps() if step.table == s.ontology_checkpoint.name
     )
     assert (
-        "INDEX `ix_messages_conversation_id_created_at` "
-        "(`conversation_id`, `created_at`)" in messages.sql
+        "INDEX `ix_ontology_checkpoint_store_state` (`store`, `state`)"
+        in checkpoints.sql
     )
 
 
 def test_what_an_alteration_adds_stays_out_of_the_create() -> None:
     """A create's text is frozen: the alteration adds the column."""
     by_id = {step.id: step for step in migrations.steps()}
-    create = by_id["create:messages"].sql
-    alter = by_id["alter:messages:sources"].sql
-    assert "sources" not in create
-    assert "ADD COLUMN `sources`" in alter
+    create = by_id["create:job_lease"].sql
+    alter = by_id["alter:job_lease:token"].sql
+    assert "token" not in create
+    assert "ADD COLUMN `token`" in alter
+
+
+def test_the_chat_transcripts_have_no_table() -> None:
+    """A conversation keeps its row; its messages and the questions'
+    analytics are files (plan D50), and their steps went with the tables."""
+    ids = {step.id for step in migrations.steps()}
+    assert "create:conversations" in ids
+    assert not ids & {
+        "create:messages",
+        "create:conversation_analytics",
+        "alter:messages:sources",
+    }
+    assert not hasattr(s, "messages") and not hasattr(s, "conversation_analytics")
 
 
 def test_every_alteration_step_is_named_in_the_schema() -> None:

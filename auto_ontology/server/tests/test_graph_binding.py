@@ -30,6 +30,7 @@ from auto_ontology.store.testing import AppGraph
 #: Why a route's kind is not the one its method suggests (GET reads, every
 #: other method writes).
 _RONDB = "reads or writes RonDB only"
+_CHATS = "reads or writes a conversation's row in RonDB and the chat files"
 _NO_STORE = "touches no store: identity, project members, or a job start"
 _POST_READS = "a POST that only reads the graph"
 _ALIAS_DECISION = (
@@ -38,10 +39,12 @@ _ALIAS_DECISION = (
     "resolve job rewrites under the same lease"
 )
 EXCEPTIONS: dict[str, str] = {
-    "GET /api/analytics": _RONDB,
+    "GET /api/analytics": "reads the chat files only",
     "GET /api/chat/watch": "the chat runs this process holds",
     "POST /api/chat/cancel": "the chat runs this process holds",
-    "POST /api/chat/completions": _POST_READS + "; the transcript is in RonDB",
+    "POST /api/chat/completions": (
+        _POST_READS + "; the transcript is in the chat files"
+    ),
     "GET /api/configurations/distinct-value-probing": _RONDB,
     "PUT /api/configurations/distinct-value-probing": _RONDB,
     "GET /api/configurations/entity-resolution-pii": _RONDB,
@@ -56,10 +59,10 @@ EXCEPTIONS: dict[str, str] = {
     "PUT /api/configurations/visualization": _RONDB,
     "GET /api/conversations": _RONDB,
     "POST /api/conversations": _RONDB,
-    "GET /api/conversations/{}": _RONDB,
+    "GET /api/conversations/{}": _CHATS,
     "PATCH /api/conversations/{}": _RONDB,
-    "DELETE /api/conversations/{}": _RONDB,
-    "POST /api/conversations/{}/messages": _RONDB,
+    "DELETE /api/conversations/{}": _CHATS,
+    "POST /api/conversations/{}/messages": _CHATS,
     "GET /api/custom-prompts": _RONDB,
     "POST /api/custom-prompts": _RONDB,
     "GET /api/custom-prompts/{}": _RONDB,

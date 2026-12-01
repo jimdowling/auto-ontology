@@ -8,11 +8,12 @@ metadata, no ORM.
 The ontology itself is in the relate store (:mod:`auto_ontology.store`, its
 labels and steps in :mod:`auto_ontology.store.graph_schema`). RonDB keeps what
 any member or job writes at any moment, outside the ontology's generations:
-configurations, prompts, chats and their analytics, the job lease, the
+configurations, prompts, one row per chat conversation, the job lease, the
 accepted history of the graph and of its vectors (``ontology_checkpoint``),
 the description-suggestion cache, the compile history, the schema steps, and
 the conversation transcript tables, which the fork does not offer (plan D30) and
-keeps as they were.
+keeps as they were. A chat's messages and the questions' analytics are files
+(:mod:`auto_ontology.infra.chat_files`, plan D50).
 
 The store is RonDB through the MySQL protocol. On Hopsworks the tables belong
 to the ontology app and are created through the platform's app-tables API by
@@ -537,6 +538,10 @@ semantic_compilation_history = _table(
 # Chat and settings (owned by Prisma upstream)
 # ---------------------------------------------------------------------------
 
+# One small row per conversation: who owns it, its title and its times, which
+# answers the conversation list and the ownership check. Its messages are
+# files, and so are the questions' analytics (auto_ontology.infra.chat_files,
+# plan D50): they grow with use and an answer keeps its result rows.
 conversations = _table(
     "conversations",
     _id(),
@@ -546,29 +551,6 @@ conversations = _table(
     Column("created_at", UTCDateTime, nullable=False, server_default=_NOW),
     Column(
         "updated_at", UTCDateTime, nullable=False, server_default=_NOW, onupdate=utcnow
-    ),
-)
-
-# No foreign key to `conversations`: the turns hold long text, and NDB refuses
-# TEXT on the child of a cascading foreign key, so the DAL deletes a
-# conversation's messages itself.
-messages = _table(
-    "messages",
-    _id(),
-    Column("conversation_id", ID, nullable=False),
-    Column("role", SHORT, nullable=False),
-    Column("content", MEDIUMTEXT, nullable=False, default=""),
-    Column("sql_code", Text, nullable=True),
-    Column("sql_response", MEDIUMTEXT, nullable=True),
-    Column("created_at", UTCDateTime, nullable=False, server_default=_NOW),
-    # Where an assistant answer came from and when, an
-    # `auto_ontology.server.models.AnswerSources` as JSON. Null on every other
-    # message and on an answer stored before the column existed.
-    Column(
-        "sources",
-        JSONValue(medium=True),
-        nullable=True,
-        info={ADDED_BY: "alter:messages:sources"},
     ),
 )
 
@@ -585,18 +567,6 @@ configurations = _table(
     Column(
         "updated_at", UTCDateTime, nullable=False, server_default=_NOW, onupdate=utcnow
     ),
-)
-
-conversation_analytics = _table(
-    "conversation_analytics",
-    _id(),
-    Column("user_id", ID, nullable=False),
-    Column("source", SHORT, nullable=False, server_default=text("'app'")),
-    Column("question", Text, nullable=False, default=""),
-    Column("question_timestamp", UTCDateTime, nullable=False, server_default=_NOW),
-    Column("response", MEDIUMTEXT, nullable=True),
-    Column("response_timestamp", UTCDateTime, nullable=True),
-    Column("sql", Text, nullable=True),
 )
 
 # Pipeline jobs take a lease before they touch the catalog, so a scheduled run
@@ -677,12 +647,6 @@ schema_version = _table(
 
 Index("ix_conversations_user_id", conversations.c.user_id)
 Index(
-    "ix_messages_conversation_id_created_at",
-    messages.c.conversation_id,
-    messages.c.created_at,
-)
-Index("ix_conversation_analytics_user_id", conversation_analytics.c.user_id)
-Index(
     "ix_ontology_checkpoint_store_state",
     ontology_checkpoint.c.store,
     ontology_checkpoint.c.state,
@@ -716,12 +680,10 @@ __all__ = [
     "TABLE_PREFIX",
     "configurations",
     "conversation",
-    "conversation_analytics",
     "conversation_edge",
     "conversation_node",
     "conversations",
     "job_lease",
-    "messages",
     "ontology_checkpoint",
     "prompts",
     "schema_version",

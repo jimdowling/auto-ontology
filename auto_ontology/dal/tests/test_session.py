@@ -2,7 +2,7 @@
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Transaction semantics for the Postgres DAL.
+"""Transaction semantics for the DAL's store.
 
 Runs against a **real
 database** rather than a ``MagicMock``. Mocking here would prove only that
@@ -14,10 +14,7 @@ wrong: concurrent threads must get genuinely separate transactions (ingestion
 fans out over a ``ThreadPoolExecutor``), and a spawned subprocess must not
 inherit pooled sockets (the chat worker is a separate process).
 
-Needs a migrated database and skips without one::
-
-    docker compose up -d postgres
-    uv run alembic upgrade head
+Needs a store and skips without one; see :mod:`auto_ontology.conftest`.
 """
 
 from __future__ import annotations
@@ -30,7 +27,10 @@ import pytest
 
 pytest.importorskip("sqlalchemy")
 
+from auto_ontology.dal import schema as s  # noqa: E402
 from auto_ontology.dal import session as pg_session  # noqa: E402
+from auto_ontology.dal.types import new_id  # noqa: E402
+from auto_ontology.infra.mysql import mysql_url  # noqa: E402
 
 
 def _unique(prefix: str) -> str:
@@ -39,37 +39,37 @@ def _unique(prefix: str) -> str:
 
 @pytest.fixture(scope="module", autouse=True)
 def require_database():
-    if not os.environ.get("POSTGRES_USER"):
-        pytest.skip("POSTGRES_* not set")
+    if not os.environ.get("MYSQL_USER"):
+        pytest.skip("MYSQL_* not set")
     try:
         rows = pg_session.store().query_read("SELECT 1 AS ok")
         assert rows == [{"ok": 1}]
-        pg_session.store().query_read("SELECT 1 FROM term LIMIT 1")
+        pg_session.store().query_read(f"SELECT 1 FROM {s.prompts.name} LIMIT 1")
     except Exception as exc:  # noqa: BLE001 — unmigrated or unreachable
-        pytest.skip(
-            f"auto_ontology schema unavailable (run alembic upgrade head): {exc}"
-        )
+        pytest.skip(f"auto_ontology schema unavailable: {exc}")
     yield
     pg_session.dispose_engine()
 
 
 @pytest.fixture(autouse=True)
-def clean_terms():
+def clean_rows():
     """Remove anything a test inserted, whatever it did to the transaction."""
     yield
-    pg_session.store().query_write("DELETE FROM term WHERE name LIKE 'tx-test-%'")
-
-
-def _insert_term(name: str) -> None:
     pg_session.store().query_write(
-        "INSERT INTO term (name, description) VALUES (:name, 'transaction test')",
-        {"name": name},
+        f"DELETE FROM {s.prompts.name} WHERE content LIKE 'tx-test-%'"
     )
 
 
-def _term_exists(name: str) -> bool:
+def _insert_row(name: str) -> None:
+    pg_session.store().query_write(
+        f"INSERT INTO {s.prompts.name} (id, content) VALUES (:id, :name)",
+        {"id": new_id(), "name": name},
+    )
+
+
+def _row_exists(name: str) -> bool:
     rows = pg_session.store().query_read(
-        "SELECT 1 AS found FROM term WHERE name = :name",
+        f"SELECT 1 AS found FROM {s.prompts.name} WHERE content = :name",
         {"name": name},
     )
     return bool(rows)
@@ -78,8 +78,8 @@ def _term_exists(name: str) -> bool:
 def test_commits_on_clean_exit() -> None:
     name = _unique("tx-test-commit")
     with pg_session.write_transaction():
-        _insert_term(name)
-    assert _term_exists(name)
+        _insert_row(name)
+    assert _row_exists(name)
 
 
 def test_rolls_back_on_exception() -> None:
@@ -87,11 +87,11 @@ def test_rolls_back_on_exception() -> None:
     first, second = _unique("tx-test-rollback-a"), _unique("tx-test-rollback-b")
     with pytest.raises(RuntimeError):
         with pg_session.write_transaction():
-            _insert_term(first)
-            _insert_term(second)
+            _insert_row(first)
+            _insert_row(second)
             raise RuntimeError("boom")
-    assert not _term_exists(first)
-    assert not _term_exists(second)
+    assert not _row_exists(first)
+    assert not _row_exists(second)
 
 
 def test_nesting_reuses_the_outermost_transaction() -> None:
@@ -103,19 +103,19 @@ def test_nesting_reuses_the_outermost_transaction() -> None:
     outer, inner = _unique("tx-test-outer"), _unique("tx-test-inner")
     with pytest.raises(RuntimeError):
         with pg_session.write_transaction():
-            _insert_term(outer)
+            _insert_row(outer)
             with pg_session.write_transaction():
-                _insert_term(inner)
+                _insert_row(inner)
             raise RuntimeError("fail after the inner block returned")
     # The inner block exiting cleanly must not have committed on its own.
-    assert not _term_exists(outer)
-    assert not _term_exists(inner)
+    assert not _row_exists(outer)
+    assert not _row_exists(inner)
 
 
 def test_store_autocommits_outside_a_scope() -> None:
     name = _unique("tx-test-autocommit")
-    _insert_term(name)
-    assert _term_exists(name)
+    _insert_row(name)
+    assert _row_exists(name)
 
 
 def test_contextvar_is_cleared_after_failure() -> None:
@@ -147,12 +147,12 @@ def test_concurrent_threads_get_separate_transactions() -> None:
 
     def commit_one() -> None:
         with pg_session.write_transaction():
-            _insert_term(committed)
+            _insert_row(committed)
 
     def fail_one() -> None:
         try:
             with pg_session.write_transaction():
-                _insert_term(rolled_back)
+                _insert_row(rolled_back)
                 raise RuntimeError("boom")
         except RuntimeError:
             pass
@@ -162,8 +162,8 @@ def test_concurrent_threads_get_separate_transactions() -> None:
         for future in futures:
             future.result()
 
-    assert _term_exists(committed), "a sibling thread's rollback discarded this"
-    assert not _term_exists(rolled_back)
+    assert _row_exists(committed), "a sibling thread's rollback discarded this"
+    assert not _row_exists(rolled_back)
 
 
 def test_many_concurrent_readers_do_not_exhaust_the_pool() -> None:
@@ -184,6 +184,6 @@ def test_dispose_engine_is_idempotent() -> None:
     assert pg_session.store().query_read("SELECT 1 AS ok") == [{"ok": 1}]
 
 
-def test_url_is_pinned_to_psycopg3() -> None:
-    """A bare postgresql:// URL resolves to psycopg2, which is not installed."""
-    assert pg_session.sqlalchemy_url().startswith("postgresql+psycopg://")
+def test_url_is_pinned_to_pymysql() -> None:
+    """A bare mysql:// URL resolves to mysqlclient, which is not installed."""
+    assert mysql_url().drivername == "mysql+pymysql"

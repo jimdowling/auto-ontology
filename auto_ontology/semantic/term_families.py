@@ -34,7 +34,7 @@ members of sibling families with the same ``base_name``.
 from __future__ import annotations
 
 import logging
-import re
+import unicodedata
 from collections import defaultdict
 from dataclasses import dataclass, field
 from itertools import combinations
@@ -43,11 +43,9 @@ from typing import Any
 from auto_ontology.dal.term_families import (
     fetch_family_candidates,
     fetch_family_edges,
-    fetch_table_families,
     replace_term_families,
 )
-from auto_ontology.dal.terms import fetch_terms_and_attributes_for_table
-from auto_ontology.semantic.embed import SemanticEmbedder
+from auto_ontology.semantic.deterministic import _words
 
 logger = logging.getLogger(__name__)
 
@@ -85,13 +83,34 @@ class _Table:
     term_ids: list[str] = field(default_factory=list)
 
 
+def _fold(name: str) -> str:
+    """*name* upper-cased and in NFC, the form every comparison is made in.
+
+    NFC before upper-casing, so a name stored decomposed and the same name
+    stored precomposed compare equal, and after it as well: upper-casing a
+    few characters yields a base letter plus a combining mark, and NFC
+    composes those again where a precomposed character exists. Both passes
+    are needed. Upper-casing ``α`` + U+0345 + U+0301 turns the combining
+    iota into a letter ahead of the accent, and a single NFC afterwards
+    can no longer compose the result, while the precomposed form gives
+    ``ΆΙ``.
+    """
+    return unicodedata.normalize("NFC", unicodedata.normalize("NFC", name).upper())
+
+
 def _tokens(name: str) -> list[str]:
-    return [t for t in re.split(r"[^A-Za-z0-9]+", name.upper()) if t]
+    """The words of *name*: letters, digits and combining marks in any script.
+
+    An ASCII-only split used to drop or cut non-ASCII words, so ``V1_고객``
+    had one token and no prefix, and ``OLD_SOCIÉTÉ`` became ``OLD`` and
+    ``SOCI_T``.
+    """
+    return _words(_fold(name))
 
 
 def _strip_prefix(name: str, prefix: str) -> str:
     """*name* upper-cased, without a leading ``<prefix>_``."""
-    upper = name.upper()
+    upper = _fold(name)
     lead = f"{prefix}_"
     return upper[len(lead) :] if upper.startswith(lead) and upper != lead else upper
 
@@ -265,15 +284,12 @@ def _expand(seeds: set[str], neighbours: dict[str, set[str]]) -> set[str]:
     return found
 
 
-def resolve_term_families(
-    database_name: str, embedder: SemanticEmbedder | None = None
-) -> int:
+def resolve_term_families(database_name: str) -> int:
     """Recompute the term families of *database_name*; return how many exist.
 
-    A ColumnAttribute's embedding names its family, so with an *embedder* the
-    attributes of every table whose family changed are re-embedded.
+    A ColumnAttribute's vector names its family: compilation refreshes the
+    database's vectors after this, before key inference.
     """
-    before = _table_prefixes(database_name) if embedder is not None else {}
     families = detect_term_families(
         fetch_family_candidates(database_name),
         fetch_family_edges(database_name),
@@ -298,42 +314,4 @@ def resolve_term_families(
         linked,
         database_name,
     )
-    if embedder is not None:
-        _reembed_moved_tables(database_name, before, embedder)
     return len(families)
-
-
-def _table_prefixes(database_name: str) -> dict[str, str]:
-    prefixes: dict[str, str] = {}
-    for row in fetch_table_families(database_name):
-        current = prefixes.get(row["table_id"])
-        if current is None or row["prefix"] < current:
-            prefixes[row["table_id"]] = row["prefix"]
-    return prefixes
-
-
-def _reembed_moved_tables(
-    database_name: str, before: dict[str, str], embedder: SemanticEmbedder
-) -> None:
-    after = _table_prefixes(database_name)
-    moved = sorted(
-        t for t in before.keys() | after.keys() if before.get(t) != after.get(t)
-    )
-    for table_id in moved:
-        try:
-            _, attrs = fetch_terms_and_attributes_for_table(table_id)
-            for attr in attrs:
-                embedder.vdb.delete_by_id(attr["id"])
-            embedder.embed_column_attributes(attrs)
-        except Exception:
-            logger.warning(
-                "re-embedding table %s after its family changed failed",
-                table_id,
-                exc_info=True,
-            )
-    if moved:
-        logger.info(
-            "resolve_term_families: re-embedded the attributes of %d table(s) "
-            "whose family changed",
-            len(moved),
-        )

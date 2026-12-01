@@ -17,6 +17,11 @@ signature, and fails when the two disagree.
 Regenerate after an *intentional* signature change::
 
     uv run python -m auto_ontology.dal.tests.test_dal_surface
+
+The snapshot was RonDB's surface until the ontology moved to the relate
+store; the move kept it, apart from the functions whose arguments or results
+were SQL and the reset's graph and vector halves (plan D18, part 1), and
+regenerated it then.
 """
 
 from __future__ import annotations
@@ -65,16 +70,16 @@ def _describe(obj: Any) -> str:
         return "callable(?)"
 
 
-#: ``<... object at 0x7f...>`` — a default argument that is an object without a
-#: ``__repr__`` renders its address, which differs every process. A snapshot
-#: containing one can never match itself, so the address is normalised away and
-#: the type name kept. ``sql_fragments`` defaults to a ``Table``, whose repr is
-#: full of these.
-_ADDRESS = re.compile(r" object at 0x[0-9a-f]+")
+#: ``<... object at 0x7f...>``, ``<function new_id at 0x7f...>`` — a default
+#: argument without its own ``__repr__`` renders its address, which differs
+#: every process. A snapshot containing one can never match itself, so the
+#: address is normalised away and the name kept. ``sql_fragments`` defaults to a
+#: ``Table``, whose repr is full of these.
+_ADDRESS = re.compile(r" at 0x[0-9a-f]+")
 
 
 def _stable(signature: str) -> str:
-    return _ADDRESS.sub(" object", signature)
+    return _ADDRESS.sub("", signature)
 
 
 def _public_surface(module: Any) -> dict[str, str]:

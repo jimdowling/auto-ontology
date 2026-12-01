@@ -6,43 +6,22 @@
 
 from __future__ import annotations
 
-from unittest.mock import MagicMock, patch
+from collections.abc import Callable
+from unittest.mock import patch
 
 from auto_ontology.server.custom_analyses import service
 
 
-@patch("auto_ontology.server.custom_analyses.service.embed_custom_analyses")
-@patch("auto_ontology.server.custom_analyses.service.fetch_database_name_for_analysis")
-@patch("auto_ontology.vdb.get_semantic_vdb")
-@patch("auto_ontology.utils.get_embed_params")
-def test_embed_scopes_the_row_to_the_referenced_database(
-    _embed_params: MagicMock,
-    _vdb: MagicMock,
-    fetch_database: MagicMock,
-    embed: MagicMock,
-) -> None:
-    fetch_database.return_value = "WWI"
+def test_a_write_refreshes_the_analysis_vector_once_it_is_accepted() -> None:
+    effects: list[Callable[[], object]] = []
 
-    service._embed_analysis("analysis-1")
+    with (
+        patch.object(service.graph_binding, "after_commit", effects.append),
+        patch.object(service.bound_vectors, "refresh") as refresh,
+    ):
+        service._refresh_vector("analysis-1")
+        refresh.assert_not_called()
+        for effect in effects:
+            effect()
 
-    assert embed.call_count == 1
-    assert embed.call_args.kwargs["database_name"] == "WWI"
-    assert embed.call_args.kwargs["analysis_id"] == "analysis-1"
-
-
-@patch("auto_ontology.server.custom_analyses.service.embed_custom_analyses")
-@patch("auto_ontology.server.custom_analyses.service.fetch_database_name_for_analysis")
-@patch("auto_ontology.vdb.get_semantic_vdb")
-@patch("auto_ontology.utils.get_embed_params")
-def test_unresolvable_database_still_embeds_but_warns(
-    _embed_params: MagicMock,
-    _vdb: MagicMock,
-    fetch_database: MagicMock,
-    embed: MagicMock,
-) -> None:
-    fetch_database.return_value = None
-
-    service._embed_analysis("analysis-3")
-
-    assert embed.call_count == 1
-    assert embed.call_args.kwargs["database_name"] is None
+    refresh.assert_called_once_with({"CustomAnalysis": ["analysis-1"]})

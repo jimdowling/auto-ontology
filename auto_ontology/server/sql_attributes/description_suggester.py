@@ -11,10 +11,8 @@ import logging
 from langchain_core.messages import HumanMessage, SystemMessage
 from pydantic import BaseModel, ConfigDict, Field
 
-from auto_ontology.dal.sql_attributes import (
-    get_full_sql_attribute_by_id,
-    set_sql_attribute_description_suggestion,
-)
+from auto_ontology.dal.sql_attributes import get_full_sql_attribute_by_id
+from auto_ontology.server.sql_attributes import suggestion_cache
 from auto_ontology.utils.llm_invoke import get_llm_client, invoke_with_structured_output
 
 logger = logging.getLogger(__name__)
@@ -76,10 +74,11 @@ def suggest_sql_attribute_description(attr_id: str) -> str | None:
     """Return a cached or freshly-generated description suggestion for a SqlAttribute.
 
     Reads the attribute's name, parent Term, and SQL from the store via
-    :func:`get_full_sql_attribute_by_id`. When a ``description_suggestion``
-    is already stored on the node, it is returned as-is (no LLM call).
-    Otherwise the LLM drafts one, it is persisted on the node via
-    :func:`set_sql_attribute_description_suggestion`, and returned.
+    :func:`get_full_sql_attribute_by_id`. When a suggestion is already
+    cached, it is returned as-is (no LLM call). Otherwise the LLM drafts one,
+    it is cached, and returned. The cache is RonDB's
+    ``sql_attribute_suggestion``, keyed by the input's fingerprint
+    (:mod:`.suggestion_cache`), so reading a suggestion writes no graph.
 
     Returns ``None`` when the attribute doesn't exist or the LLM call
     fails/returns nothing usable — callers should treat that as "no
@@ -89,14 +88,14 @@ def suggest_sql_attribute_description(attr_id: str) -> str | None:
     if row is None:
         return None
 
-    cached = row.get("description_suggestion")
-    if cached:
-        return cached
-
     prompt = (
         f"The attribute: '{row.get('name', '')}', "
         f"the term that contains the attribute: '{row.get('term_name', '')}'."
     )
+    input_fingerprint = suggestion_cache.fingerprint(_SYSTEM_PROMPT, prompt)
+    cached = suggestion_cache.cached(attr_id, input_fingerprint)
+    if cached:
+        return cached
 
     llm = get_llm_client(temperature=0.0, max_tokens=400)
     response = invoke_with_structured_output(
@@ -111,5 +110,5 @@ def suggest_sql_attribute_description(attr_id: str) -> str | None:
     if not suggestion:
         return None
 
-    set_sql_attribute_description_suggestion(attr_id, suggestion)
+    suggestion_cache.remember(attr_id, input_fingerprint, suggestion)
     return suggestion

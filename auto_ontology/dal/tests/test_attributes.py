@@ -12,105 +12,89 @@ to each other.** It is a wrong answer that looks completely reasonable — a joi
 
 from __future__ import annotations
 
-import os
-import uuid
-
 import pytest
 
-pytest.importorskip("sqlalchemy")
-
-from sqlalchemy import select  # noqa: E402
-
-from auto_ontology.dal import attributes as a  # noqa: E402
-from auto_ontology.dal import schema as s  # noqa: E402
-from auto_ontology.dal.session import store  # noqa: E402
-from auto_ontology.dal.tags import PII_TAG_NAME, get_or_create_tag  # noqa: E402
-from auto_ontology.semantic.constants import SEMANTIC_SOURCE  # noqa: E402
-
-
-@pytest.fixture(scope="module", autouse=True)
-def require_schema():
-    if not os.environ.get("POSTGRES_USER"):
-        pytest.skip("POSTGRES_* not set")
-    try:
-        store().query_read("SELECT 1 FROM catalog_table LIMIT 1")
-    except Exception as exc:  # noqa: BLE001
-        pytest.skip(f"auto_ontology schema unavailable (alembic upgrade head): {exc}")
-
-
-def _add(table, **values) -> str:
-    return store().query_write(table.insert().values(**values).returning(table.c.id))[
-        0
-    ]["id"]
-
-
-def _link(table, **values) -> None:
-    store().query_write(table.insert().values(**values))
+from auto_ontology.dal import attributes as a
+from auto_ontology.dal import datasources as d
+from auto_ontology.dal import term_families as tf
+from auto_ontology.dal import terms as t
+from auto_ontology.dal.tags import PII_TAG_NAME, TARGET_COLUMN, get_or_create_tag
+from auto_ontology.dal.tests.builders import Ontology
+from auto_ontology.retrieval.text_to_sql.react import catalog as react_catalog
+from auto_ontology.retrieval.text_to_sql.react.context import ToolContext
 
 
 class World:
-    def __init__(self, prefix: str, database: str = "shopdb") -> None:
-        self.prefix = prefix
+    """Named catalog and semantic objects of one test, built through
+    :class:`~auto_ontology.dal.tests.builders.Ontology`.
+
+    Every Term represents ``glossary``, a table with no columns. An attribute
+    without an owner sits on a column of it that is then dropped.
+    """
+
+    def __init__(self, ontology: Ontology, database: str = "shopdb") -> None:
+        self.ontology = ontology
+        self.prefix = ontology.prefix
         self.databases: dict[str, str] = {}
         self.schemas: dict[str, str] = {}
         self.tables: dict[str, str] = {}
         self.columns: dict[str, str] = {}
+        self.terms: dict[str, str] = {}
         self.attributes: dict[str, str] = {}
-        # Cleaned up by id, not by name pattern: `update_column_attribute`
-        # renames rows, and a renamed row no longer matches the prefix -- which
-        # leaks it into the next test and collides on the 5-part merge key.
-        self.created: list[tuple] = []
         self.database(database)
+        self._glossary = ontology.table(self.schemas[database], "glossary")
 
     def database(self, name: str) -> str:
-        did = _add(s.catalog_database, name=f"{self.prefix}-{name}")
+        did = self.ontology.database(f"{self.prefix}-{name}")
         self.databases[name] = did
-        sid = _add(s.catalog_schema, database_id=did, name="public")
-        self.schemas[name] = sid
+        self.schemas[name] = self.ontology.schema(did, "public")
         return did
 
     def table(
-        self, name: str, database: str = "shopdb", pk: list[str] | None = None
+        self,
+        name: str,
+        database: str = "shopdb",
+        pk: list[str] | None = None,
+        *,
+        junction: bool = False,
     ) -> str:
-        tid = _add(s.catalog_table, schema_id=self.schemas[database], name=name, pk=pk)
+        tid = self.ontology.table(
+            self.schemas[database], name, pk=pk, is_junction_table=junction
+        )
         self.tables[name] = tid
         return tid
 
-    def column(self, table: str, name: str, position: int = 1) -> str:
-        cid = _add(
-            s.catalog_column,
-            table_id=self.tables[table],
-            name=name,
-            ordinal_position=position,
+    def column(self, table: str, name: str, position: int = 1, **properties) -> str:
+        cid = self.ontology.column(
+            self.tables[table], name, ordinal_position=position, **properties
         )
         self.columns[f"{table}.{name}"] = cid
         return cid
 
     def term(self, name: str, description: str | None = None) -> str:
-        tid = _add(
-            s.term,
-            name=f"{self.prefix}-{name}",
+        tid = self.ontology.term(
+            f"{self.prefix}-{name}",
+            represents=[self._glossary],
             description=description,
-            source=SEMANTIC_SOURCE,
         )
-        self.created.append((s.term, tid))
+        self.terms[name] = tid
         return tid
 
-    def attribute(self, key: str, owner: str | None = None) -> str:
-        """An attribute, optionally owned (HAS_ATTRIBUTE) by a column."""
-        aid = _add(
-            s.column_attribute,
-            name=f"{self.prefix}-{key}",
-            source_column=key,
-            term_name=key,
-            table_id="",
-        )
-        self.attributes[key] = aid
-        self.created.append((s.column_attribute, aid))
+    def attribute(
+        self, key: str, owner: str | None = None, *, term: str = "Thing"
+    ) -> str:
+        """An attribute of *term*, made when missing, that *owner* has."""
+        term_id = self.terms.get(term) or self.term(term)
+        name = f"{self.prefix}-{key}"
         if owner:
-            _link(
-                s.column__has_attribute, column_id=self.columns[owner], attribute_id=aid
+            aid = self.ontology.attribute(
+                name, term_id=term_id, column_id=self.columns[owner]
             )
+        else:
+            aid = self.ontology.orphan_attribute(
+                name, term_id=term_id, table_id=self._glossary
+            )
+        self.attributes[key] = aid
         return aid
 
     def references(
@@ -120,30 +104,23 @@ class World:
         *,
         use_in_join_paths: bool = True,
     ) -> None:
-        _link(
-            s.column__semantic_fk,
-            column_id=self.columns[column],
-            attribute_id=self.attributes[attribute],
+        self.ontology.semantic_fk(
+            self.columns[column],
+            self.attributes[attribute],
             use_in_join_paths=use_in_join_paths,
         )
 
+    def term_attributes(self, term: str) -> dict[str, dict]:
+        """The attributes of *term*, by id."""
+        return {
+            row["id"]: row
+            for row in t.fetch_column_attributes_by_term_id(self.terms[term])
+        }
+
 
 @pytest.fixture
-def world():
-    w = World(f"a-{uuid.uuid4().hex[:8]}")
-    yield w
-    for database_id in w.databases.values():
-        store().query_write(
-            s.catalog_database.delete().where(s.catalog_database.c.id == database_id)
-        )
-    for table, row_id in w.created:
-        store().query_write(table.delete().where(table.c.id == row_id))
-    # Anything merge_column_attribute created, which World never saw.
-    store().query_write(
-        s.column_attribute.delete().where(
-            s.column_attribute.c.term_name.like(f"{w.prefix}%")
-        )
-    )
+def world(ontology: Ontology) -> World:
+    return World(ontology)
 
 
 # --------------------------------------------------------------------------
@@ -158,19 +135,12 @@ def test_finds_one_hop_junctions_over_declared_and_semantic_fks(world) -> None:
     world.table("tags", pk=["id"])
     world.column("tags", "id")
 
-    world.table("customer_tag")
+    world.table("customer_tag", junction=True)
     world.column("customer_tag", "customer_id", 1)
     world.column("customer_tag", "tag_id", 2)
-    store().query_write(
-        s.catalog_table.update()
-        .where(s.catalog_table.c.id == world.tables["customer_tag"])
-        .values(is_junction_table=True)
-    )
     world.references("customer_tag.customer_id", "customer-id")
-    _link(
-        s.column__foreign_key,
-        source_column_id=world.columns["customer_tag.tag_id"],
-        target_column_id=world.columns["tags.id"],
+    world.ontology.foreign_key(
+        world.columns["customer_tag.tag_id"], world.columns["tags.id"]
     )
 
     # Connected through the same semantic FK shape, but not classified as a
@@ -207,13 +177,8 @@ def test_connected_junctions_ignore_unselected_semantic_fks(world) -> None:
     world.table("customers", pk=["id"])
     world.column("customers", "id")
     world.attribute("customer-id", owner="customers.id")
-    world.table("customer_tag")
+    world.table("customer_tag", junction=True)
     world.column("customer_tag", "customer_id")
-    store().query_write(
-        s.catalog_table.update()
-        .where(s.catalog_table.c.id == world.tables["customer_tag"])
-        .values(is_junction_table=True)
-    )
     world.references(
         "customer_tag.customer_id",
         "customer-id",
@@ -301,13 +266,8 @@ def test_setting_join_default_disables_every_other_group_member(world) -> None:
         world.columns["orders.customer_id"],
     )
 
-    rows = store().query_read(
-        select(
-            s.column__semantic_fk.c.column_id,
-            s.column__semantic_fk.c.use_in_join_paths,
-        ).where(s.column__semantic_fk.c.attribute_id == world.attributes["customer-id"])
-    )
-    assert {row["column_id"]: row["use_in_join_paths"] for row in rows} == {
+    rows = a.fetch_semantic_fk_join_groups(f"{world.prefix}-shopdb")
+    assert {row["source_column_id"]: row["use_in_join_paths"] for row in rows} == {
         world.columns["orders.billing_customer_id"]: False,
         world.columns["orders.customer_id"]: True,
     }
@@ -418,14 +378,10 @@ def test_two_schemas_are_not_connected_through_their_schema(world) -> None:
     world.table("beta")
     world.column("beta", "y")
     # Same schema, so a Schema hop would connect them.
-    assert (
-        store().query_read(
-            select(s.catalog_table.c.schema_id).where(
-                s.catalog_table.c.id.in_([world.tables["alpha"], world.tables["beta"]])
-            )
-        )[0]["schema_id"]
-        == world.schemas["shopdb"]
-    )
+    in_schema = {
+        row["id"] for row in d.fetch_tables_for_schema(world.schemas["shopdb"])
+    }
+    assert {world.tables["alpha"], world.tables["beta"]} <= in_schema
     assert a.find_join_path(world.columns["alpha.x"], world.columns["beta.y"]) == []
 
 
@@ -511,6 +467,42 @@ def test_path_can_enter_and_leave_an_intermediate_fk_table(world) -> None:
     ]
 
 
+def test_react_join_uses_the_selected_schema_for_same_named_tables(
+    world: World,
+) -> None:
+    world.table("locations", pk=["id"])
+    world.column("locations", "id")
+    world.attribute("location-id", owner="locations.id")
+    world.table("devices", pk=["id"])
+    world.column("devices", "id")
+    world.column("devices", "location_id", 2)
+    world.references("devices.location_id", "location-id")
+
+    archive_schema = world.ontology.schema(world.databases["shopdb"], "archive")
+    archived_devices = world.ontology.table(archive_schema, "devices", columns=["id"])
+
+    tables = {
+        row["id"]: row
+        for row in d.fetch_tables_by_ids(
+            [archived_devices, world.tables["devices"], world.tables["locations"]]
+        )
+    }
+    for device_id in (archived_devices, world.tables["devices"]):
+        ctx = ToolContext(
+            connectors=[],
+            database_name=f"{world.prefix}-shopdb",
+            seen_tables={world.tables["locations"]: tables[world.tables["locations"]]},
+        )
+        lines = react_catalog._join_lines(ctx, [tables[device_id]])
+        if device_id == archived_devices:
+            assert lines == []
+        else:
+            assert [line for line, _ in lines] == [
+                "JOIN public.devices ↔ public.locations: "
+                "public.devices.location_id = public.locations.id"
+            ]
+
+
 def test_a_multi_hop_path_pairs_its_columns_correctly(world) -> None:
     """`orders -> customers -> addresses`, with only semantic crossings emitted."""
     world.table("addresses")
@@ -587,44 +579,6 @@ def test_the_depth_bound_is_enforced(world, monkeypatch) -> None:
     assert a.find_join_path(anchor, dest) == []
 
 
-def test_find_table_join_hops_queries_once_regardless_of_fan_out(world) -> None:
-    """The property that separates this from a recursive CTE.
-
-    A hub attribute referenced by many columns creates many distinct routes to
-    the same table. The whole database's semantic edges are fetched in one
-    query and walked in memory from there, so the query count never grows
-    with the number of routes through the hub, of which there are 8 here --
-    unlike a per-path traversal, which would re-expand the hub once per route.
-    """
-    world.table("hub", pk=["id"])
-    world.column("hub", "id")
-    world.attribute("hub-id", owner="hub.id")
-    for i in range(8):
-        world.table(f"spoke{i}")
-        world.column(f"spoke{i}", "hub_id")
-        world.references(f"spoke{i}.hub_id", "hub-id")
-    world.table("island")
-    world.column("island", "x")
-
-    calls = 0
-    original = a.store
-
-    def counting_store():
-        nonlocal calls
-        calls += 1
-        return original()
-
-    a.store = counting_store
-    try:
-        a._find_table_join_hops(
-            world.tables["spoke0"], world.tables["island"], world.databases["shopdb"]
-        )
-    finally:
-        a.store = original
-
-    assert calls == 1
-
-
 # --------------------------------------------------------------------------
 # merge_column_attribute
 # --------------------------------------------------------------------------
@@ -648,12 +602,7 @@ def test_merge_creates_and_links(world) -> None:
     assert (
         a.find_column_attribute_by_column_id(world.columns["customers.id"]) == attr_id
     )
-    linked = store().query_read(
-        select(s.column_attribute__term.c.term_id).where(
-            s.column_attribute__term.c.attribute_id == attr_id
-        )
-    )
-    assert len(linked) == 1
+    assert list(world.term_attributes("Customer")) == [attr_id]
 
 
 def test_merge_is_idempotent_and_preserves_a_curated_description(world) -> None:
@@ -672,11 +621,7 @@ def test_merge_is_idempotent_and_preserves_a_curated_description(world) -> None:
     second = a.merge_column_attribute(**common, datatype="bigint", description=None)
 
     assert first == second
-    row = store().query_read(
-        select(s.column_attribute.c.description, s.column_attribute.c.datatype).where(
-            s.column_attribute.c.id == first
-        )
-    )[0]
+    row = world.term_attributes("Customer")[first]
     assert row["description"] == "mine"
     # datatype describes the column, not an opinion about it, so it is assigned.
     assert row["datatype"] == "bigint"
@@ -696,14 +641,7 @@ def test_merge_writes_nothing_when_the_column_is_missing(world) -> None:
         )
         is None
     )
-    assert (
-        store().query_read(
-            select(s.column_attribute.c.id).where(
-                s.column_attribute.c.name == f"{world.prefix}-x"
-            )
-        )
-        == []
-    )
+    assert world.term_attributes("Customer") == {}
 
 
 def test_merge_writes_nothing_when_the_term_is_missing(world) -> None:
@@ -732,8 +670,7 @@ def attributed(world):
     world.table("customers")
     world.column("customers", "id")
     term = world.term("Customer")
-    attr = world.attribute("customer-id", owner="customers.id")
-    _link(s.column_attribute__term, attribute_id=attr, term_id=term)
+    attr = world.attribute("customer-id", owner="customers.id", term="Customer")
     world.term_id = term
     world.attr_id = attr
     return world
@@ -775,11 +712,7 @@ def test_update_rejects_a_term_that_does_not_own_the_attribute(attributed) -> No
         a.update_column_attribute(attributed.attr_id, other_term, name="hijacked")
         is None
     )
-    row = store().query_read(
-        select(s.column_attribute.c.name).where(
-            s.column_attribute.c.id == attributed.attr_id
-        )
-    )[0]
+    row = attributed.term_attributes("Customer")[attributed.attr_id]
     assert row["name"] != "hijacked"
 
 
@@ -836,6 +769,51 @@ def test_a_database_filter_does_not_drop_the_attribute(joined) -> None:
 
 
 # --------------------------------------------------------------------------
+# fetch_attr_sample_values
+# --------------------------------------------------------------------------
+
+
+def test_sample_values_come_from_the_owning_column(world) -> None:
+    world.table("repos")
+    world.column("repos", "repo_name", 1, sample_values='["astrolabe", "chorecraft"]')
+    world.column("repos", "plain", 2)
+    named = world.attribute("repo-name", owner="repos.repo_name")
+    plain = world.attribute("plain", owner="repos.plain")
+
+    values = a.fetch_attr_sample_values([named, plain])
+
+    assert values == {named: ["astrolabe", "chorecraft"]}
+
+
+def test_sample_values_exclude_columns_tagged_pii_after_profiling(world) -> None:
+    world.table("accounts")
+    world.column("accounts", "login", 1, sample_values='["synthetic-name"]')
+    world.column("accounts", "status", 2, sample_values='["active"]')
+    login = world.attribute("login", owner="accounts.login")
+    status = world.attribute("status", owner="accounts.status")
+    pii = get_or_create_tag(name=PII_TAG_NAME)
+    world.ontology.label(pii["id"], TARGET_COLUMN, world.columns["accounts.login"])
+
+    assert a.fetch_attr_sample_values([login, status]) == {status: ["active"]}
+
+
+def test_sample_values_render_numbers_and_merge_two_column_profiles(world) -> None:
+    world.table("accounts")
+    world.column("accounts", "low", 1, sample_values="[10, null]")
+    world.column("accounts", "high", 2, sample_values="[10, 20]")
+    bound = world.attribute("bound", owner="accounts.low")
+    world.ontology.attribute_on(
+        bound, term_id=world.terms["Thing"], column_id=world.columns["accounts.high"]
+    )
+
+    assert sorted(a.fetch_attr_sample_values([bound])[bound]) == ["10", "10", "20"]
+
+
+def test_sample_values_are_empty_for_an_empty_list() -> None:
+    assert a.fetch_attr_sample_values([]) == {}
+
+
+# --------------------------------------------------------------------------
 # find_unlinked_fk_columns
 # --------------------------------------------------------------------------
 
@@ -860,10 +838,8 @@ def test_unlinked_reports_a_declared_fk_target_when_there_is_one(world) -> None:
     world.column("customers", "id")
     world.table("orders")
     world.column("orders", "customer_id")
-    _link(
-        s.column__foreign_key,
-        source_column_id=world.columns["orders.customer_id"],
-        target_column_id=world.columns["customers.id"],
+    world.ontology.foreign_key(
+        world.columns["orders.customer_id"], world.columns["customers.id"]
     )
 
     rows = {r["name"]: r for r in a.find_unlinked_fk_columns(f"{world.prefix}-shopdb")}
@@ -887,11 +863,9 @@ def test_unlinked_scopes_to_one_database(world) -> None:
 
 def test_unlinked_carries_the_columns_stored_distinct_values(world) -> None:
     world.table("orders")
-    world.column("orders", "customer_ref")
-    store().query_write(
-        s.catalog_column.update()
-        .where(s.catalog_column.c.id == world.columns["orders.customer_ref"])
-        .values(distinct_values="[1001, 1002]", data_type="integer")
+    world.column("orders", "customer_ref", data_type="integer")
+    d.store_column_distinct_values(
+        world.tables["orders"], {"customer_ref": [1001, 1002]}
     )
 
     (row,) = a.find_unlinked_fk_columns(f"{world.prefix}-shopdb")
@@ -905,12 +879,11 @@ def test_unlinked_carries_the_columns_stored_distinct_values(world) -> None:
 # --------------------------------------------------------------------------
 
 
-def _mark_unique(column: str, world: World, distinct_values: str | None) -> None:
-    store().query_write(
-        s.catalog_column.update()
-        .where(s.catalog_column.c.id == world.columns[column])
-        .values(is_unique=True, distinct_values=distinct_values)
-    )
+def _mark_unique(column: str, world: World, distinct_values: list | None) -> None:
+    table, name = column.split(".")
+    d.store_column_uniqueness(world.tables[table], {name: True})
+    if distinct_values is not None:
+        d.store_column_distinct_values(world.tables[table], {name: distinct_values})
 
 
 def test_value_key_candidates_are_unique_attribute_owners(world) -> None:
@@ -920,8 +893,8 @@ def test_value_key_candidates_are_unique_attribute_owners(world) -> None:
     world.column("customers", "status", 3)
     world.attribute("customer-id", owner="customers.id")
     world.attribute("customer-email", owner="customers.email")
-    _mark_unique("customers.id", world, "[1, 2]")
-    _mark_unique("customers.status", world, '["a"]')
+    _mark_unique("customers.id", world, [1, 2])
+    _mark_unique("customers.status", world, ["a"])
 
     (row,) = a.fetch_value_key_candidates(f"{world.prefix}-shopdb")
 
@@ -946,9 +919,7 @@ def test_value_key_candidates_exclude_pii_tagged_columns(world) -> None:
     _mark_unique("customers.id", world, None)
     _mark_unique("customers.email", world, None)
     pii_tag = get_or_create_tag(name=PII_TAG_NAME)
-    _link(
-        s.tag_target, tag_id=pii_tag["id"], column_id=world.columns["customers.email"]
-    )
+    world.ontology.label(pii_tag["id"], TARGET_COLUMN, world.columns["customers.email"])
 
     rows = a.fetch_value_key_candidates(f"{world.prefix}-shopdb")
 
@@ -981,22 +952,18 @@ def describable(world):
     world.column("orders", "customer_id")
     term = world.term("Customer", description="A buyer")
     for key, owner in (("customer-id", "customers.id"), ("name", "customers.name")):
-        _link(
-            s.column_attribute__term,
-            attribute_id=world.attribute(key, owner=owner),
-            term_id=term,
-        )
+        world.attribute(key, owner=owner, term="Customer")
     world.references("orders.customer_id", "customer-id")
-    family = _add(s.term_family, schema_id=world.schemas["shopdb"], prefix="NEW_")
-    _link(s.term__term_family, term_id=term, family_id=family, base_name="customers")
+    tf.replace_term_families(
+        f"{world.prefix}-shopdb",
+        [(world.schemas["shopdb"], "NEW_", {term: "customers"})],
+    )
     return world
 
 
-def _describe(world, key: str, text: str | None) -> None:
-    store().query_write(
-        s.column_attribute.update()
-        .where(s.column_attribute.c.id == world.attributes[key])
-        .values(description=text)
+def _describe(world, key: str, text: str) -> None:
+    assert a.update_column_attribute(
+        world.attributes[key], world.terms["Customer"], description=text
     )
 
 
@@ -1037,11 +1004,7 @@ def test_storing_attribute_descriptions_keeps_a_curated_one(describable) -> None
     )
 
     assert written == 1
-    rows = store().query_read(
-        select(s.column_attribute.c.id, s.column_attribute.c.description).where(
-            s.column_attribute.c.id.in_(list(describable.attributes.values()))
-        )
-    )
+    rows = describable.term_attributes("Customer").values()
     assert {r["id"]: r["description"] for r in rows} == {
         describable.attributes["customer-id"]: "Identifies the customer.",
         describable.attributes["name"]: "Curated",
@@ -1051,18 +1014,11 @@ def test_storing_attribute_descriptions_keeps_a_curated_one(describable) -> None
 def test_update_context_carries_the_column_description_and_family(
     describable,
 ) -> None:
-    store().query_write(
-        s.catalog_column.update()
-        .where(s.catalog_column.c.id == describable.columns["customers.name"])
-        .values(description="Full name")
-    )
-    term_id = store().query_read(
-        select(s.column_attribute__term.c.term_id).where(
-            s.column_attribute__term.c.attribute_id == describable.attributes["name"]
-        )
-    )[0]["term_id"]
+    d.store_column_descriptions(describable.tables["customers"], {"name": "Full name"})
 
-    row = a.update_column_attribute(describable.attributes["name"], term_id)
+    row = a.update_column_attribute(
+        describable.attributes["name"], describable.terms["Customer"]
+    )
 
     assert row["column_description"] == "Full name"
     assert row["family_prefix"] == "NEW_"
@@ -1110,12 +1066,10 @@ def test_merge_semantic_fk_is_idempotent(world) -> None:
     for _ in range(2):
         a.merge_semantic_fk(world.columns["orders.customer_id"], attr)
 
-    rows = store().query_read(
-        select(s.column__semantic_fk.c.column_id).where(
-            s.column__semantic_fk.c.attribute_id == attr
-        )
-    )
-    assert len(rows) == 1
+    rows = a.fetch_semantic_fk_join_groups(f"{world.prefix}-shopdb")
+    assert [row["source_column_id"] for row in rows] == [
+        world.columns["orders.customer_id"]
+    ]
 
 
 def test_merge_semantic_fk_refuses_a_cross_database_edge(world) -> None:
@@ -1135,12 +1089,10 @@ def test_merge_semantic_fk_refuses_a_cross_database_edge(world) -> None:
     written = a.merge_semantic_fk(world.columns["remote_orders.customer_id"], attr)
     assert written is False
 
-    rows = store().query_read(
-        select(s.column__semantic_fk.c.column_id).where(
-            s.column__semantic_fk.c.attribute_id == attr
-        )
+    assert not a.column_participates_in_semantic_fk(
+        world.columns["remote_orders.customer_id"]
     )
-    assert rows == []
+    assert a.fetch_semantic_fk_join_groups(f"{world.prefix}-otherdb") == []
 
 
 # --------------------------------------------------------------------------
@@ -1187,14 +1139,7 @@ def test_shared_hub_bridge_is_order_independent(hub_and_spokes) -> None:
 
 
 def test_hub_helpers_ignore_unselected_semantic_fks(hub_and_spokes) -> None:
-    store().query_write(
-        s.column__semantic_fk.update()
-        .where(
-            s.column__semantic_fk.c.column_id
-            == hub_and_spokes.columns["spoke_b.hub_id"]
-        )
-        .values(use_in_join_paths=False)
-    )
+    hub_and_spokes.references("spoke_b.hub_id", "hub-id", use_in_join_paths=False)
 
     assert (
         a.find_shared_hub_bridge(

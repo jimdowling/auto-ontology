@@ -2,6 +2,7 @@
 // All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+import type { AnswerSources } from '@/types/answerSources';
 import type { Conversation, ChatMessage } from '@/types/chat';
 
 export type ConversationSummary = {
@@ -20,6 +21,8 @@ export type ConversationDetail = ConversationSummary & {
 		sql_code: string | null;
 		sql_response: string | null;
 		created_at: string;
+		/** Set on an answer; absent from a backend that does not store it. */
+		sources?: AnswerSources | null;
 	}>;
 };
 
@@ -30,25 +33,25 @@ async function json<T>(input: RequestInfo, init?: RequestInit): Promise<T> {
 }
 
 export const conversationsApi = {
-	list: () => json<ConversationSummary[]>('/api/conversations'),
+	list: () => json<ConversationSummary[]>('api/conversations'),
 
 	create: (title: string) =>
-		json<ConversationSummary>('/api/conversations', {
+		json<ConversationSummary>('api/conversations', {
 			method: 'POST',
 			headers: { 'Content-Type': 'application/json' },
 			body: JSON.stringify({ title }),
 		}),
 
-	get: (id: string) => json<ConversationDetail>(`/api/conversations/${id}`),
+	get: (id: string) => json<ConversationDetail>(`api/conversations/${id}`),
 
 	rename: (id: string, title: string) =>
-		json<ConversationSummary>(`/api/conversations/${id}`, {
+		json<ConversationSummary>(`api/conversations/${id}`, {
 			method: 'PATCH',
 			headers: { 'Content-Type': 'application/json' },
 			body: JSON.stringify({ title }),
 		}),
 
-	delete: (id: string) => fetch(`/api/conversations/${id}`, { method: 'DELETE' }),
+	delete: (id: string) => fetch(`api/conversations/${id}`, { method: 'DELETE' }),
 
 	addMessage: (
 		conversationId: string,
@@ -59,7 +62,7 @@ export const conversationsApi = {
 			sqlResponse?: string | null;
 		},
 	) =>
-		json<{ id: string }>(`/api/conversations/${conversationId}/messages`, {
+		json<{ id: string }>(`api/conversations/${conversationId}/messages`, {
 			method: 'POST',
 			headers: { 'Content-Type': 'application/json' },
 			// Callers pass the camelCase shape the chat UI works in; the API
@@ -90,6 +93,7 @@ export function toMessage(msg: ConversationDetail['messages'][number]): ChatMess
 		content: msg.content,
 		sql: msg.sql_code ?? undefined,
 		sqlResponse: msg.sql_response ?? undefined,
+		sources: msg.sources ?? undefined,
 		timestamp: new Date(msg.created_at).getTime(),
 	};
 }

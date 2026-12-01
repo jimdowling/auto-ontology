@@ -78,6 +78,7 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any, Generator
 from uuid import UUID
 
@@ -86,7 +87,10 @@ from fastapi.responses import StreamingResponse
 
 from auto_ontology.dal import datasources as datasources_dal
 from auto_ontology.dal.terms import semantic_layer_calculated
+from auto_ontology.dal.types import utcnow
 from auto_ontology.retrieval.text_to_sql.visualization import analyze_and_visualize
+from auto_ontology.server import capacity
+from auto_ontology.server.authz import current_caller, has_permission, may_read_values
 from auto_ontology.server.chat.helpers import (
     NODE_LABELS,
     ChatRequest,
@@ -100,8 +104,13 @@ from auto_ontology.server.chat.conversation_dal import (
     persist_result_message,
     prepare_conversation,
 )
+from auto_ontology.server.chat import sources
 from auto_ontology.server.chat.settings_dal import is_visualization_enabled
-from auto_ontology.server.chat.worker import PrewarmedWorker, get_pool
+from auto_ontology.server.chat.worker import (
+    SOURCES_EVENT,
+    PrewarmedWorker,
+    get_pool,
+)
 from auto_ontology.server.identity import resolve_internal_user
 from auto_ontology.utils.llm_invoke import get_llm_client, get_non_reasoning_llm_client
 from auto_ontology.server.responses import ChatCancelResponse
@@ -149,6 +158,13 @@ except (ValueError, EnvironmentError) as e:
 _SEMANTIC_MISSING_MSG = (
     "The semantic layer hasn't been created yet, so I can't answer questions. "
     "Enable semantic compilation to build it."
+)
+
+# Returned as the 409 detail while the vectors are being built: before the
+# first job built them, or after a change of model, dimension or prefix.
+_VECTORS_MISSING_MSG = (
+    "The ontology's vectors are being built, so I can't answer questions yet. "
+    "Try again once the compile or embed job has run."
 )
 
 # How often the watchdog polls the ASGI disconnect signal. Small enough that
@@ -237,6 +253,11 @@ class _Slot:
     # never got a query past validation has no ``sql`` event and so persists
     # none. See ``_pump``.
     last_sql: str | None = None
+    # When the question was accepted: where the answer's sources record starts.
+    started_at: datetime = field(default_factory=utcnow)
+    # The answer sources' fields the worker read in its own generation: the
+    # first phase's and the data source of each database.
+    worker_sources: dict[str, Any] = field(default_factory=dict)
 
 
 # Keyed by authenticated user + conversation_id (or a per-request unique key
@@ -276,14 +297,14 @@ def _release(slot: _Slot) -> None:
     second is a no-op via ``slot.released``.
     """
 
-    if slot.released.is_set():
-        return
-    slot.released.set()
-    slot.client_alive.clear()
-
     with _slot_lock:
+        if slot.released.is_set():
+            return
+        slot.released.set()
         if _active_slots.get(slot.key) is slot:
             del _active_slots[slot.key]
+    slot.client_alive.clear()
+    capacity.release()
 
     pool = get_pool()
     if slot.cancelled.is_set():
@@ -381,6 +402,41 @@ def _build_charts_event(slot: _Slot, answer: dict[str, Any]) -> dict[str, Any] |
     return {"type": "charts", "content": content, "sql_response": sql_response}
 
 
+def _with_sources(
+    slot: _Slot, event: dict[str, Any], generation: str | None
+) -> dict[str, Any]:
+    """``event``, a ``result`` or ``error``, with the answer's ``sources``
+    record in place of the ``sql_runs`` the worker reported. Each database is
+    attributed to the data source the worker's generation records
+    (:data:`~auto_ontology.server.chat.worker.SOURCES_EVENT`), whichever the
+    app serves by now. An event whose record cannot be built goes out
+    without one.
+    """
+    event = dict(event)
+    runs = event.pop("sql_runs", None) or []
+    try:
+        record = sources.build_sources(
+            question=slot.question,
+            started_at=slot.started_at,
+            finished_at=utcnow(),
+            runs=runs,
+            analyses_used=(event.get("answer") or {}).get("custom_analyses_used") or [],
+            ontology_generation=generation,
+            models=sources.configured_models(),
+            connections=slot.worker_sources.get("connections") or {},
+            find_mount=sources.mounts,
+            entity_resolutions=slot.worker_sources.get("entity_resolutions") or [],
+            entity_resolution_skipped=slot.worker_sources.get(
+                "entity_resolution_skipped"
+            ),
+        )
+    except Exception:  # noqa: BLE001 — the answer matters more than its record
+        logger.exception("Could not record where the answer came from")
+        return event
+    event["sources"] = record.model_dump(mode="json")
+    return event
+
+
 def _pump(slot: _Slot) -> None:
     """Drain ``slot.worker``'s event queue into ``slot.buffer``.
 
@@ -390,9 +446,14 @@ def _pump(slot: _Slot) -> None:
     whatever happens to arrive after it joins. Releases the slot back to
     the pool once the run ends, naturally or via error, regardless of
     whether anyone is currently watching.
+
+    The ``result`` or ``error`` event that ends a run goes out, and is
+    persisted, with the answer's ``sources``, which name the generation the
+    worker read and what the worker read in it.
     """
 
     persisted = False
+    generation = slot.worker.generation
 
     def persist_event(event: dict) -> None:
         nonlocal persisted
@@ -424,6 +485,7 @@ def _pump(slot: _Slot) -> None:
                     analytics_id=slot.analytics_id,
                     response=response,
                     sql_code=sql_code,
+                    sources=event.get("sources"),
                 )
             else:
                 persist_analytics_result(
@@ -444,6 +506,9 @@ def _pump(slot: _Slot) -> None:
                 # in `_stream_slot` instead, so there's nothing to buffer.
                 continue
             event = item
+            if event.get("type") == SOURCES_EVENT:
+                slot.worker_sources = event
+                continue
             if event.get("type") == "step":
                 node_name = event.get("node", "")
                 event = {**event, "label": NODE_LABELS.get(node_name, node_name)}
@@ -451,6 +516,8 @@ def _pump(slot: _Slot) -> None:
                 # Streamed straight through for the live view; remembered so
                 # the failure paths above have something to persist.
                 slot.last_sql = str(event.get("sql") or "") or None
+            elif event.get("type") in ("result", "error"):
+                event = _with_sources(slot, event, generation)
             persist_event(event)
             with slot.buffer_lock:
                 slot.buffer.append(event)
@@ -465,42 +532,17 @@ def _pump(slot: _Slot) -> None:
                         slot.buffer.append(charts_event)
     except RuntimeError as exc:
         logger.exception("Agent stream failed")
-        error_event = {"type": "error", "message": f"Agent stream failed: {exc}"}
+        error_event = _with_sources(
+            slot,
+            {"type": "error", "message": f"Agent stream failed: {exc}"},
+            generation,
+        )
         persist_event(error_event)
         with slot.buffer_lock:
             slot.buffer.append(error_event)
     finally:
         slot.finished.set()
         _release(slot)
-
-
-def _subject_token(http_request: Request) -> str | None:
-    """Return the caller's SSO JWT when a connection authenticates as the user.
-
-    The frontend forwards the browser user's SSO token (or a service caller's
-    own bearer token) as ``Authorization: Bearer``. Fail closed: when any
-    connection has "Authenticate as signed-in user" enabled, a request without a
-    token is rejected rather than allowed to run under that connection's PAT.
-    """
-    from auto_ontology.connectors.databricks_oauth import (
-        any_connection_uses_sso_federation,
-    )
-
-    if not any_connection_uses_sso_federation():
-        return None
-
-    header = http_request.headers.get("authorization") or ""
-    scheme, _, token = header.partition(" ")
-    token = token.strip()
-    if scheme.lower() != "bearer" or not token:
-        raise HTTPException(
-            status_code=401,
-            detail=(
-                "A connection is configured to authenticate as the signed-in "
-                "user, but the request carried no SSO bearer token."
-            ),
-        )
-    return token
 
 
 def _stream_slot(slot: _Slot) -> Generator[str, None, None]:
@@ -555,8 +597,23 @@ async def chat_completions(
     persistence happen server-side regardless of whether anyone keeps
     listening (see ``_build_charts_event``).
 
-    Requires a compiled semantic layer; without one the request is rejected with
-    409 rather than run against a bare schema. ``conversation_id`` persists the
+    Before the agent runs, the names in the question are looked up among the
+    entities of the Terms with certified entity columns, and each entity found
+    is given to the agent with every spelling the sources store for it that
+    the caller may read: a column tagged ``PII`` only for a caller who may
+    read its values.
+
+    The ``result`` event, or the ``error`` event of a run that failed, carries
+    ``sources``: where the answer came from and when, an ``AnswerSources``
+    (the question, the ontology generation, each SQL statement that ran with
+    its database, data source and the tables it read, the saved analyses used,
+    the entities the question's names were resolved to, the models, the start
+    and end time). It is stored with the turn, so the conversation's history
+    returns it too.
+
+    Requires a compiled semantic layer and vectors built for it; without
+    either the request is rejected with 409 rather than run against a bare
+    schema. ``conversation_id`` persists the
     turn and claims that conversation's single run slot — a second concurrent
     request for the same conversation gets 409 too. Omitting ``conversation_id``
     runs the question statelessly: no history, no persisted turn, and no chart
@@ -566,26 +623,37 @@ async def chat_completions(
 
     # Block chat when the semantic layer hasn't been built — no connectors/graph
     # run happens. The chat page gates on the status API; this is the backstop.
-    if not semantic_layer_calculated():
+    if not await asyncio.to_thread(semantic_layer_calculated):
         raise HTTPException(status_code=409, detail=_SEMANTIC_MISSING_MSG)
+    vectors = getattr(http_request.app.state, "vectors", None)
+    if vectors is not None and not await asyncio.to_thread(vectors.ready):
+        raise HTTPException(status_code=409, detail=_VECTORS_MISSING_MSG)
 
     target_db = await asyncio.to_thread(_resolve_chat_target_db, request.target_db)
 
-    # Conversation persistence trusts identity forwarded by the private Next.js
-    # gateway; only calls that persist (i.e. carry a conversation_id) need it.
     user_id = resolve_internal_user(
         http_request, required=request.conversation_id is not None
     )
+    caller = current_caller(http_request)
+    if request.conversation_id is not None and not has_permission(
+        caller, "conversation:write"
+    ):
+        raise HTTPException(
+            status_code=403, detail="Missing permission: conversation:write"
+        )
     key = (
         f"{user_id}:{request.conversation_id}"
         if request.conversation_id is not None
         else str(uuid.uuid4())
     )
 
-    subject_token = _subject_token(http_request)
-
+    capacity.acquire()
     pool = get_pool()
-    worker = await asyncio.to_thread(pool.acquire)
+    try:
+        worker = await asyncio.to_thread(pool.acquire)
+    except BaseException:
+        capacity.release()
+        raise
     slot = _Slot(
         key=key,
         worker=worker,
@@ -605,6 +673,7 @@ async def chat_completions(
         # Lost the race against a still-connected sibling — return the
         # acquired worker to the pool so we don't waste its warm state.
         pool.return_alive(worker)
+        capacity.release()
         raise
 
     if displaced is not None:
@@ -659,9 +728,9 @@ async def chat_completions(
         request.question,
         prediction=request.prediction,
         target_db=target_db,
-        subject_token=subject_token,
         conversation_history=conversation_history,
         evidence=request.evidence,
+        read_personal=may_read_values(caller, personal=True),
     )
     threading.Thread(target=_pump, args=(slot,), daemon=True).start()
     asyncio.create_task(_watch_disconnect(http_request, slot))

@@ -4,51 +4,43 @@
 
 """Term reads and writes.
 
-ColumnAttribute and SEMANTIC_FK operations live in :mod:`auto_ontology.dal.attributes`.
+ColumnAttribute and SEMANTIC_FK operations live in
+:mod:`auto_ontology.dal.attributes`.
 
-Three rules are shared by almost everything here, and each one exists because a
-previous version of this code had two copies of it that drifted:
+Three rules are shared by almost everything here:
 
-* **What counts as a Term** — a semantic Term with at least one table
-  representing it (:func:`_semantic_terms`). The list, its total, and the
-  single-id check all read it from one place, so they cannot disagree about
-  which terms are real.
-* **All-or-nothing table visibility** (:func:`_in_scope`). A term represented by
-  *any* out-of-zone table is hidden entirely. Not a relevance filter — an
-  authorization boundary.
-* **What "related" means** (:func:`fetch_term_table_pairs`). Three paths from a
-  table to a term, and the related list, the per-term badge, and the Exploration
-  graph's edges all count the same rows. Spelling them out separately is what
-  once let a card's badge, the "Relationships" column, and the length of the
-  list behind them each report a different number.
+* **What counts as a Term**: a ``semantic`` Term that a table represents
+  (:func:`_visible_terms`). The list, its total and the single-id check all
+  read it from one place.
+* **All-or-nothing table visibility** (:data:`_IN_SCOPE`). A Term represented
+  by *any* table outside the caller's zones is hidden entirely: an
+  authorization boundary, not a relevance filter.
+* **What "related" means** (:func:`fetch_term_table_pairs`): three paths from
+  a table to a Term, counted the same by the related list, the per-term badge
+  and the Exploration graph.
+
+Where SQL picked "the lowest-id row" in a correlated subquery, the candidates
+are read with the row and the pick is made here.
 """
 
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterable
 from typing import Any
 
-from sqlalchemy import (
-    String,
-    and_,
-    bindparam,
-    case,
-    func,
-    literal,
-    select,
-    update,
-)
-from sqlalchemy.dialects.postgresql import insert
-
 from auto_ontology.catalog.constants import Edges, Labels
-from auto_ontology.dal import schema as s
+from auto_ontology.dal.types import new_id, utcnow
 from auto_ontology.dal.attributes import fetch_column_attribute_columns_map
 from auto_ontology.dal.datasources import fetch_col_table_contexts
-from auto_ontology.dal.session import store, write_transaction
-from auto_ontology.dal.tags import TARGET_COLUMN_ATTRIBUTE, TARGET_TERM, fetch_tags_map
-from auto_ontology.dal.term_families import attribute_family_prefix
+from auto_ontology.dal.tags import (
+    TARGET_COLUMN_ATTRIBUTE,
+    TARGET_TERM,
+    fetch_tags_map,
+)
+from auto_ontology.dal.term_families import ATTRIBUTE_FAMILY_PREFIXES
+from auto_ontology.dal import zones
 from auto_ontology.dal.users import resolve_accessible_catalog_ids
-from auto_ontology.dal.zones import fetch_table_zones_map, zone_covers_table
 from auto_ontology.semantic.constants import (
     LABEL_COLUMN_ATTRIBUTE,
     LABEL_TERM,
@@ -58,20 +50,36 @@ from auto_ontology.semantic.constants import (
     REL_SEMANTIC_FK,
     SEMANTIC_SOURCE,
 )
+from auto_ontology.store import cypher, graph_schema
+from auto_ontology.store.context import GraphContextError, graph_transaction
 from auto_ontology.utils.sample_values import stringify_sample_values
 
 logger = logging.getLogger(__name__)
 
+_TERM = graph_schema.node(graph_schema.TERM)
+
+#: The Term ``t`` is represented by no table outside ``$scope_table_ids``.
+_IN_SCOPE = (
+    "NOT EXISTS { MATCH (x:Table)-[:REPRESENTS]->(t)"
+    " WHERE NOT x.id IN $scope_table_ids }"
+)
+
+#: Schema and database of a bound table ``x``.
+_TABLE_PARENTS = (
+    "MATCH (s:Schema)-[:CONTAINS]->(x)\nMATCH (d:Database)-[:CONTAINS]->(s)\n"
+)
+
 
 def _with_parsed_sample_values(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Render ``sample_values`` on each row as the string list callers expect.
-
-    These rows serve both the terms API and semantic embedding text, so the
-    typed values stored as JSON are rendered once here rather than at each use.
-    """
+    """Render ``sample_values`` on each row as the string list callers expect."""
     for row in rows:
         row["sample_values"] = stringify_sample_values(row.get("sample_values"))
     return rows
+
+
+def _family_prefix(prefixes: Iterable[str | None]) -> str | None:
+    """The prefix SQL's ``ORDER BY prefix LIMIT 1`` picked: the smallest."""
+    return min((prefix for prefix in prefixes if prefix is not None), default=None)
 
 
 # ---------------------------------------------------------------------------
@@ -79,160 +87,121 @@ def _with_parsed_sample_values(rows: list[dict[str, Any]]) -> list[dict[str, Any
 # ---------------------------------------------------------------------------
 
 
-def _in_scope(table_ids: list[str] | None):
-    """All-or-nothing table visibility, or ``None`` when unscoped.
-
-    A term represented by any table outside *table_ids* is hidden entirely,
-    matching the rule ``list_custom_analyses`` applies. Phrased in the negative
-    — "no representing table is out of scope" — because the positive form would
-    show a term that also represents something the caller cannot see.
-    """
-    if table_ids is None:
-        return None
-    return ~(
-        select(literal(1))
-        .select_from(s.table__term)
-        .where(
-            s.table__term.c.term_id == s.term.c.id,
-            s.table__term.c.table_id.notin_(table_ids),
-        )
-        .correlate(s.term)
-        .exists()
-    )
-
-
 def _scope_table_ids(
     zone_ids: list[str] | None,
     data_ids_by_zone: dict[str, set[str]] | None = None,
 ) -> list[str] | None:
     resolved = resolve_accessible_catalog_ids(zone_ids, data_ids_by_zone)
-    return None if resolved is None else list(resolved["table_ids"])
+    return None if resolved is None else sorted(resolved["table_ids"])
 
 
-def _represented():
-    """The term has at least one table representing it.
-
-    Half of what it means for a Term to exist as far as the UI is concerned;
-    the other half is ``source = 'semantic'``.
-    """
-    return (
-        select(literal(1))
-        .where(s.table__term.c.term_id == s.term.c.id)
-        .correlate(s.term)
-        .exists()
-    )
-
-
-def _semantic_terms(
+def _visible_terms(
     zone_ids: list[str] | None = None,
     search: str | None = None,
     data_ids_by_zone: dict[str, set[str]] | None = None,
     *,
     term_id: str | None = None,
-):
-    """The predicate list every read of the visible Term set applies.
+) -> tuple[str, dict[str, Any]]:
+    """``MATCH (t:Term) WHERE ...`` for the visible Term set, and its
+    parameters.
 
-    ``fetch_all_terms`` and ``count_terms`` must select exactly the same terms —
-    otherwise the total does not describe the list being paged — and
-    ``term_is_in_scope`` must answer for one id whatever those two would answer
-    for the whole set. All three take their filter from here.
+    ``fetch_all_terms``, ``count_terms`` and ``term_is_in_scope`` all take
+    their filter from here, so the total describes the list and the single-id
+    check answers as the list would.
     """
-    conditions = [s.term.c.source == SEMANTIC_SOURCE, _represented()]
-    scope = _in_scope(_scope_table_ids(zone_ids, data_ids_by_zone))
-    if scope is not None:
-        conditions.append(scope)
+    table_ids = _scope_table_ids(zone_ids, data_ids_by_zone)
+    parameters: dict[str, Any] = {"semantic": SEMANTIC_SOURCE}
     if term_id is not None:
-        conditions.append(s.term.c.id == term_id)
-    if search:
-        # Escaped: the caller means a literal substring. Unescaped, `_`
-        # matches any character (so `customer_id` also finds `customerXid`)
-        # and a lone `%` returns the entire glossary.
-        needle = (
-            search.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-        )
-        conditions.append(s.term.c.name.ilike(f"%{needle}%", escape="\\"))
-    return conditions
-
-
-def _certification(table_ids: list[str] | None):
-    """A Term's aggregate certification: ``certified``, ``partial`` or ``pending``.
-
-    The single definition of the rollup — the list cards, the detail page and
-    the certification writes all project this, so the three cannot disagree.
-
-    The flags are the Term's own two booleans plus one per column and sql
-    attribute. Because the Term's two are always present the set is never empty,
-    and a Term with no attributes is decided by them alone.
-
-    When *table_ids* is given, each attribute count applies the same visibility
-    rule as the endpoint that lists those attributes — plain ``table_id``
-    membership for ColumnAttribute, all-or-nothing over the tables a
-    SqlAttribute's SQL touches — so the badge never reflects an attribute the
-    caller is not allowed to see.
-    """
-
-    def counts(link_table, attribute_table, extra=None):
-        conditions = [
-            link_table.c.term_id == s.term.c.id,
-            link_table.c.attribute_id == attribute_table.c.id,
-        ]
-        if extra is not None:
-            conditions.append(extra)
-        total = (
-            select(func.count())
-            .select_from(link_table.join(attribute_table, conditions[1]))
-            .where(*conditions)
-            .correlate(s.term)
-            .scalar_subquery()
-        )
-        certified = (
-            select(func.count())
-            .select_from(link_table.join(attribute_table, conditions[1]))
-            .where(*conditions, attribute_table.c.certified.is_(True))
-            .correlate(s.term)
-            .scalar_subquery()
-        )
-        return total, certified
-
-    column_visible = None
-    sql_visible = None
+        match = "MATCH (t:Term {id: $term_id})"
+        parameters["term_id"] = term_id
+    else:
+        match = "MATCH (t:Term {source: $semantic})"
+    conditions = [
+        "t.source = $semantic",
+        "EXISTS { MATCH (:Table)-[:REPRESENTS]->(t) }",
+    ]
     if table_ids is not None:
-        column_visible = s.column_attribute.c.table_id.in_(table_ids)
-        sql_visible = ~(
-            select(literal(1))
-            .select_from(
-                s.sql_attribute__sql.join(
-                    s.sql_query__table,
-                    s.sql_query__table.c.sql_query_id
-                    == s.sql_attribute__sql.c.sql_query_id,
-                )
-            )
-            .where(
-                s.sql_attribute__sql.c.attribute_id == s.sql_attribute.c.id,
-                s.sql_query__table.c.table_id.notin_(table_ids),
-            )
-            .correlate(s.sql_attribute)
-            .exists()
+        conditions.append(_IN_SCOPE)
+        parameters["scope_table_ids"] = table_ids
+    if search:
+        # A literal, case-insensitive substring, as the escaped ILIKE was.
+        conditions.append("toLower(t.name) CONTAINS toLower($search)")
+        parameters["search"] = search.strip()
+    return f"{match}\nWHERE {' AND '.join(conditions)}\n", parameters
+
+
+def _sql_attributes_reaching_outside(
+    attribute_ids: Iterable[str], table_ids: set[str]
+) -> set[str]:
+    """The SQL attributes whose statements read a table outside *table_ids*."""
+    outside: set[str] = set()
+    for row in cypher.read_rows(
+        "UNWIND $rows AS attribute_id\n"
+        "MATCH (q:SqlAttribute {id: attribute_id})\n"
+        "MATCH (q)-[:HAS_SQL]->(s:Sql)\n"
+        "MATCH (s)-[:SQL]->(x:Table)\n"
+        "RETURN attribute_id, x.id AS table_id",
+        sorted(set(attribute_ids)),
+    ):
+        if row["table_id"] not in table_ids:
+            outside.add(row["attribute_id"])
+    return outside
+
+
+def _certifications(
+    term_ids: Iterable[str], table_ids: list[str] | None
+) -> dict[str, str]:
+    """Each Term's aggregate certification: ``certified``, ``partial`` or
+    ``pending``.
+
+    The flags are the Term's own two plus one per column and SQL attribute, so
+    a Term with no attributes is decided by its own two. With *table_ids*, a
+    column attribute counts when its ``table_id`` is among them, and a SQL
+    attribute when no statement of it reads a table outside them: what the
+    endpoints listing them show.
+    """
+    rows = cypher.read_rows(
+        "UNWIND $rows AS term_id\n"
+        "MATCH (t:Term {id: term_id})\n"
+        "RETURN term_id, t.name_certified AS name_certified,\n"
+        "  t.description_certified AS description_certified,\n"
+        "  [(a:ColumnAttribute)-[:PROPERTY_OF]->(t) | [a.table_id, a.certified]]"
+        " AS columns,\n"
+        "  [(q:SqlAttribute)-[:PROPERTY_OF]->(t) | [q.id, q.certified]] AS sqls",
+        list(dict.fromkeys(term_ids)),
+    )
+    scope = None if table_ids is None else set(table_ids)
+    hidden: set[str] = set()
+    if scope is not None:
+        hidden = _sql_attributes_reaching_outside(
+            (sql[0] for row in rows for sql in row["sqls"]), scope
         )
-
-    column_total, column_certified = counts(
-        s.column_attribute__term, s.column_attribute, column_visible
-    )
-    sql_total, sql_certified = counts(
-        s.sql_attribute__term, s.sql_attribute, sql_visible
-    )
-
-    own_certified = case((s.term.c.name_certified, 1), else_=0) + case(
-        (s.term.c.description_certified, 1), else_=0
-    )
-    certified = own_certified + column_certified + sql_certified
-    total = literal(2) + column_total + sql_total
-
-    return case(
-        (certified == total, "certified"),
-        (certified == 0, "pending"),
-        else_="partial",
-    )
+    found: dict[str, str] = {}
+    for row in rows:
+        columns = [
+            certified
+            for table_id, certified in row["columns"]
+            if scope is None or table_id in scope
+        ]
+        sqls = [
+            certified
+            for attribute_id, certified in row["sqls"]
+            if attribute_id not in hidden
+        ]
+        certified = (
+            (row["name_certified"] is True)
+            + (row["description_certified"] is True)
+            + sum(flag is True for flag in columns)
+            + sum(flag is True for flag in sqls)
+        )
+        total = 2 + len(columns) + len(sqls)
+        if certified == total:
+            found[row["term_id"]] = "certified"
+        elif certified == 0:
+            found[row["term_id"]] = "pending"
+        else:
+            found[row["term_id"]] = "partial"
+    return found
 
 
 # ---------------------------------------------------------------------------
@@ -244,21 +213,21 @@ def get_term_certification(
     term_id: str,
     zone_ids: list[str] | None = None,
 ) -> str | None:
-    """One Term's aggregate certification, or ``None`` when it is not visible.
-
-    Certification writes call this so the list card can be updated without the
-    frontend duplicating the rollup rule or refetching the whole list.
-    """
+    """One Term's aggregate certification, or ``None`` when it is missing or
+    represented by a table outside *zone_ids*."""
     table_ids = _scope_table_ids(zone_ids)
-    statement = select(_certification(table_ids).label("certification")).where(
-        s.term.c.id == term_id
+    where, parameters = "", {}
+    if table_ids is not None:
+        where = f"WHERE {_IN_SCOPE}\n"
+        parameters["scope_table_ids"] = table_ids
+    found = cypher.read(
+        f"MATCH (t:Term {{id: $term_id}})\n{where}RETURN t.id AS id",
+        term_id=term_id,
+        **parameters,
     )
-    scope = _in_scope(table_ids)
-    if scope is not None:
-        statement = statement.where(scope)
-
-    rows = store().query_read(statement.limit(1))
-    return rows[0]["certification"] if rows else None
+    if not found:
+        return None
+    return _certifications([term_id], table_ids).get(term_id)
 
 
 def term_is_in_scope(
@@ -266,62 +235,45 @@ def term_is_in_scope(
     zone_ids: list[str] | None = None,
     data_ids_by_zone: dict[str, set[str]] | None = None,
 ) -> bool:
-    """Would ``fetch_all_terms`` return this term?
-
-    Scope is the glossary set, not whichever nodes an Exploration payload
-    happens to carry: a term dropped by graph truncation is still in scope, and
-    has to be, since the relationship counts are computed untruncated.
-    """
-    rows = store().query_read(
-        select(s.term.c.id)
-        .where(
-            *_semantic_terms(
-                zone_ids, data_ids_by_zone=data_ids_by_zone, term_id=term_id
-            )
-        )
-        .limit(1)
+    """Would ``fetch_all_terms`` return this Term?"""
+    match, parameters = _visible_terms(
+        zone_ids, data_ids_by_zone=data_ids_by_zone, term_id=term_id
     )
-    return bool(rows)
+    return bool(cypher.read(f"{match}RETURN t.id AS id LIMIT 1", **parameters))
 
 
 def semantic_layer_calculated() -> bool:
-    """Has the semantic layer been built at all?"""
+    """Has the semantic layer been built at all: is there a ``semantic`` Term?"""
     return bool(
-        store().query_read(
-            select(s.term.c.id).where(s.term.c.source == SEMANTIC_SOURCE).limit(1)
+        cypher.read(
+            "MATCH (t:Term {source: $semantic}) RETURN t.id AS id LIMIT 1",
+            semantic=SEMANTIC_SOURCE,
         )
     )
 
 
 def get_term_record_for_table(table_id: str) -> dict[str, str] | None:
-    """``{id, name, description}`` for the Term a table represents.
-
-    Returns ``None`` when the table has no representing Term. Unlike
-    ``get_term_for_table``, which returns only the name, this also carries
-    ``id``/``description`` — needed to rerank candidate owner Terms (e.g.
-    for bridge-table SqlAttribute synthesis).
-    """
-    rows = store().query_read(
-        select(
-            s.term.c.id,
-            s.term.c.name,
-            func.coalesce(s.term.c.description, "").label("description"),
-        )
-        .select_from(s.table__term.join(s.term, s.term.c.id == s.table__term.c.term_id))
-        .where(
-            s.table__term.c.table_id == table_id,
-            s.term.c.source == SEMANTIC_SOURCE,
-        )
-        .order_by(s.term.c.id)
-        .limit(1)
+    """``{id, name, description}`` of the lowest-id ``semantic`` Term the
+    table represents, ``description`` ``""`` when it has none; ``None`` when
+    the table represents none."""
+    rows = cypher.read(
+        "MATCH (x:Table {id: $table_id})\n"
+        "MATCH (x)-[:REPRESENTS]->(t:Term)\n"
+        "WHERE t.source = $semantic\n"
+        "RETURN t.id AS id, t.name AS name,\n"
+        "  coalesce(t.description, '') AS description\n"
+        "ORDER BY id LIMIT 1",
+        table_id=table_id,
+        semantic=SEMANTIC_SOURCE,
     )
     return dict(rows[0]) if rows else None
 
 
 def get_slim_term_by_id(term_id: str) -> dict[str, str] | None:
-    """``{id, name}``, for callers that only need to name a term."""
-    rows = store().query_read(
-        select(s.term.c.id, s.term.c.name).where(s.term.c.id == term_id).limit(1)
+    """``{id, name}``, for callers that only need to name a Term."""
+    rows = cypher.read(
+        "MATCH (t:Term {id: $term_id}) RETURN t.id AS id, t.name AS name",
+        term_id=term_id,
     )
     return dict(rows[0]) if rows else None
 
@@ -338,86 +290,88 @@ def update_term(
     modified_by: str | None = None,
     touch: bool = False,
 ) -> dict[str, Any] | None:
-    """Update a Term, returning old and new values, or ``None`` when missing.
+    """Update a Term and return ``{id, name, description, name_certified,
+    description_certified, owner_id, old_name}``, or ``None`` when it is
+    missing.
 
-    ``old_name`` is in the return because the caller needs it: renaming a Term
-    invalidates its embeddings, which are keyed on the old text.
+    A ``None`` argument leaves its property alone; *owner_id* is written,
+    ``None`` clearing it, only with *set_owner*. *touch* marks a person's edit
+    in the app: ``modified`` and ``modified_by`` are set, and a written
+    description or a certified one makes the Term ``generated``.
 
-    A rename also rewrites ``term_name`` on every ColumnAttribute of the Term.
-    That is a denormalised copy, and keeping it in step here is not optional —
-    ``fetch_column_attributes_by_term_id`` matches attributes to their term
-    *through it*, so a stale copy silently empties a term's attribute list.
+    A rename rewrites ``term_name`` on every ColumnAttribute of the Term, in
+    the same transaction. Raises ``relate.IntegrityError`` when the new name,
+    or an attribute's new key, is taken.
     """
-    # One transaction: the rename and the denormalised copy on every
-    # ColumnAttribute are the same fact. If the second statement fails on its
-    # own, `fetch_column_attributes_by_term_id` matches through the stale copy
-    # and the Term's attribute list reads as empty from then on.
-    with write_transaction():
-        # Read the old name first. RETURNING gives the *new* one, and the caller
-        # compares the two to decide whether a rename happened -- with it always
-        # None, `name_changed` was true for every edit, so a description-only
-        # PATCH cleared description_suggestion on every SqlAttribute of the term
-        # and re-embedded all of them.
-        previous = store().query_read(
-            select(s.term.c.name).where(s.term.c.id == term_id)
+    values: dict[str, Any] = {
+        key: value
+        for key, value in (
+            ("name", name),
+            ("description", description),
+            ("name_certified", name_certified),
+            ("description_certified", description_certified),
         )
-        old_name = previous[0]["name"] if previous else None
+        if value is not None
+    }
+    if set_owner:
+        values["owner_id"] = owner_id
+    if touch:
+        values["modified"] = utcnow()
+        values["modified_by"] = modified_by
+        # A person who writes or certifies the description has replaced
+        # compilation's placeholder with meaning.
+        if description is not None or description_certified:
+            values["generation_status"] = "generated"
+            values["generation_note"] = None
 
-        values: dict[str, Any] = {
-            "name": func.coalesce(literal(name, String), s.term.c.name),
-            "description": func.coalesce(
-                literal(description, String), s.term.c.description
-            ),
-            "name_certified": func.coalesce(name_certified, s.term.c.name_certified),
-            "description_certified": func.coalesce(
-                description_certified, s.term.c.description_certified
-            ),
-            "owner_id": (literal(owner_id, String) if set_owner else s.term.c.owner_id),
-        }
-        # Only an edit from the app. Compilation calls this without ``touch``
-        # and must not look like someone saved the term.
-        if touch:
-            values["modified"] = func.now()
-            values["modified_by"] = modified_by
-            # A person who writes or certifies the description has replaced
-            # compilation's placeholder with meaning.
-            if description is not None or description_certified:
-                values["generation_status"] = "generated"
-                values["generation_note"] = None
-        rows = store().query_write(
-            update(s.term)
-            .where(s.term.c.id == term_id)
-            .values(**values)
-            .returning(
-                s.term.c.id,
-                s.term.c.name,
-                s.term.c.description,
-                s.term.c.name_certified,
-                s.term.c.description_certified,
-                s.term.c.owner_id,
-            )
+    with graph_transaction():
+        previous = cypher.read(
+            "MATCH (t:Term {id: $term_id}) RETURN t.name AS name", term_id=term_id
         )
-        if not rows:
+        if not previous:
             return None
-        result = dict(rows[0])
+        old_name = previous[0]["name"]
+
+        rows = cypher.write(
+            "MATCH (t:Term {id: $term_id})\n"
+            + cypher.changing("t", "SET t += $values")
+            + "\nRETURN properties(t) AS t",
+            term_id=term_id,
+            values=_TERM.stored(values),
+        )
+        term = _TERM.row(rows[0]["t"])
+        result = {
+            name: term[name]
+            for name in (
+                "id",
+                "name",
+                "description",
+                "name_certified",
+                "description_certified",
+                "owner_id",
+            )
+        }
         result["old_name"] = old_name
 
-        # Read before the UPDATE would have been simpler, but RETURNING gives
-        # the new name and the old one is only knowable beforehand -- so it is
-        # fetched first, above, by way of this second statement being the
-        # *rename*.
-        store().query_write(
-            update(s.column_attribute)
-            .where(
-                s.column_attribute.c.id.in_(
-                    select(s.column_attribute__term.c.attribute_id).where(
-                        s.column_attribute__term.c.term_id == term_id
-                    )
-                )
-            )
-            .values(term_name=result["name"])
+        cypher.write(
+            "MATCH (t:Term {id: $term_id})\n"
+            "MATCH (a:ColumnAttribute)-[:PROPERTY_OF]->(t)\n"
+            + cypher.changing("a", "SET a.term_name = $term_name"),
+            term_id=term_id,
+            term_name=result["name"],
         )
     return result
+
+
+def _table_names(table_id: str) -> dict[str, Any] | None:
+    rows = cypher.read(
+        "MATCH (x:Table {id: $table_id})\n"
+        f"{_TABLE_PARENTS}"
+        "RETURN d.name AS database_name, s.name AS schema_name,\n"
+        "  x.name AS table_name",
+        table_id=table_id,
+    )
+    return rows[0] if rows else None
 
 
 def upsert_table_term(
@@ -427,46 +381,29 @@ def upsert_table_term(
     synonyms: list[str] | None = None,
     fallback_reason: str | None = None,
 ) -> tuple[str, str] | None:
-    """Upsert a compilation Term owned by one table.
+    """Upsert a compilation Term owned by one table, and return
+    ``(term_id, persisted_name)``, or ``None`` for a missing table.
 
-    The proposed name is kept unless another table already owns it. Collisions
-    are qualified with the table's full catalog identity, keeping the global
-    ``(name, source)`` constraint and name-based attribute lookups unambiguous.
-    Returns ``(term_id, persisted_name)``, or ``None`` for a missing table.
+    The proposed name, stripped, or the table's own name when nothing is left,
+    is kept unless another table already owns it, or a Term without a table
+    has it; then ``name (database.schema.table)`` and ``name (table id)`` are
+    tried. A Term only this table represents is updated in place:
+    description, synonyms (``[]`` for none) and generation status. A new one
+    gets the ``REPRESENTS`` relationship. One transaction.
 
-    *fallback_reason* marks the Term as a deterministic placeholder and records
-    why. Without it the Term is stored as ``generated``, so a later compile that
-    gets a real proposal clears an earlier placeholder.
+    *fallback_reason* stores the Term as a ``fallback`` placeholder and says
+    why; without it the Term is ``generated``. Raises ``RuntimeError`` when
+    all three names are taken.
     """
     generation = {
         "generation_status": "fallback" if fallback_reason else "generated",
         "generation_note": fallback_reason,
     }
-    with write_transaction():
-        tables = store().query_read(
-            select(
-                s.catalog_database.c.name.label("database_name"),
-                s.catalog_schema.c.name.label("schema_name"),
-                s.catalog_table.c.name.label("table_name"),
-            )
-            .select_from(
-                s.catalog_table.join(
-                    s.catalog_schema,
-                    s.catalog_schema.c.id == s.catalog_table.c.schema_id,
-                ).join(
-                    s.catalog_database,
-                    s.catalog_database.c.id == s.catalog_schema.c.database_id,
-                )
-            )
-            .where(s.catalog_table.c.id == table_id)
-        )
-        if not tables:
+    with graph_transaction():
+        table = _table_names(table_id)
+        if table is None:
             return None
 
-        table = tables[0]
-        # An empty proposal would be stored as "" (never embedded, so never
-        # retrieved), and the next one as " (db.schema.table)". Use the
-        # physical table name instead.
         name = name.strip() or table["table_name"]
         qualified_table = ".".join(
             part
@@ -484,56 +421,47 @@ def upsert_table_term(
         )
 
         for candidate_name in candidate_names:
-            existing = store().query_read(
-                select(s.term.c.id, s.table__term.c.table_id)
-                .select_from(
-                    s.term.outerjoin(
-                        s.table__term, s.table__term.c.term_id == s.term.c.id
-                    )
-                )
-                .where(
-                    s.term.c.name == candidate_name,
-                    s.term.c.source == SEMANTIC_SOURCE,
-                )
+            existing = cypher.read(
+                "MATCH (t:Term {name: $name, source: $semantic})\n"
+                "RETURN t.id AS id, [(x:Table)-[:REPRESENTS]->(t) | x.id] AS tables",
+                name=candidate_name,
+                semantic=SEMANTIC_SOURCE,
             )
-            represented_tables = {
-                row["table_id"] for row in existing if row.get("table_id")
-            }
-            if existing and represented_tables == {table_id}:
+            if existing and set(existing[0]["tables"]) == {table_id}:
                 term_id = existing[0]["id"]
-                store().query_write(
-                    update(s.term)
-                    .where(s.term.c.id == term_id)
-                    .values(
-                        description=description,
-                        synonyms=synonyms or [],
-                        **generation,
-                    )
+                cypher.write(
+                    "MATCH (t:Term {id: $term_id})\n"
+                    + cypher.changing("t", "SET t += $values"),
+                    term_id=term_id,
+                    values=_TERM.stored(
+                        {
+                            "description": description,
+                            "synonyms": synonyms or [],
+                            **generation,
+                        }
+                    ),
                 )
                 return term_id, candidate_name
             if existing:
                 continue
 
-            statement = (
-                insert(s.term)
-                .values(
-                    name=candidate_name,
-                    source=SEMANTIC_SOURCE,
-                    description=description,
-                    synonyms=synonyms or [],
+            term_id = cypher.merge_node(
+                _TERM,
+                {
+                    "id": new_id(),
+                    "name": candidate_name,
+                    "source": SEMANTIC_SOURCE,
+                    "description": description,
+                    "synonyms": synonyms or [],
                     **generation,
-                )
-                .on_conflict_do_nothing(constraint="uq_term_name_source")
-                .returning(s.term.c.id)
+                },
             )
-            inserted = store().query_write(statement)
-            if not inserted:
-                # Another compiler won this name after the read. Try the next,
-                # more specific candidate instead of sharing its Term.
-                continue
-            term_id = inserted[0]["id"]
-            store().query_write(
-                insert(s.table__term).values(table_id=table_id, term_id=term_id)
+            cypher.write(
+                "MATCH (x:Table {id: $table_id})\n"
+                "MATCH (t:Term {id: $term_id})\n"
+                "MERGE (x)-[r:REPRESENTS]->(t) ON CREATE SET r += $prov",
+                table_id=table_id,
+                term_id=term_id,
             )
             return term_id, candidate_name
 
@@ -541,76 +469,52 @@ def upsert_table_term(
 
 
 def fetch_fallback_term_names(table_ids: list[str]) -> list[str]:
-    """Names of the placeholder Terms these tables represent (#533).
-
-    Read from the stored status rather than collected from compile results,
-    so a placeholder whose table failed after the Term was written is still
-    counted.
-    """
+    """Names of the placeholder Terms these tables represent, sorted, each
+    once."""
     if not table_ids:
         return []
-    rows = store().query_read(
-        select(s.term.c.name)
-        .select_from(s.term.join(s.table__term, s.table__term.c.term_id == s.term.c.id))
-        .where(
-            s.table__term.c.table_id.in_(table_ids),
-            s.term.c.generation_status == "fallback",
-        )
-        .distinct()
+    rows = cypher.read_rows(
+        "UNWIND $rows AS table_id\n"
+        "MATCH (x:Table {id: table_id})\n"
+        "MATCH (x)-[:REPRESENTS]->(t:Term)\n"
+        "WHERE t.generation_status = 'fallback'\n"
+        "RETURN t.name AS name",
+        list(dict.fromkeys(table_ids)),
     )
-    return sorted(row["name"] for row in rows)
+    return sorted({row["name"] for row in rows})
 
 
 def fetch_fallback_term_names_for_database(database_name: str) -> list[str]:
-    """Names of every placeholder Term currently stored for one database."""
-    rows = store().query_read(
-        select(s.term.c.name)
-        .select_from(
-            s.term.join(s.table__term, s.table__term.c.term_id == s.term.c.id)
-            .join(
-                s.catalog_table,
-                s.catalog_table.c.id == s.table__term.c.table_id,
-            )
-            .join(
-                s.catalog_schema,
-                s.catalog_schema.c.id == s.catalog_table.c.schema_id,
-            )
-            .join(
-                s.catalog_database,
-                s.catalog_database.c.id == s.catalog_schema.c.database_id,
-            )
-        )
-        .where(
-            s.catalog_database.c.name == database_name,
-            s.term.c.generation_status == "fallback",
-        )
-        .distinct()
+    """Names of every placeholder Term a table of *database_name* represents,
+    sorted, each once."""
+    rows = cypher.read(
+        "MATCH (d:Database {name: $database_name})\n"
+        "MATCH (d)-[:CONTAINS]->(s:Schema)\n"
+        "MATCH (s)-[:CONTAINS]->(x:Table)\n"
+        "MATCH (x)-[:REPRESENTS]->(t:Term)\n"
+        "WHERE t.generation_status = 'fallback'\n"
+        "RETURN t.name AS name",
+        database_name=database_name,
     )
-    return sorted(row["name"] for row in rows)
+    return sorted({row["name"] for row in rows})
 
 
 def fetch_term_synonyms(attr_ids: list[str]) -> dict[str, list[str]]:
-    """``{term_name: [synonym, ...]}`` for the terms behind these attributes.
+    """``{term_name: [synonym, ...]}`` for the Terms behind these attributes.
 
-    Keyed by *name*, not id, because the caller matches synonyms against text.
-    Terms with no synonyms are omitted rather than mapped to an empty list.
+    Keyed by name. A Term with no non-empty synonym is left out. Returns
+    ``{}`` rather than raising when the read fails.
     """
     if not attr_ids:
         return {}
     try:
-        rows = store().query_read(
-            select(s.term.c.name, s.term.c.synonyms)
-            .select_from(
-                s.column_attribute__term.join(
-                    s.term, s.term.c.id == s.column_attribute__term.c.term_id
-                )
-            )
-            .where(
-                s.column_attribute__term.c.attribute_id.in_(list(attr_ids)),
-                s.term.c.synonyms.isnot(None),
-                func.array_length(s.term.c.synonyms, 1) > 0,
-            )
-            .distinct()
+        rows = cypher.read_rows(
+            "UNWIND $rows AS attribute_id\n"
+            "MATCH (a:ColumnAttribute {id: attribute_id})\n"
+            "MATCH (a)-[:PROPERTY_OF]->(t:Term)\n"
+            "WHERE t.synonyms IS NOT NULL\n"
+            "RETURN t.name AS name, t.synonyms AS synonyms",
+            list(attr_ids),
         )
     except Exception:
         logger.warning("fetch_term_synonyms: query failed", exc_info=True)
@@ -628,6 +532,13 @@ def fetch_term_synonyms(attr_ids: list[str]) -> dict[str, list[str]]:
 # The Term list
 # ---------------------------------------------------------------------------
 
+_TERM_FIELDS = (
+    "t.name AS name, t.description AS description, t.synonyms AS synonyms,\n"
+    "  t.id AS id, coalesce(t.name_certified, false) AS name_certified,\n"
+    "  coalesce(t.description_certified, false) AS description_certified,\n"
+    "  t.owner_id AS owner_id"
+)
+
 
 def fetch_all_terms(
     zone_ids: list[str] | None = None,
@@ -639,65 +550,49 @@ def fetch_all_terms(
 ) -> list[dict[str, Any]]:
     """The glossary, paged.
 
-    *zone_ids* is a hard authorization boundary. A Term can be represented by
-    more than one table, so it is returned only when **every** representing
-    table is reachable — a term also representing an out-of-zone table is
-    excluded outright. ``None`` returns everything, for admin callers.
+    *zone_ids* is a hard authorization boundary: a Term is returned only when
+    **every** table representing it is reachable. ``None`` returns
+    everything. *search* keeps the Terms whose name contains it, ignoring
+    case.
 
-    Each row carries its ``zones``, its ``tags``, its ``owner_id`` and its
-    aggregate ``certification``, all scoped to the same boundary, so a card
-    renders chips, an owner and a badge from one response rather than a
-    request per card. Tags are one query for the page, not one per term.
-
-    Ordered by name case-insensitively then by id — the id breaks ties between
-    same-named terms, without which a page boundary could repeat one and skip
-    another. Pair with ``count_terms`` for the total.
+    Each row carries its ``schema_names``, ``zones``, ``tags``, ``owner_id``
+    and aggregate ``certification``, all under the same boundary. Ordered by
+    lowered name then id, so pages neither repeat nor skip a Term. Pair with
+    ``count_terms`` for the total.
     """
     table_ids = _scope_table_ids(zone_ids, data_ids_by_zone)
-    schema_names = (
-        select(func.array_agg(func.distinct(s.catalog_schema.c.name)))
-        .select_from(
-            s.table__term.join(
-                s.catalog_table, s.catalog_table.c.id == s.table__term.c.table_id
-            ).join(
-                s.catalog_schema, s.catalog_schema.c.id == s.catalog_table.c.schema_id
-            )
-        )
-        .where(s.table__term.c.term_id == s.term.c.id)
-        .correlate(s.term)
-        .scalar_subquery()
+    match, parameters = _visible_terms(zone_ids, search, data_ids_by_zone)
+    order, paging = cypher.page(["toLower(t.name)"], "t.id", skip=skip, limit=limit)
+    terms = cypher.read(
+        f"{match}RETURN {_TERM_FIELDS}\n{order}", **parameters, **paging
     )
-
-    statement = (
-        select(
-            s.term.c.name,
-            s.term.c.description,
-            s.term.c.synonyms,
-            s.term.c.id,
-            schema_names.label("schema_names"),
-            s.term.c.name_certified,
-            s.term.c.description_certified,
-            s.term.c.owner_id,
-            _certification(table_ids).label("certification"),
-        )
-        .where(*_semantic_terms(zone_ids, search, data_ids_by_zone))
-        .order_by(func.lower(s.term.c.name), s.term.c.id)
-        .offset(skip)
-    )
-    if limit is not None:
-        statement = statement.limit(limit)
-
-    terms = [dict(r) for r in store().query_read(statement)]
-    # Scoped to the rows just read, so paging does not resolve zones and tags
-    # for the rest of the glossary on every page.
     term_ids = [row["id"] for row in terms]
+    certifications = _certifications(term_ids, table_ids)
+    schemas_by_term = _schema_names_by_term(term_ids)
     zones_by_term = fetch_term_zones_map(zone_ids, term_ids=term_ids)
     tags_by_term = fetch_tags_map(TARGET_TERM, term_ids)
     for row in terms:
-        row["schema_names"] = row["schema_names"] or []
+        row["certification"] = certifications[row["id"]]
+        row["schema_names"] = schemas_by_term.get(row["id"], [])
         row["zones"] = zones_by_term.get(row["id"], [])
         row["tags"] = tags_by_term.get(row["id"], [])
     return terms
+
+
+def _schema_names_by_term(term_ids: list[str]) -> dict[str, list[str]]:
+    """``{term_id: [schema name, ...]}``, sorted and distinct, over the tables
+    representing each Term. A Term with no table is absent."""
+    found: dict[str, set[str]] = {}
+    for row in cypher.read_rows(
+        "UNWIND $rows AS term_id\n"
+        "MATCH (t:Term {id: term_id})\n"
+        "MATCH (x:Table)-[:REPRESENTS]->(t)\n"
+        "MATCH (s:Schema)-[:CONTAINS]->(x)\n"
+        "RETURN term_id, s.name AS name",
+        term_ids,
+    ):
+        found.setdefault(row["term_id"], set()).add(row["name"])
+    return {term_id: sorted(names) for term_id, names in found.items()}
 
 
 def count_terms(
@@ -706,129 +601,91 @@ def count_terms(
     data_ids_by_zone: dict[str, set[str]] | None = None,
 ) -> int:
     """The unpaged size of :func:`fetch_all_terms`, from the same filter."""
-    rows = store().query_read(
-        select(func.count(func.distinct(s.term.c.id)).label("total")).where(
-            *_semantic_terms(zone_ids, search, data_ids_by_zone)
-        )
-    )
+    match, parameters = _visible_terms(zone_ids, search, data_ids_by_zone)
+    rows = cypher.read(f"{match}RETURN count(DISTINCT t.id) AS total", **parameters)
     return int(rows[0]["total"]) if rows else 0
 
 
 def fetch_all_terms_and_attributes(
     zone_ids: list[str] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Every Term and every ColumnAttribute, for a one-shot bulk re-embed.
+    """Every visible Term, as :func:`fetch_all_terms`, and one row per
+    ``semantic`` ColumnAttribute and column that has it, for a bulk re-embed.
 
-    Only ``embed_all_semantic_nodes`` wants this. The second scan is global and
-    expensive; callers that need Term rows alone — the ``/terms`` list, the
-    Exploration graph — should call :func:`fetch_all_terms` and skip it.
+    With *zone_ids*, only the attributes on a column of a reachable table.
     """
     terms = fetch_all_terms(zone_ids=zone_ids)
-
-    statement = (
-        select(
-            s.column_attribute.c.name,
-            s.column_attribute.c.description,
-            s.column_attribute.c.term_name,
-            s.column_attribute.c.source_column,
-            s.catalog_column.c.name.label("column_name"),
-            s.catalog_column.c.description.label("column_description"),
-            attribute_family_prefix(s.column_attribute.c.id).label("family_prefix"),
-            s.catalog_column.c.sample_values,
-            s.catalog_column.c.is_unique,
-            s.catalog_table.c.id.label("table_id"),
-            s.catalog_table.c.name.label("table_name"),
-            s.column_attribute.c.id,
-            s.catalog_schema.c.name.label("schema_name"),
-            s.column_attribute.c.datatype,
-        )
-        .select_from(
-            s.column_attribute.join(
-                s.column__has_attribute,
-                s.column__has_attribute.c.attribute_id == s.column_attribute.c.id,
-            )
-            .join(
-                s.catalog_column,
-                s.catalog_column.c.id == s.column__has_attribute.c.column_id,
-            )
-            .join(s.catalog_table, s.catalog_table.c.id == s.catalog_column.c.table_id)
-            .join(
-                s.catalog_schema, s.catalog_schema.c.id == s.catalog_table.c.schema_id
-            )
-        )
-        .where(s.column_attribute.c.source == SEMANTIC_SOURCE)
-    )
     table_ids = _scope_table_ids(zone_ids)
+    where, parameters = "", {}
     if table_ids is not None:
-        statement = statement.where(s.catalog_table.c.id.in_(table_ids))
+        where = "WHERE x.id IN $scope_table_ids\n"
+        parameters["scope_table_ids"] = table_ids
+    rows = cypher.read(
+        "MATCH (a:ColumnAttribute {source: $semantic})\n"
+        "MATCH (c:Column)-[:HAS_ATTRIBUTE]->(a)\n"
+        "MATCH (x:Table)-[:CONTAINS]->(c)\n"
+        "MATCH (s:Schema)-[:CONTAINS]->(x)\n"
+        f"{where}"
+        "RETURN a.name AS name, a.description AS description,\n"
+        "  a.term_name AS term_name, a.source_column AS source_column,\n"
+        "  c.name AS column_name, c.description AS column_description,\n"
+        f"  {ATTRIBUTE_FAMILY_PREFIXES} AS family_prefixes,\n"
+        "  c.sample_values AS sample_values, c.is_unique AS is_unique,\n"
+        "  x.id AS table_id, x.name AS table_name, a.id AS id,\n"
+        "  s.name AS schema_name, a.datatype AS datatype",
+        semantic=SEMANTIC_SOURCE,
+        **parameters,
+    )
+    return terms, [_with_family_prefix(row) for row in rows]
 
-    return terms, [dict(r) for r in store().query_read(statement)]
+
+def _with_family_prefix(row: dict[str, Any]) -> dict[str, Any]:
+    """*row* with its ``family_prefixes`` list replaced by the one prefix."""
+    row["family_prefix"] = _family_prefix(row.pop("family_prefixes"))
+    return row
 
 
 def get_full_term_by_id(
     term_id: str,
     zone_ids: list[str] | None = None,
 ) -> dict[str, Any] | None:
-    """One Term with its tables, table count, zones and certification.
+    """One Term with its tables, table count, zones, tags and certification,
+    or ``None`` when it is missing or represented by a table outside
+    *zone_ids*.
 
-    Applies the same all-or-nothing rule as :func:`fetch_all_terms`, so a viewer
-    cannot bypass list-level scoping by requesting a term directly by id —
-    ``None`` here becomes a 404.
-
-    ``zones`` is resolved through **both** paths a term carries content by:
-    ColumnAttribute → Column → Table, and SqlAttribute → Sql → Table. A term's
-    SqlAttribute can reference tables no ColumnAttribute touches (a cross-table
-    formula, say), and the term participates in a zone when *either* path
-    reaches it.
+    ``tables`` are ordered by id. ``zones`` are reached through both of the
+    Term's attribute paths: ColumnAttribute to its column's table, and
+    SqlAttribute to the tables its statement reads.
     """
     table_ids = _scope_table_ids(zone_ids)
-    statement = select(
-        s.term.c.name,
-        s.term.c.description,
-        s.term.c.synonyms,
-        s.term.c.id,
-        s.term.c.name_certified,
-        s.term.c.description_certified,
-        s.term.c.owner_id,
-        s.term.c.created,
-        s.term.c.modified,
-        s.term.c.created_by,
-        s.term.c.modified_by,
-        _certification(table_ids).label("certification"),
-    ).where(s.term.c.id == term_id)
-    scope = _in_scope(table_ids)
-    if scope is not None:
-        statement = statement.where(scope)
-
-    rows = store().query_read(statement.limit(1))
+    where, parameters = "", {}
+    if table_ids is not None:
+        where = f"WHERE {_IN_SCOPE}\n"
+        parameters["scope_table_ids"] = table_ids
+    rows = cypher.read(
+        "MATCH (t:Term {id: $term_id})\n"
+        f"{where}"
+        f"RETURN {_TERM_FIELDS},\n"
+        "  t.created AS created, t.modified AS modified,\n"
+        "  t.created_by AS created_by, t.modified_by AS modified_by",
+        term_id=term_id,
+        **parameters,
+    )
     if not rows:
         return None
     result = dict(rows[0])
+    result["certification"] = _certifications([term_id], table_ids)[term_id]
 
-    tables = store().query_read(
-        select(
-            s.catalog_table.c.id,
-            s.catalog_table.c.name,
-            s.catalog_schema.c.id.label("schema_id"),
-            s.catalog_database.c.id.label("db_id"),
-        )
-        .select_from(
-            s.table__term.join(
-                s.catalog_table, s.catalog_table.c.id == s.table__term.c.table_id
-            )
-            .join(
-                s.catalog_schema, s.catalog_schema.c.id == s.catalog_table.c.schema_id
-            )
-            .join(
-                s.catalog_database,
-                s.catalog_database.c.id == s.catalog_schema.c.database_id,
-            )
-        )
-        .where(s.table__term.c.term_id == term_id)
-        .order_by(s.catalog_table.c.id)
+    tables = cypher.read(
+        "MATCH (t:Term {id: $term_id})\n"
+        "MATCH (x:Table)-[:REPRESENTS]->(t)\n"
+        f"{_TABLE_PARENTS}"
+        "RETURN x.id AS id, x.name AS name, s.id AS schema_id, d.id AS db_id\n"
+        "ORDER BY id",
+        term_id=term_id,
     )
-    result["tables"] = [dict(r) for r in tables]
-    result["table_count"] = len(result["tables"])
+    result["tables"] = tables
+    result["table_count"] = len(tables)
     result["zones"] = fetch_term_zones_map(zone_ids, term_ids=[term_id]).get(
         term_id, []
     )
@@ -836,101 +693,66 @@ def get_full_term_by_id(
     return result
 
 
-def _term_zone_rows(path_join, term_filter):
-    """Zone rows reachable from a Term along one attribute path."""
-    return (
-        select(
-            s.term.c.id.label("term_id"),
-            s.zone.c.id,
-            s.zone.c.name,
-            s.zone.c.color,
-            s.zone.c.enabled,
-        )
-        .select_from(path_join)
-        .where(*term_filter)
-        .distinct()
-    )
+# ---------------------------------------------------------------------------
+# Zones of tables and Terms
+# ---------------------------------------------------------------------------
 
 
 def fetch_term_zones_map(
     zone_ids: list[str] | None = None,
     term_ids: list[str] | None = None,
 ) -> dict[str, list[dict[str, Any]]]:
-    """``{term_id: [zone, ...]}``, resolving many terms in one pass.
+    """``{term_id: [zone, ...]}``, each zone once, sorted by name.
 
-    The union of the two paths :func:`get_full_term_by_id` describes, so the
-    Terms list and the Exploration graph render chips without a request per
-    node — and, more to the point, agree with the detail page.
-
-    *term_ids* narrows the scan; it never widens access, which *zone_ids* alone
-    decides. An empty list means no terms, not all of them.
+    A Term is in a zone that covers a table its ColumnAttributes' columns
+    belong to, or that one of its SqlAttributes' statements reads. *term_ids*
+    narrows the read (an empty list means no Terms); *zone_ids* alone decides
+    access: only the enabled zones among them are shown.
     """
     if term_ids is not None and not term_ids:
         return {}
-
-    column_path = (
-        s.term.join(
-            s.column_attribute__term,
-            s.column_attribute__term.c.term_id == s.term.c.id,
-        )
-        .join(
-            s.column__has_attribute,
-            s.column__has_attribute.c.attribute_id
-            == s.column_attribute__term.c.attribute_id,
-        )
-        .join(
-            s.catalog_column,
-            s.catalog_column.c.id == s.column__has_attribute.c.column_id,
-        )
-        .join(s.catalog_table, s.catalog_table.c.id == s.catalog_column.c.table_id)
-        .join(s.catalog_schema, s.catalog_schema.c.id == s.catalog_table.c.schema_id)
-        .join(s.zone_target, zone_covers_table())
-        .join(s.zone, s.zone.c.id == s.zone_target.c.zone_id)
+    statements = (
+        "MATCH (a:ColumnAttribute)-[:PROPERTY_OF]->(t)\n"
+        "MATCH (c:Column)-[:HAS_ATTRIBUTE]->(a)\n"
+        "MATCH (x:Table)-[:CONTAINS]->(c)\n",
+        "MATCH (q:SqlAttribute)-[:PROPERTY_OF]->(t)\n"
+        "MATCH (q)-[:HAS_SQL]->(:Sql)-[:SQL]->(x:Table)\n",
     )
-    sql_path = (
-        s.term.join(
-            s.sql_attribute__term, s.sql_attribute__term.c.term_id == s.term.c.id
-        )
-        .join(
-            s.sql_attribute__sql,
-            s.sql_attribute__sql.c.attribute_id == s.sql_attribute__term.c.attribute_id,
-        )
-        .join(
-            s.sql_query__table,
-            s.sql_query__table.c.sql_query_id == s.sql_attribute__sql.c.sql_query_id,
-        )
-        .join(s.catalog_table, s.catalog_table.c.id == s.sql_query__table.c.table_id)
-        .join(s.catalog_schema, s.catalog_schema.c.id == s.catalog_table.c.schema_id)
-        .join(s.zone_target, zone_covers_table())
-        .join(s.zone, s.zone.c.id == s.zone_target.c.zone_id)
+    tables_by_term: dict[str, set[str]] = {}
+    for path in statements:
+        if term_ids is None:
+            rows = cypher.read(
+                f"MATCH (t:Term)\n{path}RETURN DISTINCT t.id AS term_id, x.id AS table_id"
+            )
+        else:
+            rows = cypher.read_rows(
+                "UNWIND $rows AS term_id\n"
+                "MATCH (t:Term {id: term_id})\n"
+                f"{path}RETURN DISTINCT term_id, x.id AS table_id",
+                list(dict.fromkeys(term_ids)),
+            )
+        for row in rows:
+            tables_by_term.setdefault(row["term_id"], set()).add(row["table_id"])
+
+    table_ids = sorted(
+        {table_id for tables in tables_by_term.values() for table_id in tables}
     )
-
-    term_filter: list[Any] = []
-    if term_ids is not None:
-        term_filter.append(s.term.c.id.in_(list(term_ids)))
-    if zone_ids is not None:
-        # A viewer never sees a disabled zone's chip, even when its id is in
-        # zone_ids -- access may have been granted before it was retired.
-        term_filter.append(s.zone.c.id.in_(list(zone_ids)))
-        term_filter.append(s.zone.c.enabled.is_(True))
-
-    rows = store().query_read(
-        _term_zone_rows(column_path, term_filter).union(
-            _term_zone_rows(sql_path, term_filter)
-        )
+    # The caller's zones always admit the tables they cover, so narrowing the
+    # tables to what the zones allow drops no zone the caller may see.
+    zones_by_table = (
+        zones.fetch_table_zones_map(zone_ids, table_ids=table_ids) if table_ids else {}
     )
     result: dict[str, list[dict[str, Any]]] = {}
-    for row in rows:
-        result.setdefault(row["term_id"], []).append(
-            {
-                "id": row["id"],
-                "name": row["name"],
-                "color": row["color"],
-                "enabled": row["enabled"],
-            }
-        )
-    for term_id, zones in result.items():
-        result[term_id] = sorted(zones, key=lambda zone: zone["name"])
+    for term_id, tables in tables_by_term.items():
+        found = {
+            zone["id"]: zone
+            for table_id in tables
+            for zone in zones_by_table.get(table_id, [])
+        }
+        if found:
+            result[term_id] = sorted(
+                found.values(), key=lambda zone: (zone["name"], zone["id"])
+            )
     return result
 
 
@@ -940,27 +762,15 @@ def fetch_term_zones_map(
 
 
 def fetch_table_schema_map(database_name: str) -> dict[str, str]:
-    """``{table_name_lower: schema_name}`` for one database.
-
-    The SqlAttribute suggester uses it to qualify bare table names in generated
-    SELECTs. Lower-cased keys, and last write wins on a collision — two schemas
-    with the same table name resolve arbitrarily, as before.
-    """
-    rows = store().query_read(
-        select(
-            s.catalog_table.c.name.label("table_name"),
-            s.catalog_schema.c.name.label("schema_name"),
-        )
-        .select_from(
-            s.catalog_table.join(
-                s.catalog_schema, s.catalog_schema.c.id == s.catalog_table.c.schema_id
-            ).join(
-                s.catalog_database,
-                s.catalog_database.c.id == s.catalog_schema.c.database_id,
-            )
-        )
-        .where(s.catalog_database.c.name == database_name)
-        .order_by(s.catalog_table.c.id)
+    """``{table_name_lower: schema_name}`` for one database. On a collision
+    the table with the highest id wins."""
+    rows = cypher.read(
+        "MATCH (d:Database {name: $database_name})\n"
+        "MATCH (d)-[:CONTAINS]->(s:Schema)\n"
+        "MATCH (s)-[:CONTAINS]->(x:Table)\n"
+        "RETURN x.name AS table_name, s.name AS schema_name\n"
+        "ORDER BY x.id",
+        database_name=database_name,
     )
     return {
         row["table_name"].lower(): row["schema_name"]
@@ -969,75 +779,51 @@ def fetch_table_schema_map(database_name: str) -> dict[str, str]:
     }
 
 
+_SQL = graph_schema.node(graph_schema.SQL)
+
+
+def _sql_row(properties: dict[str, Any]) -> dict[str, Any]:
+    """A statement's whole SQL row: its properties, ``sql_hash`` included."""
+    return {**_SQL.row(properties), "sql_hash": properties.get("sql_hash")}
+
+
 def fetch_terms_with_sqls(
     source: str = SEMANTIC_SOURCE,
     database_name: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Every Term with the **ingestion** SQL of its connected tables.
+    """Every Term of *source* with the **ingestion** statements that read
+    the tables it represents: ``{term_id, term_name, term_description,
+    sqls: [{sql_text, sql_id, props}]}``, by Term id, statements by id.
 
-    Statements owned by a SqlAttribute or CustomAnalysis are excluded, so
-    generated semantic SQL cannot feed the next round of suggestions — a
-    feedback loop where the suggester learns from itself.
-
-    *source* defaults to ``SEMANTIC_SOURCE`` — matching main's version, which
-    hardcoded it — so callers that never cared about non-semantic terms (the
-    zero-arg call sites/tests) keep working unchanged; it's only a parameter
-    at all because ``sql_attribute_suggester.py`` passes it explicitly.
-
-    Terms with no ingestion query are omitted. When *database_name* is given,
-    only terms whose tables belong to that database are returned — required
-    when compiling one DB at a time so SqlAttribute validation uses a
-    matching catalog.
-
-    ``props`` is the statement row itself. There are no per-month counters —
-    they were measured as unread by anything, and the schema does not carry
-    them.
+    A statement a SqlAttribute or a CustomAnalysis has is left out, so
+    generated SQL never feeds the next round of suggestions. A Term with no
+    such statement is left out. With *database_name*, only the tables of that
+    database count. ``props`` is the statement's whole row.
     """
-    owned = (
-        select(literal(1))
-        .where(s.sql_attribute__sql.c.sql_query_id == s.sql_query.c.id)
-        .correlate(s.sql_query)
-        .exists()
-    ) | (
-        select(literal(1))
-        .where(s.custom_analysis__sql.c.sql_query_id == s.sql_query.c.id)
-        .correlate(s.sql_query)
-        .exists()
+    if database_name is None:
+        tables = "MATCH (x:Table)-[:REPRESENTS]->(t)\n"
+        parameters: dict[str, Any] = {}
+    else:
+        tables = (
+            "MATCH (x:Table)-[:REPRESENTS]->(t)\n"
+            "MATCH (s:Schema {id: x.schema_id})\n"
+            "MATCH (d:Database {id: s.database_id})\n"
+            "WHERE d.name = $database_name\n"
+        )
+        parameters = {"database_name": database_name}
+    rows = cypher.read(
+        "MATCH (t:Term {source: $source})\n"
+        f"{tables}"
+        "MATCH (q:Sql)-[:SQL]->(x)\n"
+        "WHERE NOT EXISTS { MATCH (o)-[:HAS_SQL]->(q)"
+        " WHERE o:SqlAttribute OR o:CustomAnalysis }\n"
+        "RETURN DISTINCT t.id AS term_id, t.name AS term_name,\n"
+        "  t.description AS term_description, q.id AS sql_id,\n"
+        "  properties(q) AS sql\n"
+        "ORDER BY term_id, sql_id",
+        source=source,
+        **parameters,
     )
-
-    statement = (
-        select(
-            s.term.c.id.label("term_id"),
-            s.term.c.name.label("term_name"),
-            s.term.c.description.label("term_description"),
-            s.sql_query,
-        )
-        .select_from(
-            s.term.join(s.table__term, s.table__term.c.term_id == s.term.c.id)
-            .join(
-                s.sql_query__table,
-                s.sql_query__table.c.table_id == s.table__term.c.table_id,
-            )
-            .join(s.sql_query, s.sql_query.c.id == s.sql_query__table.c.sql_query_id)
-        )
-        .where(s.term.c.source == source, ~owned)
-        .distinct()
-        .order_by(s.term.c.id, s.sql_query.c.id)
-    )
-    if database_name is not None:
-        statement = statement.select_from(
-            s.catalog_schema.join(
-                s.catalog_database,
-                s.catalog_database.c.id == s.catalog_schema.c.database_id,
-            )
-        ).where(
-            s.table__term.c.table_id == s.catalog_table.c.id,
-            s.catalog_table.c.schema_id == s.catalog_schema.c.id,
-            s.catalog_database.c.name == database_name,
-        )
-
-    rows = store().query_read(statement)
-
     grouped: dict[str, dict[str, Any]] = {}
     for row in rows:
         entry = grouped.setdefault(
@@ -1049,11 +835,7 @@ def fetch_terms_with_sqls(
                 "sqls": [],
             },
         )
-        props = {
-            key: value
-            for key, value in row.items()
-            if key not in {"term_id", "term_name", "term_description"}
-        }
+        props = _sql_row(row["sql"])
         entry["sqls"].append(
             {
                 "sql_text": props.get("sql_full_query"),
@@ -1064,239 +846,53 @@ def fetch_terms_with_sqls(
     return list(grouped.values())
 
 
-def _embedding_attrs_for_table(table_id: str):
-    return (
-        select(
-            s.column_attribute.c.name,
-            s.column_attribute.c.description,
-            s.column_attribute.c.term_name,
-            s.column_attribute.c.source_column,
-            s.catalog_column.c.description.label("column_description"),
-            attribute_family_prefix(s.column_attribute.c.id).label("family_prefix"),
-            s.catalog_column.c.sample_values,
-            s.catalog_column.c.is_unique,
-            s.catalog_table.c.id.label("table_id"),
-            s.catalog_table.c.name.label("table_name"),
-            s.column_attribute.c.id,
-            s.catalog_schema.c.name.label("schema_name"),
-        )
-        .select_from(
-            s.column_attribute.join(
-                s.column__has_attribute,
-                s.column__has_attribute.c.attribute_id == s.column_attribute.c.id,
-            )
-            .join(
-                s.catalog_column,
-                s.catalog_column.c.id == s.column__has_attribute.c.column_id,
-            )
-            .join(s.catalog_table, s.catalog_table.c.id == s.catalog_column.c.table_id)
-            .join(
-                s.catalog_schema, s.catalog_schema.c.id == s.catalog_table.c.schema_id
-            )
-        )
-        .where(
-            s.catalog_table.c.id == table_id,
-            s.column_attribute.c.source == SEMANTIC_SOURCE,
-        )
-    )
+_EMBEDDING_ATTRIBUTE_FIELDS = (
+    "a.name AS name, a.description AS description, a.term_name AS term_name,\n"
+    "  a.source_column AS source_column,\n"
+    "  c.description AS column_description,\n"
+    f"  {ATTRIBUTE_FAMILY_PREFIXES} AS family_prefixes,\n"
+    "  c.sample_values AS sample_values, c.is_unique AS is_unique,\n"
+    "  x.id AS table_id, x.name AS table_name, a.id AS id"
+)
 
 
 def fetch_terms_and_attributes_for_table(
     table_id: str,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """``(terms, attrs)`` written for one table — the inline embedding input."""
-    terms = store().query_read(
-        select(
-            s.term.c.name,
-            s.term.c.description,
-            s.term.c.synonyms,
-            s.term.c.id,
-            func.array_agg(func.distinct(s.catalog_schema.c.name)).label(
-                "schema_names"
-            ),
-        )
-        .select_from(
-            s.table__term.join(s.term, s.term.c.id == s.table__term.c.term_id)
-            .join(s.catalog_table, s.catalog_table.c.id == s.table__term.c.table_id)
-            .join(
-                s.catalog_schema, s.catalog_schema.c.id == s.catalog_table.c.schema_id
-            )
-        )
-        .where(
-            s.table__term.c.table_id == table_id,
-            s.term.c.source == SEMANTIC_SOURCE,
-        )
-        .group_by(s.term.c.id)
+    """``(terms, attrs)`` of one table, the inline embedding input: the
+    ``semantic`` Terms it represents, and one row per ``semantic``
+    ColumnAttribute and column of the table that has it."""
+    rows = cypher.read(
+        "MATCH (x:Table {id: $table_id})\n"
+        "MATCH (x)-[:REPRESENTS]->(t:Term)\n"
+        "WHERE t.source = $semantic\n"
+        "MATCH (s:Schema)-[:CONTAINS]->(x)\n"
+        "RETURN t.name AS name, t.description AS description,\n"
+        "  t.synonyms AS synonyms, t.id AS id, s.name AS schema_name",
+        table_id=table_id,
+        semantic=SEMANTIC_SOURCE,
     )
-    attrs = store().query_read(_embedding_attrs_for_table(table_id))
-    return [dict(r) for r in terms], [dict(r) for r in attrs]
-
-
-def fetch_term_and_column_attributes_for_embedding(
-    term_id: str,
-) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
-    """One Term and its ColumnAttributes, for a semantic VDB re-embed."""
-    terms = store().query_read(
-        select(
-            s.term.c.name,
-            s.term.c.description,
-            s.term.c.synonyms,
-            s.term.c.id,
-            s.catalog_database.c.name.label("database_name"),
-        )
-        .select_from(
-            s.term.outerjoin(s.table__term, s.table__term.c.term_id == s.term.c.id)
-            .outerjoin(
-                s.catalog_table, s.catalog_table.c.id == s.table__term.c.table_id
-            )
-            .outerjoin(
-                s.catalog_schema, s.catalog_schema.c.id == s.catalog_table.c.schema_id
-            )
-            .outerjoin(
-                s.catalog_database,
-                s.catalog_database.c.id == s.catalog_schema.c.database_id,
-            )
-        )
-        .where(s.term.c.id == term_id)
-        # Ordered so a term spanning two databases reports the same one on
-        # every call.
-        .order_by(s.catalog_database.c.id)
-        .limit(1)
+    terms = [
+        {
+            "name": row["name"],
+            "description": row["description"],
+            "synonyms": row["synonyms"],
+            "id": row["id"],
+            "schema_names": [row["schema_name"]],
+        }
+        for row in rows
+    ]
+    attrs = cypher.read(
+        "MATCH (x:Table {id: $table_id})\n"
+        "MATCH (s:Schema)-[:CONTAINS]->(x)\n"
+        "MATCH (x)-[:CONTAINS]->(c:Column)\n"
+        "MATCH (c)-[:HAS_ATTRIBUTE]->(a:ColumnAttribute)\n"
+        "WHERE a.source = $semantic\n"
+        f"RETURN {_EMBEDDING_ATTRIBUTE_FIELDS}, s.name AS schema_name",
+        table_id=table_id,
+        semantic=SEMANTIC_SOURCE,
     )
-    if not terms:
-        return None, []
-
-    attrs = store().query_read(
-        select(
-            s.column_attribute.c.name,
-            s.column_attribute.c.description,
-            s.column_attribute.c.term_name,
-            s.column_attribute.c.source_column,
-            s.catalog_column.c.description.label("column_description"),
-            attribute_family_prefix(s.column_attribute.c.id).label("family_prefix"),
-            s.catalog_column.c.sample_values,
-            s.catalog_column.c.is_unique,
-            s.catalog_table.c.id.label("table_id"),
-            s.catalog_table.c.name.label("table_name"),
-            s.column_attribute.c.id,
-        )
-        .select_from(
-            s.column_attribute__term.join(
-                s.column_attribute,
-                s.column_attribute.c.id == s.column_attribute__term.c.attribute_id,
-            )
-            .outerjoin(
-                s.column__has_attribute,
-                s.column__has_attribute.c.attribute_id == s.column_attribute.c.id,
-            )
-            .outerjoin(
-                s.catalog_column,
-                s.catalog_column.c.id == s.column__has_attribute.c.column_id,
-            )
-            # Outer, like the join above it: an attribute need not reach a
-            # column, and an inner join here would drop those attributes
-            # entirely rather than leaving their table fields null.
-            .outerjoin(
-                s.catalog_table,
-                s.catalog_table.c.id == s.catalog_column.c.table_id,
-            )
-        )
-        .where(s.column_attribute__term.c.term_id == term_id)
-        .order_by(s.column_attribute.c.id)
-    )
-    return dict(terms[0]), [dict(r) for r in attrs]
-
-
-def fetch_column_attribute_embedding_contexts_by_column_id(
-    column_id: str,
-) -> list[tuple[dict[str, Any], list[dict[str, Any]]]]:
-    """The Term contexts a column's description or sample-value update invalidates.
-
-    Both are part of a ColumnAttribute's embedding text, so editing either on a
-    column stales every attribute on it and every term behind those.
-    """
-    rows = store().query_read(
-        select(
-            s.term.c.name.label("term_name"),
-            s.term.c.description.label("term_description"),
-            s.term.c.synonyms.label("term_synonyms"),
-            s.term.c.id.label("term_id"),
-            s.catalog_database.c.name.label("database_name"),
-            s.column_attribute.c.name,
-            s.column_attribute.c.description,
-            s.column_attribute.c.term_name,
-            s.column_attribute.c.source_column,
-            s.catalog_column.c.description.label("column_description"),
-            attribute_family_prefix(s.column_attribute.c.id).label("family_prefix"),
-            s.catalog_column.c.sample_values,
-            s.catalog_column.c.is_unique,
-            s.catalog_table.c.id.label("table_id"),
-            s.catalog_table.c.name.label("table_name"),
-            s.catalog_schema.c.name.label("schema_name"),
-            s.column_attribute.c.id,
-        )
-        .select_from(
-            s.catalog_column.join(
-                s.column__has_attribute,
-                s.column__has_attribute.c.column_id == s.catalog_column.c.id,
-            )
-            .join(
-                s.column_attribute,
-                s.column_attribute.c.id == s.column__has_attribute.c.attribute_id,
-            )
-            .join(
-                s.column_attribute__term,
-                s.column_attribute__term.c.attribute_id == s.column_attribute.c.id,
-            )
-            .join(s.term, s.term.c.id == s.column_attribute__term.c.term_id)
-            .outerjoin(
-                s.catalog_table, s.catalog_table.c.id == s.catalog_column.c.table_id
-            )
-            .outerjoin(
-                s.catalog_schema, s.catalog_schema.c.id == s.catalog_table.c.schema_id
-            )
-            .outerjoin(
-                s.catalog_database,
-                s.catalog_database.c.id == s.catalog_schema.c.database_id,
-            )
-        )
-        .where(s.catalog_column.c.id == column_id)
-        .order_by(s.term.c.id, s.column_attribute.c.id)
-    )
-
-    contexts: dict[str, tuple[dict[str, Any], list[dict[str, Any]]]] = {}
-    for row in rows:
-        term_id = row["term_id"]
-        if not term_id:
-            continue
-        if term_id not in contexts:
-            contexts[term_id] = (
-                {
-                    "name": row["term_name"] or "",
-                    "description": row["term_description"] or "",
-                    "synonyms": row["term_synonyms"] or [],
-                    "id": term_id,
-                    "database_name": row["database_name"] or "",
-                },
-                [],
-            )
-        contexts[term_id][1].append(
-            {
-                "name": row["name"],
-                "description": row["description"],
-                "term_name": row["term_name"],
-                "source_column": row["source_column"],
-                "column_description": row["column_description"],
-                "family_prefix": row["family_prefix"],
-                "sample_values": row["sample_values"],
-                "is_unique": row["is_unique"],
-                "table_id": row["table_id"],
-                "table_name": row["table_name"],
-                "schema_name": row["schema_name"],
-                "id": row["id"],
-            }
-        )
-    return list(contexts.values())
+    return terms, [_with_family_prefix(row) for row in attrs]
 
 
 # ---------------------------------------------------------------------------
@@ -1304,21 +900,25 @@ def fetch_column_attribute_embedding_contexts_by_column_id(
 # ---------------------------------------------------------------------------
 
 
-def _column_attribute_scope(term_id: str, zone_ids: list[str] | None):
-    """A ColumnAttribute is owned by exactly one table, via ``attr.table_id``.
-
-    So a plain membership filter is enough here — no all-or-nothing check, which
-    is a genuine difference from the Term rule and not an oversight.
-    """
-    conditions = [
-        s.column_attribute.c.source == SEMANTIC_SOURCE,
-        s.column_attribute.c.term_name
-        == select(s.term.c.name).where(s.term.c.id == term_id).scalar_subquery(),
-    ]
+def _column_attribute_scope(
+    term_id: str, zone_ids: list[str] | None
+) -> tuple[str, dict[str, Any]]:
+    """``MATCH ... WHERE ...`` binding ``a``, a Term's ColumnAttributes: the
+    ``semantic`` ones whose ``term_name`` is the Term's name. With *zone_ids*,
+    those whose ``table_id`` the zones reach: a plain membership test, since
+    an attribute belongs to one table."""
+    parameters: dict[str, Any] = {"term_id": term_id, "semantic": SEMANTIC_SOURCE}
+    where = "WHERE a.source = $semantic"
     table_ids = _scope_table_ids(zone_ids)
     if table_ids is not None:
-        conditions.append(s.column_attribute.c.table_id.in_(table_ids))
-    return conditions
+        where += " AND a.table_id IN $scope_table_ids"
+        parameters["scope_table_ids"] = table_ids
+    return (
+        "MATCH (t:Term {id: $term_id})\n"
+        "MATCH (a:ColumnAttribute {term_name: t.name})\n"
+        f"{where}\n",
+        parameters,
+    )
 
 
 def fetch_column_attribute_counts(
@@ -1326,33 +926,32 @@ def fetch_column_attribute_counts(
     data_ids_by_zone: dict[str, set[str]] | None = None,
     term_ids: list[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """``[{term_id, count}]`` per Term. Terms with none are omitted."""
-    statement = (
-        select(
-            s.column_attribute__term.c.term_id,
-            func.count(func.distinct(s.column_attribute.c.id)).label("count"),
-        )
-        .select_from(
-            s.column_attribute.join(
-                s.column_attribute__term,
-                s.column_attribute__term.c.attribute_id == s.column_attribute.c.id,
-            )
-        )
-        .where(s.column_attribute.c.source == SEMANTIC_SOURCE)
-        .group_by(s.column_attribute__term.c.term_id)
-    )
+    """``[{term_id, count}]`` of ``semantic`` ColumnAttributes per Term, by
+    ``PROPERTY_OF``. A Term with none is left out; *term_ids* narrows."""
+    if term_ids is not None and not term_ids:
+        return []
     table_ids = _scope_table_ids(zone_ids, data_ids_by_zone)
+    where = "WHERE a.source = $semantic"
+    parameters: dict[str, Any] = {"semantic": SEMANTIC_SOURCE}
     if table_ids is not None:
-        statement = statement.where(s.column_attribute.c.table_id.in_(table_ids))
-    if term_ids is not None:
-        statement = statement.where(
-            s.column_attribute__term.c.term_id.in_(list(term_ids))
+        where += " AND a.table_id IN $scope_table_ids"
+        parameters["scope_table_ids"] = table_ids
+    returned = "RETURN t.id AS term_id, count(DISTINCT a.id) AS count"
+    if term_ids is None:
+        rows = cypher.read(
+            f"MATCH (a:ColumnAttribute)-[:PROPERTY_OF]->(t:Term)\n{where}\n{returned}",
+            **parameters,
         )
-
-    return [
-        {"term_id": r["term_id"], "count": int(r["count"])}
-        for r in store().query_read(statement)
-    ]
+    else:
+        rows = cypher.read_rows(
+            "UNWIND $rows AS term_id\n"
+            "MATCH (t:Term {id: term_id})\n"
+            "MATCH (a:ColumnAttribute)-[:PROPERTY_OF]->(t)\n"
+            f"{where}\n{returned}",
+            list(dict.fromkeys(term_ids)),
+            **parameters,
+        )
+    return [{"term_id": r["term_id"], "count": int(r["count"])} for r in rows]
 
 
 def fetch_column_attributes_by_term_id(
@@ -1362,56 +961,38 @@ def fetch_column_attributes_by_term_id(
     skip: int = 0,
     limit: int | None = None,
 ) -> list[dict[str, Any]]:
-    """One Term's ColumnAttributes, with their columns and zones.
+    """One Term's ColumnAttributes, with their columns, zones and tags.
 
-    One row per attribute even when several columns declare it: the sample
-    values come from the lowest-id one. Without that collapse the rows outnumber
-    the total the pager was handed, and the last attributes become unreachable.
-
-    Ordered by name then id, so *skip* and *limit* page it stably; pair with
-    ``count_column_attributes_by_term_id``.
+    One row per attribute; ``sample_values`` come from the lowest-id column
+    that has it, rendered as text. By name then id, so *skip* and *limit*
+    page it stably; pair with ``count_column_attributes_by_term_id``.
     """
-    sample_values = (
-        select(s.catalog_column.c.sample_values)
-        .select_from(
-            s.column__has_attribute.join(
-                s.catalog_column,
-                s.catalog_column.c.id == s.column__has_attribute.c.column_id,
-            )
-        )
-        .where(s.column__has_attribute.c.attribute_id == s.column_attribute.c.id)
-        .order_by(s.catalog_column.c.id)
-        .limit(1)
-        .correlate(s.column_attribute)
-        .scalar_subquery()
+    match, parameters = _column_attribute_scope(term_id, zone_ids)
+    order, paging = cypher.page(["a.name"], "a.id", skip=skip, limit=limit)
+    found = cypher.read(
+        f"{match}"
+        "RETURN a.id AS id, a.name AS name, a.description AS description,\n"
+        "  a.term_name AS term_name, a.source_column AS source_column,\n"
+        "  a.datatype AS datatype, a.table_id AS table_id,\n"
+        "  [(c:Column)-[:HAS_ATTRIBUTE]->(a) | [c.id, c.sample_values]] AS samples,\n"
+        "  coalesce(a.certified, false) AS certified, a.created AS created,\n"
+        "  a.modified AS modified, a.created_by AS created_by,\n"
+        "  a.modified_by AS modified_by\n"
+        f"{order}",
+        **parameters,
+        **paging,
     )
-    statement = (
-        select(
-            s.column_attribute.c.id,
-            s.column_attribute.c.name,
-            s.column_attribute.c.description,
-            s.column_attribute.c.term_name,
-            s.column_attribute.c.source_column,
-            s.column_attribute.c.datatype,
-            s.column_attribute.c.table_id,
-            sample_values.label("sample_values"),
-            s.column_attribute.c.certified,
-            s.column_attribute.c.created,
-            s.column_attribute.c.modified,
-            s.column_attribute.c.created_by,
-            s.column_attribute.c.modified_by,
+    rows = []
+    for row in found:
+        samples = row.pop("samples")
+        row["sample_values"] = (
+            min(samples, key=lambda pair: pair[0])[1] if samples else None
         )
-        .where(*_column_attribute_scope(term_id, zone_ids))
-        .order_by(s.column_attribute.c.name, s.column_attribute.c.id)
-        .offset(skip)
-    )
-    if limit is not None:
-        statement = statement.limit(limit)
+        rows.append(row)
 
-    rows = [dict(r) for r in store().query_read(statement)]
     table_ids = [row["table_id"] for row in rows if row["table_id"]]
     zones_by_table = (
-        fetch_table_zones_map(zone_ids=zone_ids, table_ids=list(set(table_ids)))
+        zones.fetch_table_zones_map(zone_ids, table_ids=sorted(set(table_ids)))
         if table_ids
         else {}
     )
@@ -1434,20 +1015,14 @@ def count_column_attributes_by_term_id(
     zone_ids: list[str] | None = None,
 ) -> int:
     """The unpaged size of :func:`fetch_column_attributes_by_term_id`."""
-    rows = store().query_read(
-        select(func.count(func.distinct(s.column_attribute.c.id)).label("total")).where(
-            *_column_attribute_scope(term_id, zone_ids)
-        )
-    )
+    match, parameters = _column_attribute_scope(term_id, zone_ids)
+    rows = cypher.read(f"{match}RETURN count(DISTINCT a.id) AS total", **parameters)
     return int(rows[0]["total"]) if rows else 0
 
 
 def find_column_attribute_by_column_id(column_id: str) -> str | None:
-    """The semantic ColumnAttribute a column carries.
-
-    Re-exported from :mod:`auto_ontology.dal.attributes`: callers import it from both
-    modules, so both keep it.
-    """
+    """The semantic ColumnAttribute a column carries: callers import it from
+    both modules, so both keep it."""
     from auto_ontology.dal.attributes import (
         find_column_attribute_by_column_id as delegate,
     )
@@ -1463,28 +1038,130 @@ def find_column_attribute_by_column_id(column_id: str) -> str | None:
 def fetch_semantic_coverage(
     column_ids: list[str], table_ids: list[str]
 ) -> tuple[set[str], set[str]]:
-    """``(column ids with a ColumnAttribute, table ids a semantic Term represents)``."""
+    """``(column ids with a ColumnAttribute, table ids a semantic Term
+    represents)``, among the given ones."""
     columns: set[str] = set()
     tables: set[str] = set()
     if column_ids:
-        rows = store().query_read(
-            select(s.column__has_attribute.c.column_id)
-            .where(s.column__has_attribute.c.column_id.in_(column_ids))
-            .distinct()
-        )
-        columns = {str(r["column_id"]) for r in rows}
-    if table_ids:
-        rows = store().query_read(
-            select(s.table__term.c.table_id)
-            .join(s.term, s.term.c.id == s.table__term.c.term_id)
-            .where(
-                s.table__term.c.table_id.in_(table_ids),
-                s.term.c.source == SEMANTIC_SOURCE,
+        columns = {
+            str(row["id"])
+            for row in cypher.read_rows(
+                "UNWIND $rows AS column_id\n"
+                "MATCH (c:Column {id: column_id})\n"
+                "WHERE EXISTS { MATCH (c)-[:HAS_ATTRIBUTE]->(:ColumnAttribute) }\n"
+                "RETURN DISTINCT c.id AS id",
+                list(dict.fromkeys(column_ids)),
             )
-            .distinct()
-        )
-        tables = {str(r["table_id"]) for r in rows}
+        }
+    if table_ids:
+        tables = {
+            str(row["id"])
+            for row in cypher.read_rows(
+                "UNWIND $rows AS table_id\n"
+                "MATCH (x:Table {id: table_id})\n"
+                "WHERE EXISTS { MATCH (x)-[:REPRESENTS]->(t:Term)"
+                " WHERE t.source = $semantic }\n"
+                "RETURN DISTINCT x.id AS id",
+                list(dict.fromkeys(table_ids)),
+                semantic=SEMANTIC_SOURCE,
+            )
+        }
     return columns, tables
+
+
+_PAIR_PARAMETERS = {"semantic": SEMANTIC_SOURCE, "represents": REL_REPRESENTS}
+
+
+def _pairs_from_terms(term_ids: list[str]) -> list[dict[str, Any]]:
+    anchor = "UNWIND $rows AS term_id\nMATCH (t:Term {id: term_id})\n"
+    return [
+        *cypher.read_rows(
+            f"{anchor}MATCH (x:Table)-[:REPRESENTS]->(t)\n"
+            "WHERE t.source = $semantic\n"
+            "RETURN DISTINCT t.id AS term_id, x.id AS table_id, $represents AS path",
+            term_ids,
+            **_PAIR_PARAMETERS,
+        ),
+        *cypher.read_rows(
+            f"{anchor}MATCH (a:ColumnAttribute)-[:PROPERTY_OF]->(t)\n"
+            "WHERE t.source = $semantic AND a.source = $semantic\n"
+            "MATCH (c:Column)-[r:HAS_ATTRIBUTE|SEMANTIC_FK]->(a)\n"
+            "RETURN DISTINCT t.id AS term_id, c.table_id AS table_id,"
+            " type(r) AS path",
+            term_ids,
+            **_PAIR_PARAMETERS,
+        ),
+    ]
+
+
+def _pairs_from_tables(table_ids: list[str]) -> list[dict[str, Any]]:
+    anchor = "UNWIND $rows AS table_id\nMATCH (x:Table {id: table_id})\n"
+    return [
+        *cypher.read_rows(
+            f"{anchor}MATCH (x)-[:REPRESENTS]->(t:Term)\n"
+            "WHERE t.source = $semantic\n"
+            "RETURN DISTINCT t.id AS term_id, x.id AS table_id, $represents AS path",
+            table_ids,
+            **_PAIR_PARAMETERS,
+        ),
+        *cypher.read_rows(
+            f"{anchor}MATCH (x)-[:CONTAINS]->(c:Column)\n"
+            "MATCH (c)-[r:HAS_ATTRIBUTE|SEMANTIC_FK]->(a:ColumnAttribute)\n"
+            "WHERE a.source = $semantic\n"
+            "MATCH (a)-[:PROPERTY_OF]->(t:Term)\n"
+            "WHERE t.source = $semantic\n"
+            "RETURN DISTINCT t.id AS term_id, x.id AS table_id, type(r) AS path",
+            table_ids,
+            **_PAIR_PARAMETERS,
+        ),
+    ]
+
+
+def _all_pairs() -> list[dict[str, Any]]:
+    parameters = _PAIR_PARAMETERS
+    return [
+        *cypher.read(
+            "MATCH (t:Term {source: $semantic})\n"
+            "MATCH (x:Table)-[:REPRESENTS]->(t)\n"
+            "RETURN DISTINCT t.id AS term_id, x.id AS table_id, $represents AS path",
+            **parameters,
+        ),
+        *cypher.read(
+            "MATCH (t:Term {source: $semantic})\n"
+            "MATCH (a:ColumnAttribute)-[:PROPERTY_OF]->(t)\n"
+            "WHERE a.source = $semantic\n"
+            "MATCH (c:Column)-[r:HAS_ATTRIBUTE|SEMANTIC_FK]->(a)\n"
+            "RETURN DISTINCT t.id AS term_id, c.table_id AS table_id,"
+            " type(r) AS path",
+            **parameters,
+        ),
+    ]
+
+
+def _representing_tables(term_ids: Iterable[str]) -> dict[str, set[str]]:
+    found: dict[str, set[str]] = {}
+    for row in cypher.read_rows(
+        "UNWIND $rows AS term_id\n"
+        "MATCH (t:Term {id: term_id})\n"
+        "MATCH (x:Table)-[:REPRESENTS]->(t)\n"
+        "RETURN term_id, x.id AS table_id",
+        sorted(set(term_ids)),
+    ):
+        found.setdefault(row["term_id"], set()).add(row["table_id"])
+    return found
+
+
+def _database_table_ids(database_name: str) -> set[str]:
+    return {
+        row["id"]
+        for row in cypher.read(
+            "MATCH (d:Database {name: $database_name})\n"
+            "MATCH (d)-[:CONTAINS]->(s:Schema)\n"
+            "MATCH (s)-[:CONTAINS]->(x:Table)\n"
+            "RETURN x.id AS id",
+            database_name=database_name,
+        )
+    }
 
 
 def fetch_term_table_pairs(
@@ -1495,125 +1172,58 @@ def fetch_term_table_pairs(
     term_ids: list[str] | None = None,
     table_ids: list[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """``{term_id, table_id}`` — the one definition of "related".
+    """``{term_id, table_id, path}``: the one definition of "related", each
+    row once, in no order.
 
-    A term is linked to a table by REPRESENTS, or through a ColumnAttribute
-    reached by HAS_ATTRIBUTE **or** SEMANTIC_FK. That third path is what links,
-    say, ``Request`` to ``User`` when ``requests.creator_id`` references
-    ``users.id``.
-
-    Shared by the related list, the per-term count and the Exploration graph, so
-    a term's badge, the "Relationships" column, and the length of the list
-    behind them cannot report three different numbers.
-
-    Both branches require ``source = 'semantic'`` on the Term, matching
-    ``fetch_all_terms``: a non-semantic Term never appears in the semantic
-    graph, so counting it as a neighbour would put a number on a card no list
-    can reach.
-
-    ``path`` names which of those three links actually connected this
-    particular pair (``REPRESENTS``, ``HAS_ATTRIBUTE`` or ``SEMANTIC_FK``), so a
-    caller that cares *why* a term and a table are linked -- not just *that*
-    they are -- does not have to re-run the match itself;
-    :func:`auto_ontology.dal.exploration.fetch_semantic_exploration_graph` uses it to
-    label term↔term edges with the real relationship type(s) behind them.
-
-    *database_name*, when given, additionally restricts results to tables in
-    that database only — same idiom as ``fetch_terms_with_sqls``'s scoping.
-    This matters because Term nodes are global (no ``database_name`` of their
-    own, and not scoped by *zone_ids* either, since a zone can span multiple
-    databases): the same Term can legitimately be REPRESENTS-linked to tables
-    in two unrelated databases that happen to model a similar concept under
-    the same term name (e.g. "Case" in both a reverse-logistics and a
-    labor-certification schema). Without this filter, a caller resolving
-    "which tables does this term touch" for one specific live database can
-    silently get tables back from a *different* database too.
-
-    *term_ids* and *table_ids* narrow the scan; neither widens access, both
-    being intersected with what *zone_ids* already allows.
+    A ``semantic`` Term reaches a table by ``REPRESENTS``, or through a
+    ``semantic`` ColumnAttribute that a column of the table has
+    (``HAS_ATTRIBUTE``) or references (``SEMANTIC_FK``); ``path`` names which.
+    With *zone_ids*, the table has to be reachable and so does every table
+    representing the Term. *database_name*, *term_ids* and *table_ids* narrow
+    the rows; none of them widens access, and an empty list matches nothing.
     """
-    scope_ids = _scope_table_ids(zone_ids, data_ids_by_zone)
-    database_table_ids = (
-        select(s.catalog_table.c.id)
-        .select_from(
-            s.catalog_table.join(
-                s.catalog_schema, s.catalog_schema.c.id == s.catalog_table.c.schema_id
-            ).join(
-                s.catalog_database,
-                s.catalog_database.c.id == s.catalog_schema.c.database_id,
-            )
-        )
-        .where(s.catalog_database.c.name == database_name)
-        if database_name is not None
-        else None
-    )
+    scope = _scope_table_ids(zone_ids, data_ids_by_zone)
+    if (term_ids is not None and not term_ids) or (
+        table_ids is not None and not table_ids
+    ):
+        return []
+    tables: set[str] | None = None
+    for narrowing in (
+        None if table_ids is None else set(table_ids),
+        None if scope is None else set(scope),
+        None if database_name is None else _database_table_ids(database_name),
+    ):
+        if narrowing is not None:
+            tables = narrowing if tables is None else tables & narrowing
+    if tables is not None and not tables:
+        return []
 
-    def restrict(statement, table_column):
-        conditions: list[Any] = [s.term.c.source == SEMANTIC_SOURCE]
-        if scope_ids is not None:
-            conditions.append(table_column.in_(scope_ids))
-            conditions.append(_in_scope(scope_ids))
-        if term_ids is not None:
-            conditions.append(s.term.c.id.in_(list(term_ids)))
-        if table_ids is not None:
-            conditions.append(table_column.in_(list(table_ids)))
-        if database_table_ids is not None:
-            conditions.append(table_column.in_(database_table_ids))
-        return statement.where(*conditions)
+    # From the given Terms or tables when there are some; otherwise from every
+    # Term, which is cheaper than from the tables of a database or a zone:
+    # those would walk each of their columns.
+    if term_ids is not None:
+        rows = _pairs_from_terms(list(dict.fromkeys(term_ids)))
+    elif table_ids is not None:
+        rows = _pairs_from_tables(sorted(tables or ()))
+    else:
+        rows = _all_pairs()
 
-    represents = restrict(
-        select(
-            s.term.c.id.label("term_id"),
-            s.table__term.c.table_id.label("table_id"),
-            literal(REL_REPRESENTS).label("path"),
-        ).select_from(
-            s.table__term.join(s.term, s.term.c.id == s.table__term.c.term_id)
-        ),
-        s.table__term.c.table_id,
-    )
-
-    # The link's own type is carried along so ``path`` can name it below -- the
-    # two legs are otherwise identical, and unioning them first would lose which
-    # one matched.
-    link = (
-        select(
-            s.column__has_attribute.c.column_id,
-            s.column__has_attribute.c.attribute_id,
-            literal(REL_HAS_ATTRIBUTE).label("rel_type"),
-        )
-        .union(
-            select(
-                s.column__semantic_fk.c.column_id,
-                s.column__semantic_fk.c.attribute_id,
-                literal(REL_SEMANTIC_FK).label("rel_type"),
-            )
-        )
-        .subquery("attribute_link")
-    )
-    via_attribute = restrict(
-        select(
-            s.term.c.id.label("term_id"),
-            s.catalog_column.c.table_id.label("table_id"),
-            link.c.rel_type.label("path"),
-        ).select_from(
-            s.catalog_column.join(link, link.c.column_id == s.catalog_column.c.id)
-            .join(
-                s.column_attribute,
-                and_(
-                    s.column_attribute.c.id == link.c.attribute_id,
-                    s.column_attribute.c.source == SEMANTIC_SOURCE,
-                ),
-            )
-            .join(
-                s.column_attribute__term,
-                s.column_attribute__term.c.attribute_id == s.column_attribute.c.id,
-            )
-            .join(s.term, s.term.c.id == s.column_attribute__term.c.term_id)
-        ),
-        s.catalog_column.c.table_id,
-    )
-
-    return [dict(r) for r in store().query_read(represents.union(via_attribute))]
+    if tables is not None:
+        rows = [row for row in rows if row["table_id"] in tables]
+    if term_ids is not None:
+        wanted = set(term_ids)
+        rows = [row for row in rows if row["term_id"] in wanted]
+    if scope is not None:
+        allowed = set(scope)
+        representing = _representing_tables(row["term_id"] for row in rows)
+        rows = [
+            row for row in rows if representing.get(row["term_id"], set()) <= allowed
+        ]
+    unique = {(row["term_id"], row["table_id"], row["path"]) for row in rows}
+    return [
+        {"term_id": term_id, "table_id": table_id, "path": path}
+        for term_id, table_id, path in sorted(unique)
+    ]
 
 
 def build_term_table_maps(
@@ -1635,14 +1245,7 @@ def fetch_related_term_ids(
     zone_ids: list[str] | None = None,
     data_ids_by_zone: dict[str, set[str]] | None = None,
 ) -> list[str]:
-    """Ids of every Term sharing a table with *term_id*.
-
-    Split from :func:`fetch_related_terms` because the two steps page
-    differently: which terms are related is a property of the whole accessible
-    graph, and is what a pager's total counts, while one page of rows is a
-    bounded read. The sort is only for stability — the order a reader sees is
-    the name order :func:`fetch_terms_by_ids` imposes.
-    """
+    """Ids of every Term sharing a table with *term_id*, sorted."""
     resolved = resolve_accessible_catalog_ids(zone_ids, data_ids_by_zone)
     own_pairs = fetch_term_table_pairs(zone_ids, resolved, term_ids=[term_id])
     shared = sorted({r["table_id"] for r in own_pairs if r.get("table_id")})
@@ -1665,21 +1268,20 @@ def fetch_terms_by_ids(
     skip: int = 0,
     limit: int | None = None,
 ) -> list[dict[str, Any]]:
-    """``{id, name, description}`` for *term_ids*, ordered and paged in SQL.
-
-    *term_ids* is a plain id list — whatever produced it owns the zone scoping.
-    """
+    """``{id, name, description}`` for *term_ids*, by lowered name then id,
+    paged. Whatever produced *term_ids* owns the zone scoping."""
     if not term_ids:
         return []
-    statement = (
-        select(s.term.c.id, s.term.c.name, s.term.c.description)
-        .where(s.term.c.id.in_(list(term_ids)))
-        .order_by(func.lower(s.term.c.name), s.term.c.id)
-        .offset(skip)
+    order, paging = cypher.page(["toLower(t.name)"], "t.id", skip=skip, limit=limit)
+    return cypher.read(
+        "UNWIND $term_ids AS term_id\n"
+        "MATCH (t:Term {id: term_id})\n"
+        "WITH DISTINCT t\n"
+        "RETURN t.id AS id, t.name AS name, t.description AS description\n"
+        f"{order}",
+        term_ids=list(term_ids),
+        **paging,
     )
-    if limit is not None:
-        statement = statement.limit(limit)
-    return [dict(r) for r in store().query_read(statement)]
 
 
 def fetch_related_terms(
@@ -1690,15 +1292,9 @@ def fetch_related_terms(
     skip: int = 0,
     limit: int | None = None,
 ) -> list[dict[str, Any]]:
-    """Terms related to *term_id* by sharing a table, paged by name.
-
-    Related means co-located: both terms connect to the same table, by any of
-    the three paths :func:`fetch_term_table_pairs` defines.
-
-    When *zone_ids* is supplied both steps apply the all-or-nothing rule, so a
-    related term the caller could not actually open — it would 404 through
-    ``get_full_term_by_id`` — is never shown as a chip.
-    """
+    """Terms that share a table with *term_id*, by any of the three paths of
+    :func:`fetch_term_table_pairs`, paged by name. With *zone_ids* both steps
+    apply the all-or-nothing rule."""
     related_ids = fetch_related_term_ids(term_id, zone_ids, data_ids_by_zone)
     return fetch_terms_by_ids(related_ids, skip=skip, limit=limit)
 
@@ -1708,12 +1304,10 @@ def fetch_related_terms_counts(
     term_ids: list[str] | None = None,
     data_ids_by_zone: dict[str, set[str]] | None = None,
 ) -> list[dict[str, Any]]:
-    """``[{term_id, count}]`` — how many terms each one shares a table with.
+    """``[{term_id, count}]``: how many Terms each one shares a table with.
 
-    *term_ids* restricts which terms get an **entry**, not what counts as
-    related: neighbours are resolved across the whole accessible graph, so a
-    term's count does not shrink because the terms it relates to landed on
-    another page.
+    *term_ids* restricts which Terms get an entry, not what counts as
+    related, so a count does not shrink with the page.
     """
     resolved = resolve_accessible_catalog_ids(zone_ids, data_ids_by_zone)
     if term_ids is None:
@@ -1748,13 +1342,11 @@ def fetch_related_terms_counts(
 # Term-to-term link paths
 # ---------------------------------------------------------------------------
 
-#: Path length ceiling, in **edges**. The longest chain worth showing is
-#: ``Term -REPRESENTS- Table -CONTAINS- Column -SEMANTIC_FK- ColumnAttribute
-#: -PROPERTY_OF- Term`` at four; ten leaves room for the join-table shapes
-#: without letting a pathological catalog walk the whole graph.
+#: Path length ceiling, in **edges**.
 _MAX_LINK_PATH_DEPTH = 10
 
-#: Node kind (as carried through the traversal below) → the label the API reports.
+#: Node kind (as carried through the traversal below) to the label the API
+#: reports.
 _LINK_PATH_LABELS = {
     "term": LABEL_TERM,
     "table": Labels.TABLE,
@@ -1762,151 +1354,125 @@ _LINK_PATH_LABELS = {
     "column_attribute": LABEL_COLUMN_ATTRIBUTE,
 }
 
-
-def _term_link_edges():
-    """Every edge a term↔term path may walk, **undirected**, tagged with its type.
-
-    Unlike :data:`~auto_ontology.dal.schema.JOIN_PATH_EDGE_VIEW_SQL`, SEMANTIC_FK is
-    emitted in *both* directions here. A term↔term edge already means the two
-    terms genuinely share a table under :func:`fetch_term_table_pairs`'s rules,
-    so tracing some real path between them cannot fabricate a link the way
-    ``find_join_path``'s column-to-column search could -- it can only surface a
-    chain that already exists. It has to be undirected for the join-table shape:
-    when both terms reach their shared table only through SEMANTIC_FK, the path
-    must step *against* one of the two stored (column -> attribute) directions
-    whichever end it starts from.
-
-    Not a database view, deliberately: one function reads it, and a view would
-    have to be kept in step through a migration for no gain.
-    """
-
-    def leg(src_kind, src_id, dst_kind, dst_id, rel_type, source):
-        return select(
-            literal(src_kind).label("src_kind"),
-            src_id.label("src_id"),
-            literal(dst_kind).label("dst_kind"),
-            dst_id.label("dst_id"),
-            literal(rel_type).label("rel_type"),
-        ).select_from(source)
-
-    tt, ct, ca, cf, ha = (
-        s.table__term,
-        s.catalog_column,
-        s.column_attribute__term,
-        s.column__semantic_fk,
-        s.column__has_attribute,
-    )
-    return (
-        leg("table", tt.c.table_id, "term", tt.c.term_id, REL_REPRESENTS, tt)
-        .union_all(
-            leg("term", tt.c.term_id, "table", tt.c.table_id, REL_REPRESENTS, tt),
-            leg("table", ct.c.table_id, "column", ct.c.id, Edges.CONTAINS, ct),
-            leg("column", ct.c.id, "table", ct.c.table_id, Edges.CONTAINS, ct),
-            leg(
-                "column",
-                ha.c.column_id,
+#: Per kind: its label, and each neighbour as ``(column, kind, relationship
+#: type)``, read in one statement by comprehensions of one hop each. Every
+#: relationship is walked both ways: SEMANTIC_FK too, for the join-table
+#: shape where both Terms reach their shared table only through it.
+_NEIGHBOURS: dict[str, tuple[str, tuple[tuple[str, str, str, str], ...]]] = {
+    "term": (
+        "Term",
+        (
+            ("[(x:Table)-[:REPRESENTS]->(n) | x.id]", "table", REL_REPRESENTS, "a"),
+            (
+                "[(x:ColumnAttribute)-[:PROPERTY_OF]->(n) | x.id]",
                 "column_attribute",
-                ha.c.attribute_id,
-                REL_HAS_ATTRIBUTE,
-                ha,
-            ),
-            leg(
-                "column_attribute",
-                ha.c.attribute_id,
-                "column",
-                ha.c.column_id,
-                REL_HAS_ATTRIBUTE,
-                ha,
-            ),
-            leg(
-                "column",
-                cf.c.column_id,
-                "column_attribute",
-                cf.c.attribute_id,
-                REL_SEMANTIC_FK,
-                cf,
-            ),
-            leg(
-                "column_attribute",
-                cf.c.attribute_id,
-                "column",
-                cf.c.column_id,
-                REL_SEMANTIC_FK,
-                cf,
-            ),
-            leg(
-                "column_attribute",
-                ca.c.attribute_id,
-                "term",
-                ca.c.term_id,
                 REL_PROPERTY_OF,
-                ca,
+                "b",
             ),
-            leg(
-                "term",
-                ca.c.term_id,
+        ),
+    ),
+    "table": (
+        "Table",
+        (
+            ("[(n)-[:REPRESENTS]->(x:Term) | x.id]", "term", REL_REPRESENTS, "a"),
+            ("[(n)-[:CONTAINS]->(x:Column) | x.id]", "column", Edges.CONTAINS, "b"),
+        ),
+    ),
+    "column": (
+        "Column",
+        (
+            ("[(x:Table)-[:CONTAINS]->(n) | x.id]", "table", Edges.CONTAINS, "a"),
+            (
+                "[(n)-[:HAS_ATTRIBUTE]->(x:ColumnAttribute) | x.id]",
                 "column_attribute",
-                ca.c.attribute_id,
-                REL_PROPERTY_OF,
-                ca,
+                REL_HAS_ATTRIBUTE,
+                "b",
             ),
+            (
+                "[(n)-[:SEMANTIC_FK]->(x:ColumnAttribute) | x.id]",
+                "column_attribute",
+                REL_SEMANTIC_FK,
+                "c",
+            ),
+        ),
+    ),
+    "column_attribute": (
+        "ColumnAttribute",
+        (
+            (
+                "[(x:Column)-[:HAS_ATTRIBUTE]->(n) | x.id]",
+                "column",
+                REL_HAS_ATTRIBUTE,
+                "a",
+            ),
+            (
+                "[(x:Column)-[:SEMANTIC_FK]->(n) | x.id]",
+                "column",
+                REL_SEMANTIC_FK,
+                "b",
+            ),
+            ("[(n)-[:PROPERTY_OF]->(x:Term) | x.id]", "term", REL_PROPERTY_OF, "c"),
+        ),
+    ),
+}
+
+
+def _expand(
+    frontier: dict[str, str], visited: dict[str, Any]
+) -> list[tuple[str, str, str, str]]:
+    """``(source id, neighbour kind, neighbour id, relationship)`` for every
+    edge out of *frontier* (``{id: kind}``) to a node not in *visited*, each
+    once, sorted: SQL's order here was the server's, so which of two
+    same-length routes won was not reproducible."""
+    found: set[tuple[str, str, str, str]] = set()
+    by_kind: dict[str, list[str]] = {}
+    for node_id, kind in frontier.items():
+        by_kind.setdefault(kind, []).append(node_id)
+    for kind, ids in by_kind.items():
+        label, neighbours = _NEIGHBOURS[kind]
+        columns = ", ".join(
+            f"{pattern} AS {name}" for pattern, _, _, name in neighbours
         )
-        .subquery("term_link_edge")
-    )
+        for row in cypher.read_rows(
+            f"UNWIND $rows AS id\nMATCH (n:{label} {{id: id}})\nRETURN id, {columns}",
+            sorted(ids),
+        ):
+            for _, neighbour_kind, relationship, name in neighbours:
+                for neighbour in row[name]:
+                    if neighbour not in visited:
+                        found.add((row["id"], neighbour_kind, neighbour, relationship))
+    return sorted(found)
 
 
 def _link_path_bfs(anchor_id: str, dest_id: str) -> list[dict[str, Any]] | None:
-    """Shortest term-to-term path as a node list, or ``None`` when there is none.
+    """Shortest Term-to-Term path as a node list, or ``None`` when there is
+    none within :data:`_MAX_LINK_PATH_DEPTH` edges.
 
-    Level-at-a-time BFS with the visited set held in Python rather than as a
-    recursive CTE: a CTE tracks visited nodes per *path*, so a hub attribute
-    shared by hundreds of columns fans out exponentially. A shared visited set
-    bounds the work by the size of the reachable component instead.
-
-    Each entry of the returned list is ``{id, kind, relationship}``, where
-    ``relationship`` is the edge type walked to *reach* that node -- ``None`` on
-    the anchor, which nothing was walked to reach.
+    Level-at-a-time BFS with one visited set, which bounds the work by the
+    reachable component. Each entry is ``{id, kind, relationship}``, the
+    relationship walked to reach the node, ``None`` on the anchor. Of two
+    edges into one node in a level, the first in :func:`_expand`'s order wins.
     """
-    edges = _term_link_edges()
-    expand = (
-        select(edges.c.src_id, edges.c.dst_kind, edges.c.dst_id, edges.c.rel_type)
-        .where(
-            edges.c.src_id.in_(bindparam("frontier", expanding=True)),
-            edges.c.dst_id.notin_(bindparam("visited", expanding=True)),
-        )
-        .distinct()
-    )
-
-    #: node id -> (kind, parent id, relationship walked from that parent)
     visited: dict[str, tuple[str, str | None, str | None]] = {
         anchor_id: ("term", None, None)
     }
-    frontier = [anchor_id]
+    frontier = {anchor_id: "term"}
 
     for _ in range(_MAX_LINK_PATH_DEPTH):
         if not frontier:
             return None
-        rows = store().query_read(
-            expand, {"frontier": frontier, "visited": list(visited)}
-        )
-        next_frontier: list[str] = []
-        for row in rows:
-            node = row["dst_id"]
+        next_frontier: dict[str, str] = {}
+        for source, kind, node, relationship in _expand(frontier, visited):
             if node in visited:
-                # Two edges into the same node within one level: the first wins,
-                # which is what BFS means. Without this the parent pointer could
-                # be overwritten by a longer route found in the same batch.
                 continue
-            visited[node] = (row["dst_kind"], row["src_id"], row["rel_type"])
-            next_frontier.append(node)
+            visited[node] = (kind, source, relationship)
+            next_frontier[node] = kind
             if node == dest_id:
                 path: list[dict[str, Any]] = []
                 current: str | None = node
                 while current is not None:
-                    kind, parent, relationship = visited[current]
-                    path.append(
-                        {"id": current, "kind": kind, "relationship": relationship}
-                    )
+                    kind, parent, walked = visited[current]
+                    path.append({"id": current, "kind": kind, "relationship": walked})
                     current = parent
                 path.reverse()
                 return path
@@ -1922,25 +1488,19 @@ def _link_path_bfs(anchor_id: str, dest_id: str) -> list[dict[str, Any]] | None:
 
 
 def _name_link_path_nodes(path: list[dict[str, Any]]) -> dict[str, str]:
-    """``node id -> name`` for every node on the path, one query per kind."""
-    by_kind = {
-        "term": (s.term.c.id, s.term.c.name),
-        "table": (s.catalog_table.c.id, s.catalog_table.c.name),
-        "column": (s.catalog_column.c.id, s.catalog_column.c.name),
-        "column_attribute": (s.column_attribute.c.id, s.column_attribute.c.name),
-    }
+    """``node id -> name`` for every node on the path, one read per kind."""
     names: dict[str, str] = {}
-    for kind, (id_column, name_column) in by_kind.items():
+    for kind, (label, _) in _NEIGHBOURS.items():
         ids = [node["id"] for node in path if node["kind"] == kind]
         if not ids:
             continue
         names.update(
             {
                 row["id"]: row["name"]
-                for row in store().query_read(
-                    select(id_column.label("id"), name_column.label("name")).where(
-                        id_column.in_(ids)
-                    )
+                for row in cypher.read_rows(
+                    f"UNWIND $rows AS id\nMATCH (n:{label} {{id: id}})\n"
+                    "RETURN n.id AS id, n.name AS name",
+                    ids,
                 )
             }
         )
@@ -1948,39 +1508,21 @@ def _name_link_path_nodes(path: list[dict[str, Any]]) -> dict[str, str]:
 
 
 def _enrich_catalog_path_nodes(path_nodes: list[dict[str, Any]]) -> None:
-    """Attach catalog ids/names onto each Table/Column node, in place.
-
-    The traversal never walks through a Schema or Database, so a Table/Column
-    hop otherwise carries nothing beyond a bare id and name -- not enough for a
-    client to expand it any further the way every other Table/Column expansion
-    does (``expandTableNode``/``expandColumnNode`` in ``ExplorationView.tsx``
-    need a Table's own database/schema ids, and a Column's own owning Table id).
-    Best-effort: a failed lookup leaves those nodes without the extra fields,
-    the same as if this were never called.
-    """
+    """Attach catalog ids and names onto each Table and Column node, in
+    place: a Table's database and schema, a Column's table, schema and
+    database. Best-effort: a failed lookup leaves the nodes as they were."""
     table_ids = list(
         {n["id"] for n in path_nodes if n.get("label") == Labels.TABLE and n.get("id")}
     )
     if table_ids:
         try:
-            rows = store().query_read(
-                select(
-                    s.catalog_table.c.id.label("table_id"),
-                    s.catalog_database.c.id.label("database_id"),
-                    s.catalog_database.c.name.label("database_name"),
-                    s.catalog_schema.c.id.label("schema_id"),
-                    s.catalog_schema.c.name.label("schema_name"),
-                )
-                .select_from(
-                    s.catalog_table.join(
-                        s.catalog_schema,
-                        s.catalog_schema.c.id == s.catalog_table.c.schema_id,
-                    ).join(
-                        s.catalog_database,
-                        s.catalog_database.c.id == s.catalog_schema.c.database_id,
-                    )
-                )
-                .where(s.catalog_table.c.id.in_(table_ids))
+            rows = cypher.read_rows(
+                "UNWIND $rows AS table_id\n"
+                "MATCH (x:Table {id: table_id})\n"
+                f"{_TABLE_PARENTS}"
+                "RETURN table_id, d.id AS database_id, d.name AS database_name,\n"
+                "  s.id AS schema_id, s.name AS schema_name",
+                table_ids,
             )
         except Exception:
             logger.warning(
@@ -2026,31 +1568,23 @@ def _enrich_catalog_path_nodes(path_nodes: list[dict[str, Any]]) -> None:
 
 
 def find_term_link_path(term_a_id: str, term_b_id: str) -> list[dict[str, Any]]:
-    """The shortest semantic path connecting two Terms, as ordered hop dicts.
+    """The shortest semantic path from one Term to another, as ordered hops
+    ``[{relationship, source: {id, name, label, ...}, target: {...}}]``.
 
-    One level up from :func:`auto_ontology.dal.attributes.find_join_path`'s
-    column-to-column traversal: this walks term to term across whichever of
-    REPRESENTS, CONTAINS, HAS_ATTRIBUTE, SEMANTIC_FK and PROPERTY_OF actually
-    connects them -- the same links ``fetch_semantic_exploration_graph`` folds
-    into one term↔term edge's collapsed ``relationship_types`` label, but
-    returned here as the real ordered chain a client can graft and highlight,
-    e.g. ``Term1 <-REPRESENTS- Table -CONTAINS-> Column -SEMANTIC_FK->
-    ColumnAttribute -PROPERTY_OF-> Term2``.
-
-    Returns, ordered from *term_a_id* to *term_b_id*::
-
-        [{relationship, source: {id, name, label, ...},
-                        target: {id, name, label, ...}}, ...]
-
-    ``[]`` when the two ids are equal, either Term is missing, or nothing
-    connects them -- which should not happen for a real Exploration graph edge,
-    but guards a stale or hand-crafted request.
+    Walks REPRESENTS, CONTAINS (table to column), HAS_ATTRIBUTE, SEMANTIC_FK
+    and PROPERTY_OF (column attribute to Term), each either way. Of several
+    shortest paths, the one :func:`_expand`'s order reaches first. ``[]``
+    when the ids are equal, a Term is missing, nothing connects them, or the
+    read fails; a missing binding raises
+    :class:`~auto_ontology.store.context.GraphContextError`.
     """
     if not term_a_id or not term_b_id or term_a_id == term_b_id:
         return []
 
     try:
         path = _link_path_bfs(term_a_id, term_b_id)
+    except GraphContextError:
+        raise
     except Exception:
         logger.warning(
             "find_term_link_path: query failed for %s -> %s",

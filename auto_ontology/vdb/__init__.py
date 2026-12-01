@@ -2,12 +2,22 @@
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""VDB initialization — data layer, semantic layer and conversation collections."""
+"""Vector collections: the data layer, the semantic layer and the conversation tiers.
+
+The data and semantic layers are two collections of the ontology's vectors
+store (:mod:`auto_ontology.vectors`), searched through
+:class:`~auto_ontology.vdb.relate.RelateVDB` over the vectors bound with the
+calling context's graph. The conversation tiers are not offered by this fork
+(plan D30): asking for one of their collections raises ``ValueError``.
+"""
+
+from __future__ import annotations
 
 import functools
+from typing import TYPE_CHECKING
 
-from auto_ontology.infra.postgres import get_postgres_connection_string
-from auto_ontology.vdb.postgres import PostgresVDB
+if TYPE_CHECKING:
+    from auto_ontology.vdb.relate import BoundRelateVDB
 
 DATA_VDB_COLLECTION: str = "data_objects_layer"
 SEMANTIC_VDB_COLLECTION: str = "semantic_layer"
@@ -50,53 +60,48 @@ CONVERSATION_SEMANTIC_VDB_COLLECTION: str = "conversation_semantic"
 #: meaning.
 ONE_HOP_PATH_VDB_COLLECTION: str = "1hop_pathes"
 
-VDB_SCHEMA: str = "vdb"
-
 
 def get_vdb(
     *,
     database_name: str | None = None,
     collection_name: str = DATA_VDB_COLLECTION,
     reset: bool = False,
-) -> PostgresVDB:
-    """Build a PostgresVDB pointed at the local pgvector-enabled Postgres.
+) -> BoundRelateVDB:
+    """The collection ``collection_name`` of the vectors bound with the
+    calling context's graph (:meth:`RelateVDB.bound
+    <auto_ontology.vdb.relate.RelateVDB.bound>`), resolved at each call.
 
-    When database_name is provided, the VDB will use it to reset old embeddings for the given database.
+    ``reset`` is refused: a writer refreshes its objects' vectors
+    (:func:`auto_ontology.vectors.bound.refresh`) and deletes none by hand.
+    Raises ``ValueError`` for a collection the vectors store does not hold.
     """
-    connection_string = get_postgres_connection_string()
-    kwargs: dict = {
-        "connection_string": connection_string,
-        "collection_name": collection_name,
-        "schema_name": VDB_SCHEMA,
-    }
-    if database_name:
-        kwargs["database_name"] = database_name
-    return PostgresVDB(reset=reset, **kwargs)
+    if reset:
+        raise ValueError(
+            "the vectors are derived from the graph: refresh them, never reset them"
+        )
+    from auto_ontology.vdb.relate import RelateVDB
+
+    return RelateVDB.bound(collection_name, database_name=database_name)
 
 
 @functools.cache
-def shared_vdb(collection_name: str) -> PostgresVDB:
-    """One store per collection for searching, shared by the whole process.
-
-    Each store holds its own connection pool, so a store built per query is a
-    pool per query that nothing closes. A search scopes itself with a
-    ``where`` filter, so the store needs no database of its own; writes still
-    build theirs, because ``reset`` is what binds one to a database.
-    """
+def shared_vdb(collection_name: str) -> BoundRelateVDB:
+    """One adapter per collection for searching, shared by the whole
+    process; each search reads the vectors bound with its caller's graph."""
     return get_vdb(collection_name=collection_name)
 
 
 def get_data_vdb(
     *, database_name: str | None = None, reset: bool = False
-) -> PostgresVDB:
-    """Backward-compatible alias for :func:`get_vdb` (tabular / data layer)."""
+) -> BoundRelateVDB:
+    """The data-layer collection (tables and columns)."""
     return get_vdb(database_name=database_name, reset=reset)
 
 
 def get_semantic_vdb(
     *, database_name: str | None = None, reset: bool = False
-) -> PostgresVDB:
-    """Build a PostgresVDB for the semantic layer."""
+) -> BoundRelateVDB:
+    """The semantic-layer collection (terms, attributes, analyses)."""
     return get_vdb(
         database_name=database_name,
         collection_name=SEMANTIC_VDB_COLLECTION,
@@ -106,8 +111,8 @@ def get_semantic_vdb(
 
 def get_conversation_vdb(
     *, database_name: str | None = None, reset: bool = False
-) -> PostgresVDB:
-    """Build a PostgresVDB for chat transcripts."""
+) -> BoundRelateVDB:
+    """The collection of chat transcripts: refused, ``ValueError``."""
     return get_vdb(
         database_name=database_name,
         collection_name=CONVERSATION_VDB_COLLECTION,
@@ -117,8 +122,8 @@ def get_conversation_vdb(
 
 def get_conversation_semantic_vdb(
     *, database_name: str | None = None, reset: bool = False
-) -> PostgresVDB:
-    """Build a PostgresVDB for a transcript's graph nodes."""
+) -> BoundRelateVDB:
+    """The collection of a transcript's graph nodes: refused, ``ValueError``."""
     return get_vdb(
         database_name=database_name,
         collection_name=CONVERSATION_SEMANTIC_VDB_COLLECTION,
@@ -128,8 +133,8 @@ def get_conversation_semantic_vdb(
 
 def get_one_hop_path_vdb(
     *, database_name: str | None = None, reset: bool = False
-) -> PostgresVDB:
-    """Build a PostgresVDB for a transcript's edges, embedded as paths."""
+) -> BoundRelateVDB:
+    """The collection of a transcript's edges: refused, ``ValueError``."""
     return get_vdb(
         database_name=database_name,
         collection_name=ONE_HOP_PATH_VDB_COLLECTION,

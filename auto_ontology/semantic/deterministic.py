@@ -17,7 +17,8 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from auto_ontology.dal.datasources import store_column_descriptions
 from auto_ontology.semantic.date_format import is_date_type
 from auto_ontology.semantic.models import ColumnAttributeSpec, ColumnDescriptionResult
-from auto_ontology.utils.catalog_reembed import refresh_catalog_embeddings
+from auto_ontology.vectors import bound as bound_vectors
+from auto_ontology.vectors import render
 from auto_ontology.utils.llm_invoke import (
     get_llm_client,
     invoke_with_structured_output,
@@ -234,9 +235,9 @@ def fill_missing_column_descriptions(
     """Give each of *columns* lacking a description a short generated one.
 
     The description is stored on the Column itself, and each written column
-    dict is updated in place so the caller's prompts see it. The Column and
-    Table rows of the data VDB embed that text, so they are refreshed.
-    Returns the names of the columns written.
+    dict is updated in place so the caller's prompts see it. The vectors of
+    the Columns, of their Table and of their attributes read that text, so
+    they are refreshed. Returns the names of the columns written.
     """
     undocumented = [
         col for col in columns if col.get("name") and lacks_description(col)
@@ -252,10 +253,10 @@ def fill_missing_column_descriptions(
             written.append(col["name"])
     if written_ids:
         try:
-            refresh_catalog_embeddings([*written_ids, table_id])
+            bound_vectors.refresh({render.COLUMN: written_ids}, dependents=True)
         except Exception:
             logger.warning(
-                "data VDB refresh after describing columns of table %s failed",
+                "vectors refresh after describing columns of table %s failed",
                 table_id,
                 exc_info=True,
             )

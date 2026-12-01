@@ -5,7 +5,8 @@
 """A window that fails extraction stops the build before anything is kept.
 
 The draft replaces the stored graph, so a skipped window would swap a complete
-graph for one missing that window's turns.
+graph for one missing that window's turns. The fork's refusal of the tier
+(:func:`auto_ontology.conversations.refuse`) is lifted here.
 """
 
 from __future__ import annotations
@@ -21,6 +22,13 @@ from auto_ontology.conversations.semantic.extract import (
     extract_graph,
 )
 from auto_ontology.conversations.semantic.windows import build_windows
+
+
+@pytest.fixture(autouse=True)
+def _offered(monkeypatch: pytest.MonkeyPatch) -> None:
+    from auto_ontology import conversations
+
+    monkeypatch.setattr(conversations, "refuse", lambda: None)
 
 
 def _turns(count: int) -> list[dict]:

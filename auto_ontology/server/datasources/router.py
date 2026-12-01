@@ -14,9 +14,8 @@ from auto_ontology.server.datasources import service as dal
 from auto_ontology.server.pagination import LIMIT_QUERY, SKIP_QUERY
 from auto_ontology.server.pql_analyses import service as pql_analyses_dal
 from auto_ontology.server.sql_utils import SqlParseError
-from auto_ontology.dal.owners import edit_subject
 from auto_ontology.server.models import NodeUpdateResult
-from auto_ontology.server.owners import enforce_edit, owner_from_body
+from auto_ontology.server.owners import enforce_edit_of, owner_from_body
 from auto_ontology.server.responses import (
     CustomAnalysisPageResponse,
     CustomAnalysisResponse,
@@ -163,7 +162,9 @@ def list_custom_analyses(
 ) -> dict:
     """CustomAnalysis nodes joined with their HAS_SQL neighbour.
 
-    *query*, when given, keeps the analyses whose name contains it
+    The questions the ontology suggested are listed too, with no SQL and
+    their ``origin``, ``state`` and ``structured_query``; a rejected one is
+    left out. *query*, when given, keeps the analyses whose name contains it
     (case-insensitive).
 
     Analyses come back ordered by name, and *skip*/*limit* select one page of
@@ -395,11 +396,9 @@ def update_node(
 ) -> dict:
     """Update mutable properties of any catalog node."""
     props = body.model_dump(exclude_none=True)
-    subject = edit_subject(node_id)
-    if subject is not None:
-        enforce_edit(request, subject)
-        if "owner_id" in body.model_fields_set:
-            props["owner_id"] = owner_from_body(body.owner_id, subject.permission)
+    subject = enforce_edit_of(request, node_id, f"Node {node_id!r} not found")
+    if "owner_id" in body.model_fields_set:
+        props["owner_id"] = owner_from_body(body.owner_id, subject.permission)
     try:
         result = dal.update_node_properties(node_id, props)
     except ValueError as exc:

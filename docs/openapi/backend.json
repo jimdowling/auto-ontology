@@ -1,6 +1,136 @@
 {
   "components": {
     "schemas": {
+      "AcronymCreate": {
+        "properties": {
+          "description": {
+            "default": "",
+            "title": "Description",
+            "type": "string"
+          },
+          "name": {
+            "minLength": 1,
+            "title": "Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "title": "AcronymCreate",
+        "type": "object"
+      },
+      "AcronymUpdate": {
+        "properties": {
+          "description": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Description"
+          },
+          "name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Name"
+          }
+        },
+        "title": "AcronymUpdate",
+        "type": "object"
+      },
+      "AnswerSources": {
+        "additionalProperties": true,
+        "description": "Where one answer came from and when.\n\n``ontology_generation`` names the ontology the answer was read from: with\nthe ontology in the graph store, the checkpoint id of the accepted\ngeneration the answering chat worker read; otherwise the graph checkpoint\npublished when the question was asked; null when none is published.\n``entity_resolutions`` are the names in the question resolved to entities\nbefore the agent ran; ``entity_resolution_skipped`` says why that lookup,\nor its part by embedding, did not run, null when it ran or had nothing to\nlook up.",
+        "properties": {
+          "analyses_used": {
+            "items": {
+              "$ref": "#/components/schemas/SourceAnalysis"
+            },
+            "title": "Analyses Used",
+            "type": "array"
+          },
+          "entity_resolution_skipped": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Entity Resolution Skipped"
+          },
+          "entity_resolutions": {
+            "items": {
+              "$ref": "#/components/schemas/SourceEntityResolution"
+            },
+            "title": "Entity Resolutions",
+            "type": "array"
+          },
+          "finished_at": {
+            "format": "date-time",
+            "title": "Finished At",
+            "type": "string"
+          },
+          "models": {
+            "$ref": "#/components/schemas/SourceModels"
+          },
+          "ontology_generation": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ontology Generation"
+          },
+          "question": {
+            "title": "Question",
+            "type": "string"
+          },
+          "semantic_query": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SourceSemanticQuery"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "started_at": {
+            "format": "date-time",
+            "title": "Started At",
+            "type": "string"
+          },
+          "statements": {
+            "items": {
+              "$ref": "#/components/schemas/SourceStatement"
+            },
+            "title": "Statements",
+            "type": "array"
+          }
+        },
+        "required": [
+          "question",
+          "started_at",
+          "finished_at"
+        ],
+        "title": "AnswerSources",
+        "type": "object"
+      },
       "Body_import_model_api_model_import_post": {
         "properties": {
           "file": {
@@ -735,6 +865,32 @@
         "title": "ColumnExplorationForeignKeyColumn",
         "type": "object"
       },
+      "ColumnProposal": {
+        "properties": {
+          "column_id": {
+            "minLength": 1,
+            "title": "Column Id",
+            "type": "string"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "maxLength": 500,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          }
+        },
+        "required": [
+          "column_id"
+        ],
+        "title": "ColumnProposal",
+        "type": "object"
+      },
       "ColumnRef": {
         "additionalProperties": true,
         "description": "A column with the catalog path ids needed to navigate to it.",
@@ -896,28 +1052,9 @@
         "title": "ColumnSummary",
         "type": "object"
       },
-      "ConnectionBody": {
+      "ConversationCreate": {
         "properties": {
-          "connection": {
-            "additionalProperties": true,
-            "title": "Connection",
-            "type": "object"
-          }
-        },
-        "required": [
-          "connection"
-        ],
-        "title": "ConnectionBody",
-        "type": "object"
-      },
-      "ConnectionTestBody": {
-        "properties": {
-          "connection": {
-            "additionalProperties": true,
-            "title": "Connection",
-            "type": "object"
-          },
-          "replacing": {
+          "title": {
             "anyOf": [
               {
                 "type": "string"
@@ -926,41 +1063,28 @@
                 "type": "null"
               }
             ],
-            "title": "Replacing"
+            "title": "Title"
           }
         },
-        "required": [
-          "connection"
-        ],
-        "title": "ConnectionTestBody",
+        "title": "ConversationCreate",
         "type": "object"
       },
-      "ConnectionTestResponse": {
-        "additionalProperties": true,
-        "description": "``schemas`` is empty for connectors that cannot enumerate schemas.",
+      "ConversationUpdate": {
         "properties": {
-          "schemas": {
-            "items": {
-              "type": "string"
-            },
-            "title": "Schemas",
-            "type": "array"
-          },
-          "success": {
-            "title": "Success",
-            "type": "boolean"
+          "title": {
+            "title": "Title",
+            "type": "string"
           }
         },
         "required": [
-          "success",
-          "schemas"
+          "title"
         ],
-        "title": "ConnectionTestResponse",
+        "title": "ConversationUpdate",
         "type": "object"
       },
       "CustomAnalysis": {
         "additionalProperties": true,
-        "description": "A verified SQL example, joined with the text of its ``Sql`` node.",
+        "description": "A verified SQL example, joined with the text of its ``Sql`` node, or a\nquestion the ontology suggested, which has a semantic-layer query and no\nSQL.",
         "properties": {
           "description": {
             "anyOf": [
@@ -988,6 +1112,17 @@
             ],
             "title": "Name"
           },
+          "origin": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Origin"
+          },
           "sql": {
             "anyOf": [
               {
@@ -998,6 +1133,29 @@
               }
             ],
             "title": "Sql"
+          },
+          "state": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "State"
+          },
+          "structured_query": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Structured Query"
           }
         },
         "required": [
@@ -1262,6 +1420,19 @@
         "title": "DataResponse[DataExplorationGraph]",
         "type": "object"
       },
+      "DataResponse_EntityColumn_": {
+        "additionalProperties": true,
+        "properties": {
+          "data": {
+            "$ref": "#/components/schemas/EntityColumn"
+          }
+        },
+        "required": [
+          "data"
+        ],
+        "title": "DataResponse[EntityColumn]",
+        "type": "object"
+      },
       "DataResponse_EntityCoverageResult_": {
         "additionalProperties": true,
         "properties": {
@@ -1301,19 +1472,6 @@
         "title": "DataResponse[ExplorationRelatedNodes]",
         "type": "object"
       },
-      "DataResponse_Group_": {
-        "additionalProperties": true,
-        "properties": {
-          "data": {
-            "$ref": "#/components/schemas/Group"
-          }
-        },
-        "required": [
-          "data"
-        ],
-        "title": "DataResponse[Group]",
-        "type": "object"
-      },
       "DataResponse_IdRef_": {
         "additionalProperties": true,
         "properties": {
@@ -1340,17 +1498,17 @@
         "title": "DataResponse[PqlAnalysis]",
         "type": "object"
       },
-      "DataResponse_PublicConnection_": {
+      "DataResponse_ResolvedEntity_": {
         "additionalProperties": true,
         "properties": {
           "data": {
-            "$ref": "#/components/schemas/PublicConnection"
+            "$ref": "#/components/schemas/ResolvedEntity"
           }
         },
         "required": [
           "data"
         ],
-        "title": "DataResponse[PublicConnection]",
+        "title": "DataResponse[ResolvedEntity]",
         "type": "object"
       },
       "DataResponse_Rule_": {
@@ -1364,6 +1522,19 @@
           "data"
         ],
         "title": "DataResponse[Rule]",
+        "type": "object"
+      },
+      "DataResponse_SavedQueryRows_": {
+        "additionalProperties": true,
+        "properties": {
+          "data": {
+            "$ref": "#/components/schemas/SavedQueryRows"
+          }
+        },
+        "required": [
+          "data"
+        ],
+        "title": "DataResponse[SavedQueryRows]",
         "type": "object"
       },
       "DataResponse_SemanticExplorationGraph_": {
@@ -1444,17 +1615,17 @@
         "title": "DataResponse[SqlValidationResult]",
         "type": "object"
       },
-      "DataResponse_SsoFederationState_": {
+      "DataResponse_SuggestionDecision_": {
         "additionalProperties": true,
         "properties": {
           "data": {
-            "$ref": "#/components/schemas/SsoFederationState"
+            "$ref": "#/components/schemas/SuggestionDecision"
           }
         },
         "required": [
           "data"
         ],
-        "title": "DataResponse[SsoFederationState]",
+        "title": "DataResponse[SuggestionDecision]",
         "type": "object"
       },
       "DataResponse_TableExplorationDetails_": {
@@ -1520,19 +1691,6 @@
           "data"
         ],
         "title": "DataResponse[Term]",
-        "type": "object"
-      },
-      "DataResponse_Zone_": {
-        "additionalProperties": true,
-        "properties": {
-          "data": {
-            "$ref": "#/components/schemas/Zone"
-          }
-        },
-        "required": [
-          "data"
-        ],
-        "title": "DataResponse[Zone]",
         "type": "object"
       },
       "DataResponse_dict_str__int__": {
@@ -1660,6 +1818,154 @@
         "title": "DescriptionSuggestionResponse",
         "type": "object"
       },
+      "EntityColumn": {
+        "additionalProperties": true,
+        "description": "A catalog column whose values name entities of a Term.\n\n``state`` is ``proposed``, ``certified`` or ``rejected``. ``proposed_by``\nis ``model`` or ``person``, and ``proposer`` the model's name or the\nmember's username. ``decided_by`` and ``decided_at`` name the member who\ncertified or rejected the link and when; for a link a person proposed\nthey stay null until it is decided. ``pii`` is whether the column is\ntagged ``PII``: its values are resolved only while entity resolution of\npersonal data is switched on.",
+        "properties": {
+          "column_id": {
+            "title": "Column Id",
+            "type": "string"
+          },
+          "column_name": {
+            "title": "Column Name",
+            "type": "string"
+          },
+          "data_type": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Data Type"
+          },
+          "database_name": {
+            "title": "Database Name",
+            "type": "string"
+          },
+          "decided_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Decided At"
+          },
+          "decided_by": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Decided By"
+          },
+          "pii": {
+            "default": false,
+            "title": "Pii",
+            "type": "boolean"
+          },
+          "proposed_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Proposed At"
+          },
+          "proposed_by": {
+            "enum": [
+              "model",
+              "person"
+            ],
+            "title": "Proposed By",
+            "type": "string"
+          },
+          "proposer": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Proposer"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          },
+          "schema_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Schema Name"
+          },
+          "state": {
+            "enum": [
+              "proposed",
+              "certified",
+              "rejected"
+            ],
+            "title": "State",
+            "type": "string"
+          },
+          "table_id": {
+            "title": "Table Id",
+            "type": "string"
+          },
+          "table_name": {
+            "title": "Table Name",
+            "type": "string"
+          },
+          "term_id": {
+            "title": "Term Id",
+            "type": "string"
+          },
+          "term_name": {
+            "title": "Term Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "column_id",
+          "column_name",
+          "table_id",
+          "table_name",
+          "database_name",
+          "term_id",
+          "term_name",
+          "state",
+          "proposed_by"
+        ],
+        "title": "EntityColumn",
+        "type": "object"
+      },
       "EntityCoverageCandidate": {
         "additionalProperties": true,
         "description": "One retrieved semantic candidate, ranked by vector distance.",
@@ -1768,6 +2074,122 @@
           "coverage"
         ],
         "title": "EntityCoverageResult",
+        "type": "object"
+      },
+      "EntityMerge": {
+        "properties": {
+          "into": {
+            "description": "The entity that stays.",
+            "minLength": 1,
+            "title": "Into",
+            "type": "string"
+          },
+          "name": {
+            "anyOf": [
+              {
+                "maxLength": 255,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The merged entity's name; omitted, it keeps that of ``into``.",
+            "title": "Name"
+          },
+          "others": {
+            "description": "The entities joined to it, which end.",
+            "items": {
+              "type": "string"
+            },
+            "minItems": 1,
+            "title": "Others",
+            "type": "array"
+          }
+        },
+        "required": [
+          "into",
+          "others"
+        ],
+        "title": "EntityMerge",
+        "type": "object"
+      },
+      "EntitySpelling": {
+        "additionalProperties": true,
+        "description": "One spelling of an entity in one column.\n\n``source`` and ``source_version`` name where it is stored (the feature\ngroup the table is mounted as, or ``database.schema.table`` at version\n0) and, with ``column_name`` and ``raw_value``, are the key a split\nnames. ``method`` is how it was matched: ``normalised``, ``rule``,\n``embedding``, ``model`` or ``person``. ``decided_by`` is the member, or\nthe resolve job's run, that decided it at ``decided_at``.",
+        "properties": {
+          "column_name": {
+            "title": "Column Name",
+            "type": "string"
+          },
+          "database_name": {
+            "title": "Database Name",
+            "type": "string"
+          },
+          "decided_at": {
+            "format": "date-time",
+            "title": "Decided At",
+            "type": "string"
+          },
+          "decided_by": {
+            "title": "Decided By",
+            "type": "string"
+          },
+          "method": {
+            "title": "Method",
+            "type": "string"
+          },
+          "pii": {
+            "title": "Pii",
+            "type": "boolean"
+          },
+          "raw_value": {
+            "title": "Raw Value",
+            "type": "string"
+          },
+          "schema_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Schema Name"
+          },
+          "score": {
+            "title": "Score",
+            "type": "number"
+          },
+          "source": {
+            "title": "Source",
+            "type": "string"
+          },
+          "source_version": {
+            "title": "Source Version",
+            "type": "integer"
+          },
+          "table_name": {
+            "title": "Table Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "source",
+          "source_version",
+          "database_name",
+          "table_name",
+          "column_name",
+          "raw_value",
+          "method",
+          "score",
+          "pii",
+          "decided_by",
+          "decided_at"
+        ],
+        "title": "EntitySpelling",
         "type": "object"
       },
       "ExplorationEdge": {
@@ -2360,233 +2782,6 @@
         "title": "GraphLink",
         "type": "object"
       },
-      "Group": {
-        "additionalProperties": true,
-        "description": "A group, its members, its role, and the permissions that role grants.\n\n``role`` is the stored value. ``roles`` is that same role as a one-element\nlist, and ``permissions`` is ``resource:action`` strings expanded from it.\nMembership does not change an account's own role.",
-        "properties": {
-          "color": {
-            "title": "Color",
-            "type": "string"
-          },
-          "created": {
-            "format": "date-time",
-            "title": "Created",
-            "type": "string"
-          },
-          "description": {
-            "title": "Description",
-            "type": "string"
-          },
-          "id": {
-            "title": "Id",
-            "type": "string"
-          },
-          "name": {
-            "title": "Name",
-            "type": "string"
-          },
-          "permissions": {
-            "items": {
-              "type": "string"
-            },
-            "title": "Permissions",
-            "type": "array"
-          },
-          "role": {
-            "title": "Role",
-            "type": "string"
-          },
-          "roles": {
-            "items": {
-              "$ref": "#/components/schemas/GroupRole"
-            },
-            "title": "Roles",
-            "type": "array"
-          },
-          "users": {
-            "items": {
-              "$ref": "#/components/schemas/GroupUser"
-            },
-            "title": "Users",
-            "type": "array"
-          }
-        },
-        "required": [
-          "id",
-          "name",
-          "description",
-          "color",
-          "role",
-          "roles",
-          "users",
-          "permissions",
-          "created"
-        ],
-        "title": "Group",
-        "type": "object"
-      },
-      "GroupCreate": {
-        "properties": {
-          "color": {
-            "title": "Color",
-            "type": "string"
-          },
-          "description": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Description"
-          },
-          "name": {
-            "title": "Name",
-            "type": "string"
-          },
-          "role": {
-            "title": "Role",
-            "type": "string"
-          },
-          "user_ids": {
-            "default": [],
-            "items": {
-              "type": "string"
-            },
-            "title": "User Ids",
-            "type": "array"
-          }
-        },
-        "required": [
-          "name",
-          "color",
-          "role"
-        ],
-        "title": "GroupCreate",
-        "type": "object"
-      },
-      "GroupRole": {
-        "additionalProperties": true,
-        "description": "One role on a group.\n\nA group carries a single role, ``admin`` or ``viewer``. ``id`` and\n``name`` are that same value: there is no separate role catalog.",
-        "properties": {
-          "id": {
-            "title": "Id",
-            "type": "string"
-          },
-          "name": {
-            "title": "Name",
-            "type": "string"
-          }
-        },
-        "required": [
-          "id",
-          "name"
-        ],
-        "title": "GroupRole",
-        "type": "object"
-      },
-      "GroupUpdate": {
-        "properties": {
-          "color": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Color"
-          },
-          "description": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Description"
-          },
-          "name": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Name"
-          },
-          "role": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Role"
-          },
-          "user_ids": {
-            "anyOf": [
-              {
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "User Ids"
-          }
-        },
-        "title": "GroupUpdate",
-        "type": "object"
-      },
-      "GroupUser": {
-        "additionalProperties": true,
-        "description": "An account as a member of a group.\n\n``name`` and ``email`` are empty when the account has been deleted and\nthe membership remains. ``role`` is the account's own role, not the\ngroup's.",
-        "properties": {
-          "email": {
-            "title": "Email",
-            "type": "string"
-          },
-          "id": {
-            "title": "Id",
-            "type": "string"
-          },
-          "name": {
-            "title": "Name",
-            "type": "string"
-          },
-          "role": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Role"
-          }
-        },
-        "required": [
-          "id",
-          "name",
-          "email"
-        ],
-        "title": "GroupUser",
-        "type": "object"
-      },
       "HTTPValidationError": {
         "properties": {
           "detail": {
@@ -2615,6 +2810,28 @@
         "title": "IdRef",
         "type": "object"
       },
+      "ListResponse_CustomAnalysis_": {
+        "additionalProperties": true,
+        "properties": {
+          "count": {
+            "title": "Count",
+            "type": "integer"
+          },
+          "data": {
+            "items": {
+              "$ref": "#/components/schemas/CustomAnalysis"
+            },
+            "title": "Data",
+            "type": "array"
+          }
+        },
+        "required": [
+          "data",
+          "count"
+        ],
+        "title": "ListResponse[CustomAnalysis]",
+        "type": "object"
+      },
       "ListResponse_DatabaseSummary_": {
         "additionalProperties": true,
         "properties": {
@@ -2635,6 +2852,28 @@
           "count"
         ],
         "title": "ListResponse[DatabaseSummary]",
+        "type": "object"
+      },
+      "ListResponse_EntityColumn_": {
+        "additionalProperties": true,
+        "properties": {
+          "count": {
+            "title": "Count",
+            "type": "integer"
+          },
+          "data": {
+            "items": {
+              "$ref": "#/components/schemas/EntityColumn"
+            },
+            "title": "Data",
+            "type": "array"
+          }
+        },
+        "required": [
+          "data",
+          "count"
+        ],
+        "title": "ListResponse[EntityColumn]",
         "type": "object"
       },
       "ListResponse_ExplorationEdge_": {
@@ -2681,28 +2920,6 @@
         "title": "ListResponse[GlobalSearchItem]",
         "type": "object"
       },
-      "ListResponse_Group_": {
-        "additionalProperties": true,
-        "properties": {
-          "count": {
-            "title": "Count",
-            "type": "integer"
-          },
-          "data": {
-            "items": {
-              "$ref": "#/components/schemas/Group"
-            },
-            "title": "Data",
-            "type": "array"
-          }
-        },
-        "required": [
-          "data",
-          "count"
-        ],
-        "title": "ListResponse[Group]",
-        "type": "object"
-      },
       "ListResponse_Owner_": {
         "additionalProperties": true,
         "properties": {
@@ -2723,28 +2940,6 @@
           "count"
         ],
         "title": "ListResponse[Owner]",
-        "type": "object"
-      },
-      "ListResponse_PublicConnection_": {
-        "additionalProperties": true,
-        "properties": {
-          "count": {
-            "title": "Count",
-            "type": "integer"
-          },
-          "data": {
-            "items": {
-              "$ref": "#/components/schemas/PublicConnection"
-            },
-            "title": "Data",
-            "type": "array"
-          }
-        },
-        "required": [
-          "data",
-          "count"
-        ],
-        "title": "ListResponse[PublicConnection]",
         "type": "object"
       },
       "ListResponse_SqlAttribute_": {
@@ -2813,26 +3008,50 @@
         "title": "ListResponse[TagChip]",
         "type": "object"
       },
-      "ListResponse_Zone_": {
-        "additionalProperties": true,
+      "MessageCreate": {
         "properties": {
-          "count": {
-            "title": "Count",
-            "type": "integer"
+          "content": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Content"
           },
-          "data": {
-            "items": {
-              "$ref": "#/components/schemas/Zone"
-            },
-            "title": "Data",
-            "type": "array"
+          "role": {
+            "title": "Role",
+            "type": "string"
+          },
+          "sql_code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sql Code"
+          },
+          "sql_response": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sql Response"
           }
         },
         "required": [
-          "data",
-          "count"
+          "role"
         ],
-        "title": "ListResponse[Zone]",
+        "title": "MessageCreate",
         "type": "object"
       },
       "ModelFormat": {
@@ -3134,6 +3353,33 @@
         "title": "PagedListResponse[PqlAnalysis]",
         "type": "object"
       },
+      "PagedListResponse_ResolvedEntity_": {
+        "additionalProperties": true,
+        "properties": {
+          "count": {
+            "title": "Count",
+            "type": "integer"
+          },
+          "data": {
+            "items": {
+              "$ref": "#/components/schemas/ResolvedEntity"
+            },
+            "title": "Data",
+            "type": "array"
+          },
+          "total": {
+            "title": "Total",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "data",
+          "count",
+          "total"
+        ],
+        "title": "PagedListResponse[ResolvedEntity]",
+        "type": "object"
+      },
       "PagedListResponse_Rule_": {
         "additionalProperties": true,
         "properties": {
@@ -3315,31 +3561,73 @@
         "title": "PqlAnalysisCreate",
         "type": "object"
       },
-      "PublicConnection": {
-        "additionalProperties": true,
-        "description": "A UI-managed connection with its credentials stripped.\n\n``connection`` is absent from the delete response, which echoes only the\ndatabase name it tore down; the list and create reads carry the full\ncredential-free config.",
+      "PromptBody": {
         "properties": {
-          "connection": {
+          "content": {
+            "default": "",
+            "title": "Content",
+            "type": "string"
+          }
+        },
+        "title": "PromptBody",
+        "type": "object"
+      },
+      "ResolvedEntity": {
+        "additionalProperties": true,
+        "description": "An entity of a Term with the spellings the caller may read.\n\n``spellings`` leave out what the caller may not read: a spelling from a\ncolumn tagged ``PII``, and every spelling for a reader. ``withheld``\ncounts those left out, ``spelling_count`` all of them. ``name`` is null\nunless the caller may read every spelling: the name is one of them, or\nwas given by a person.",
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "name": {
             "anyOf": [
               {
-                "additionalProperties": true,
-                "type": "object"
+                "type": "string"
               },
               {
                 "type": "null"
               }
             ],
-            "title": "Connection"
+            "title": "Name"
           },
-          "database_name": {
-            "title": "Database Name",
+          "spelling_count": {
+            "title": "Spelling Count",
+            "type": "integer"
+          },
+          "spellings": {
+            "items": {
+              "$ref": "#/components/schemas/EntitySpelling"
+            },
+            "title": "Spellings",
+            "type": "array"
+          },
+          "withheld": {
+            "title": "Withheld",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "spelling_count",
+          "withheld"
+        ],
+        "title": "ResolvedEntity",
+        "type": "object"
+      },
+      "RestoreRequest": {
+        "properties": {
+          "checkpoint_id": {
+            "description": "The id of a generation, as GET /api/graph/history lists it.",
+            "pattern": "^[0-9a-f]{32}$",
+            "title": "Checkpoint Id",
             "type": "string"
           }
         },
         "required": [
-          "database_name"
+          "checkpoint_id"
         ],
-        "title": "PublicConnection",
+        "title": "RestoreRequest",
         "type": "object"
       },
       "Rule": {
@@ -3506,6 +3794,52 @@
         "title": "RuleUpdate",
         "type": "object"
       },
+      "SavedQueryRows": {
+        "additionalProperties": true,
+        "description": "The rows a suggestion's saved query returned, and where they came from.",
+        "properties": {
+          "columns": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Columns",
+            "type": "array"
+          },
+          "rows": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Rows",
+            "type": "array"
+          },
+          "saved_query": {
+            "title": "Saved Query",
+            "type": "string"
+          },
+          "semantic_project": {
+            "title": "Semantic Project",
+            "type": "string"
+          },
+          "sources": {
+            "$ref": "#/components/schemas/AnswerSources"
+          },
+          "truncated": {
+            "title": "Truncated",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "semantic_project",
+          "saved_query",
+          "columns",
+          "rows",
+          "truncated",
+          "sources"
+        ],
+        "title": "SavedQueryRows",
+        "type": "object"
+      },
       "SchemaSummary": {
         "additionalProperties": true,
         "description": "One schema of a database, with how many tables it holds.",
@@ -3586,6 +3920,80 @@
           "schemas"
         ],
         "title": "SchemasPayload",
+        "type": "object"
+      },
+      "SemanticCompilationRun": {
+        "additionalProperties": true,
+        "description": "A semantic compilation pass as the compile job records it.\n\n``tables_done`` and ``tables_total`` count the tables of the database\nnamed in ``stage`` while it compiles, and are ``null`` in the stages that\nare not per table. ``outcome`` and ``finished_at`` are ``null`` until the\npass ends, and stay so for a pass that was stopped or killed.",
+        "properties": {
+          "finished_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Finished At"
+          },
+          "outcome": {
+            "anyOf": [
+              {
+                "enum": [
+                  "succeeded",
+                  "failed"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Outcome"
+          },
+          "stage": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Stage"
+          },
+          "started_at": {
+            "title": "Started At",
+            "type": "string"
+          },
+          "tables_done": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tables Done"
+          },
+          "tables_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tables Total"
+          }
+        },
+        "required": [
+          "started_at"
+        ],
+        "title": "SemanticCompilationRun",
         "type": "object"
       },
       "SemanticExplorationGraph": {
@@ -3723,6 +4131,16 @@
             ],
             "title": "Last Success At"
           },
+          "run": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SemanticCompilationRun"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "running": {
             "title": "Running",
             "type": "boolean"
@@ -3735,6 +4153,502 @@
           "last_failure_at"
         ],
         "title": "SemanticStatusResponse",
+        "type": "object"
+      },
+      "SourceAnalysis": {
+        "additionalProperties": true,
+        "description": "A saved custom analysis the answer was shown, with how far it can be\nshown to have been used: ``retrieved``, ``reference`` or ``executed``\n(``auto_ontology.retrieval.text_to_sql.react.provenance``).",
+        "properties": {
+          "fingerprint": {
+            "title": "Fingerprint",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "name": {
+            "default": "",
+            "title": "Name",
+            "type": "string"
+          },
+          "stage": {
+            "title": "Stage",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "fingerprint",
+          "stage"
+        ],
+        "title": "SourceAnalysis",
+        "type": "object"
+      },
+      "SourceBody": {
+        "properties": {
+          "name": {
+            "description": "The project data source's name",
+            "minLength": 1,
+            "title": "Name",
+            "type": "string"
+          },
+          "schemas": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Schemas"
+          },
+          "table_regex": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Table Regex"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "title": "SourceBody",
+        "type": "object"
+      },
+      "SourceEntityResolution": {
+        "additionalProperties": true,
+        "description": "A name in the question resolved to an entity before the agent ran.\n\n``method`` is ``normalised`` when a stored spelling has the mention's\nnormalised form and ``embedding`` when the nearest stored name was close\nenough, ``score`` its cosine similarity. ``canonical_name`` is null for\nan entity with a spelling of personal data. ``spellings`` are those given\nto the agent as value anchors: only those of the database the question\nwas asked of, when it names one, and those the asking member may read;\n``omitted`` counts the ones left out over the limit.",
+        "properties": {
+          "canonical_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Canonical Name"
+          },
+          "entity_id": {
+            "title": "Entity Id",
+            "type": "string"
+          },
+          "mention": {
+            "title": "Mention",
+            "type": "string"
+          },
+          "method": {
+            "title": "Method",
+            "type": "string"
+          },
+          "omitted": {
+            "default": 0,
+            "title": "Omitted",
+            "type": "integer"
+          },
+          "score": {
+            "title": "Score",
+            "type": "number"
+          },
+          "spellings": {
+            "items": {
+              "$ref": "#/components/schemas/SourceEntitySpelling"
+            },
+            "title": "Spellings",
+            "type": "array"
+          },
+          "term": {
+            "title": "Term",
+            "type": "string"
+          },
+          "term_id": {
+            "title": "Term Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "mention",
+          "term_id",
+          "term",
+          "entity_id",
+          "method",
+          "score"
+        ],
+        "title": "SourceEntityResolution",
+        "type": "object"
+      },
+      "SourceEntitySpelling": {
+        "additionalProperties": true,
+        "description": "The spellings of an entity one column stores, as the agent was given\nthem.",
+        "properties": {
+          "column": {
+            "title": "Column",
+            "type": "string"
+          },
+          "database": {
+            "title": "Database",
+            "type": "string"
+          },
+          "schema_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Schema Name"
+          },
+          "table": {
+            "title": "Table",
+            "type": "string"
+          },
+          "values": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Values",
+            "type": "array"
+          }
+        },
+        "required": [
+          "database",
+          "table",
+          "column",
+          "values"
+        ],
+        "title": "SourceEntitySpelling",
+        "type": "object"
+      },
+      "SourceFeatureGroup": {
+        "additionalProperties": true,
+        "description": "The feature group a source table is mounted as.",
+        "properties": {
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "version": {
+            "title": "Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "name",
+          "version"
+        ],
+        "title": "SourceFeatureGroup",
+        "type": "object"
+      },
+      "SourceModels": {
+        "additionalProperties": true,
+        "description": "The models of the runtime configuration, by role; null when unset.",
+        "properties": {
+          "embedding": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Embedding"
+          },
+          "non_reasoning_llm": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Non Reasoning Llm"
+          },
+          "reasoning_llm": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reasoning Llm"
+          }
+        },
+        "title": "SourceModels",
+        "type": "object"
+      },
+      "SourceSemanticQuery": {
+        "additionalProperties": true,
+        "description": "A saved query the semantic layer ran; ``build`` is the build that was\nserving the project, null when it could not be read.",
+        "properties": {
+          "build": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Build"
+          },
+          "project": {
+            "title": "Project",
+            "type": "string"
+          },
+          "saved_query": {
+            "title": "Saved Query",
+            "type": "string"
+          }
+        },
+        "required": [
+          "project",
+          "saved_query"
+        ],
+        "title": "SourceSemanticQuery",
+        "type": "object"
+      },
+      "SourceStatement": {
+        "additionalProperties": true,
+        "description": "One SQL statement the answer sent to a database, as it ran.\n\n``role`` is ``answer`` for the query whose rows are the answer and\n``exploration`` for any other: a draft, a look at stored values, a row\ncount, a check of an empty result's filters. ``connection`` is the\nHopsworks data source ``database`` is read through, and ``engine`` its SQL\ndialect. ``rows`` is null and ``error`` set when the statement failed.",
+        "properties": {
+          "connection": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Connection"
+          },
+          "database": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Database"
+          },
+          "engine": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Engine"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error"
+          },
+          "finished_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Finished At"
+          },
+          "role": {
+            "enum": [
+              "answer",
+              "exploration"
+            ],
+            "title": "Role",
+            "type": "string"
+          },
+          "rows": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rows"
+          },
+          "sql": {
+            "title": "Sql",
+            "type": "string"
+          },
+          "started_at": {
+            "format": "date-time",
+            "title": "Started At",
+            "type": "string"
+          },
+          "tables": {
+            "items": {
+              "$ref": "#/components/schemas/SourceTable"
+            },
+            "title": "Tables",
+            "type": "array"
+          }
+        },
+        "required": [
+          "sql",
+          "role",
+          "started_at"
+        ],
+        "title": "SourceStatement",
+        "type": "object"
+      },
+      "SourceTable": {
+        "additionalProperties": true,
+        "description": "A table a statement read.\n\n``read`` is ``live``: the rows are the source's as they were at\n``read_at``, a time no commit names, whether or not the table is mounted\nas a feature group. ``mount`` is ``mounted`` with ``feature_group`` set,\n``not_mounted``, or ``unknown`` when it could not be looked up.",
+        "properties": {
+          "database": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Database"
+          },
+          "feature_group": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SourceFeatureGroup"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "mount": {
+            "default": "unknown",
+            "enum": [
+              "mounted",
+              "not_mounted",
+              "unknown"
+            ],
+            "title": "Mount",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "read": {
+            "const": "live",
+            "default": "live",
+            "title": "Read",
+            "type": "string"
+          },
+          "read_at": {
+            "format": "date-time",
+            "title": "Read At",
+            "type": "string"
+          },
+          "schema_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Schema Name"
+          }
+        },
+        "required": [
+          "name",
+          "read_at"
+        ],
+        "title": "SourceTable",
+        "type": "object"
+      },
+      "SpellingSplit": {
+        "properties": {
+          "column_name": {
+            "title": "Column Name",
+            "type": "string"
+          },
+          "into": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The entity the spelling joins; omitted, a new one of its own.",
+            "title": "Into"
+          },
+          "name": {
+            "anyOf": [
+              {
+                "maxLength": 255,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The name of the new entity; omitted, the spelling.",
+            "title": "Name"
+          },
+          "raw_value": {
+            "title": "Raw Value",
+            "type": "string"
+          },
+          "source": {
+            "title": "Source",
+            "type": "string"
+          },
+          "source_version": {
+            "title": "Source Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "source",
+          "source_version",
+          "column_name",
+          "raw_value"
+        ],
+        "title": "SpellingSplit",
         "type": "object"
       },
       "SqlAttribute": {
@@ -4576,39 +5490,6 @@
         "title": "SqlValidationResult",
         "type": "object"
       },
-      "SsoFederationBody": {
-        "properties": {
-          "enabled": {
-            "title": "Enabled",
-            "type": "boolean"
-          }
-        },
-        "required": [
-          "enabled"
-        ],
-        "title": "SsoFederationBody",
-        "type": "object"
-      },
-      "SsoFederationState": {
-        "additionalProperties": true,
-        "description": "The one flag ``PATCH /connections/{database_name}/sso-federation`` sets.\n\nThe route deliberately echoes just the flag rather than the connection, so\na caller never has to re-send credentials to toggle it.",
-        "properties": {
-          "database_name": {
-            "title": "Database Name",
-            "type": "string"
-          },
-          "sso_federation": {
-            "title": "Sso Federation",
-            "type": "boolean"
-          }
-        },
-        "required": [
-          "database_name",
-          "sso_federation"
-        ],
-        "title": "SsoFederationState",
-        "type": "object"
-      },
       "StatusResponse": {
         "additionalProperties": true,
         "description": "``{\"status\": \"ok\"}`` or ``{\"status\": \"accepted\"}`` for async triggers.",
@@ -4622,6 +5503,25 @@
           "status"
         ],
         "title": "StatusResponse",
+        "type": "object"
+      },
+      "SuggestionDecision": {
+        "additionalProperties": true,
+        "description": "A suggestion after a certify or a reject, and whether the compile job\nthat publishes it to the semantic layer started: ``started``,\n``job_active`` (a run already queued or running publishes it only if it\nhas not reached its database yet) or ``not_started``.",
+        "properties": {
+          "analysis": {
+            "$ref": "#/components/schemas/CustomAnalysis"
+          },
+          "publication": {
+            "title": "Publication",
+            "type": "string"
+          }
+        },
+        "required": [
+          "analysis",
+          "publication"
+        ],
+        "title": "SuggestionDecision",
         "type": "object"
       },
       "TableColumns": {
@@ -5940,6 +6840,34 @@
         "title": "TermsPageResponse",
         "type": "object"
       },
+      "Timeout": {
+        "properties": {
+          "seconds": {
+            "maximum": 3600.0,
+            "minimum": 1.0,
+            "title": "Seconds",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "seconds"
+        ],
+        "title": "Timeout",
+        "type": "object"
+      },
+      "Toggle": {
+        "properties": {
+          "enabled": {
+            "title": "Enabled",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "enabled"
+        ],
+        "title": "Toggle",
+        "type": "object"
+      },
       "ValidationError": {
         "properties": {
           "ctx": {
@@ -5978,97 +6906,6 @@
           "type"
         ],
         "title": "ValidationError",
-        "type": "object"
-      },
-      "Zone": {
-        "additionalProperties": true,
-        "description": "A zone with its catalog data items.\n\n``items`` is absent on the list endpoint, a list of ``ZoneItem`` on the\ndetail/update endpoints, and a plain list of the ids that were linked on\ncreate.",
-        "properties": {
-          "color": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Color"
-          },
-          "description": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Description"
-          },
-          "enabled": {
-            "anyOf": [
-              {
-                "type": "boolean"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Enabled"
-          },
-          "id": {
-            "title": "Id",
-            "type": "string"
-          },
-          "items": {
-            "anyOf": [
-              {
-                "items": {
-                  "anyOf": [
-                    {
-                      "$ref": "#/components/schemas/ZoneItem"
-                    },
-                    {
-                      "type": "string"
-                    }
-                  ]
-                },
-                "type": "array"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Items"
-          },
-          "label": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Label"
-          },
-          "name": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Name"
-          }
-        },
-        "required": [
-          "id"
-        ],
-        "title": "Zone",
         "type": "object"
       },
       "ZoneChip": {
@@ -6118,151 +6955,6 @@
         ],
         "title": "ZoneChip",
         "type": "object"
-      },
-      "ZoneCreate": {
-        "properties": {
-          "color": {
-            "title": "Color",
-            "type": "string"
-          },
-          "created_by": {
-            "title": "Created By",
-            "type": "string"
-          },
-          "description": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Description"
-          },
-          "items": {
-            "items": {
-              "type": "string"
-            },
-            "title": "Items",
-            "type": "array"
-          },
-          "name": {
-            "title": "Name",
-            "type": "string"
-          }
-        },
-        "required": [
-          "name",
-          "color",
-          "items",
-          "created_by"
-        ],
-        "title": "ZoneCreate",
-        "type": "object"
-      },
-      "ZoneItem": {
-        "additionalProperties": true,
-        "description": "A catalog node a zone grants access to (a database, schema or table).",
-        "properties": {
-          "id": {
-            "title": "Id",
-            "type": "string"
-          },
-          "label": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Label"
-          },
-          "name": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Name"
-          }
-        },
-        "required": [
-          "id"
-        ],
-        "title": "ZoneItem",
-        "type": "object"
-      },
-      "ZoneStatusUpdate": {
-        "properties": {
-          "enabled": {
-            "title": "Enabled",
-            "type": "boolean"
-          }
-        },
-        "required": [
-          "enabled"
-        ],
-        "title": "ZoneStatusUpdate",
-        "type": "object"
-      },
-      "ZoneUpdate": {
-        "properties": {
-          "color": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Color"
-          },
-          "description": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Description"
-          },
-          "items": {
-            "anyOf": [
-              {
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Items"
-          },
-          "name": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Name"
-          }
-        },
-        "title": "ZoneUpdate",
-        "type": "object"
       }
     }
   },
@@ -6272,6 +6964,248 @@
   },
   "openapi": "3.1.0",
   "paths": {
+    "/api/acronyms": {
+      "get": {
+        "description": "Every acronym, newest first; with ``name``, whether that acronym exists.",
+        "operationId": "list_acronyms_api_acronyms_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "name",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Name"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "title": "Response List Acronyms Api Acronyms Get"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List Acronyms",
+        "tags": [
+          "settings"
+        ]
+      },
+      "post": {
+        "operationId": "create_acronym_api_acronyms_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AcronymCreate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Create Acronym Api Acronyms Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Create Acronym",
+        "tags": [
+          "settings"
+        ]
+      }
+    },
+    "/api/acronyms/{acronym_id}": {
+      "delete": {
+        "operationId": "delete_acronym_api_acronyms__acronym_id__delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "acronym_id",
+            "required": true,
+            "schema": {
+              "title": "Acronym Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Delete Acronym",
+        "tags": [
+          "settings"
+        ]
+      },
+      "patch": {
+        "operationId": "update_acronym_api_acronyms__acronym_id__patch",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "acronym_id",
+            "required": true,
+            "schema": {
+              "title": "Acronym Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AcronymUpdate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Update Acronym Api Acronyms  Acronym Id  Patch",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Update Acronym",
+        "tags": [
+          "settings"
+        ]
+      }
+    },
+    "/api/analytics": {
+      "get": {
+        "description": "Questions asked in the last 30 days, newest first, with who asked them.",
+        "operationId": "analytics_api_analytics_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "skip",
+            "required": false,
+            "schema": {
+              "default": 0,
+              "minimum": 0,
+              "title": "Skip",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Limit"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Analytics Api Analytics Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Analytics",
+        "tags": [
+          "settings"
+        ]
+      }
+    },
     "/api/chat/cancel": {
       "post": {
         "description": "Abort the in-flight run for ``conversation_id``, if any.\n\nBacks the chat UI's Stop button. Without this, stopping only detached\nthe browser while the agent kept running and holding the slot, so the\nvery next question in the same conversation was rejected with 409.\n\nKilling the worker makes ``PrewarmedWorker.events()`` return rather\nthan raise, so ``_pump`` appends no error event: the run's buffer ends\nwith whatever steps completed and the stream closes with ``[DONE]``.\nConsumers therefore see a run that stopped without an answer, and the\nconversation keeps its user turn with no assistant reply.",
@@ -6318,7 +7252,7 @@
     },
     "/api/chat/completions": {
       "post": {
-        "description": "Run the agent on one chat message and stream OpenAI-style SSE frames back.\n\nThe agent answers data questions with SQL, and answers greetings and\nquestions about the catalog's tables, attributes and terms from the catalog\nwithout SQL. Emits a ``sql`` event once the agent has a validated query,\njust before it executes, so callers can show the SQL while it runs. Emits\nthe final answer (with its SQL, when there is one) as a ``result`` event,\nthen \u2014 if that\nanswer has an executed result \u2014 generates and persists the chart/table\nbubble itself and streams it back as a ``charts`` event before the stream\ncloses with ``[DONE]``. Callers that only care about the text/SQL answer\ncan still stop reading after ``result``; the chart step and its\npersistence happen server-side regardless of whether anyone keeps\nlistening (see ``_build_charts_event``).\n\nRequires a compiled semantic layer; without one the request is rejected with\n409 rather than run against a bare schema. ``conversation_id`` persists the\nturn and claims that conversation's single run slot \u2014 a second concurrent\nrequest for the same conversation gets 409 too. Omitting ``conversation_id``\nruns the question statelessly: no history, no persisted turn, and no chart\nstep (``_build_charts_event`` needs a conversation to save into).",
+        "description": "Run the agent on one chat message and stream OpenAI-style SSE frames back.\n\nThe agent answers data questions with SQL, and answers greetings and\nquestions about the catalog's tables, attributes and terms from the catalog\nwithout SQL. Emits a ``sql`` event once the agent has a validated query,\njust before it executes, so callers can show the SQL while it runs. Emits\nthe final answer (with its SQL, when there is one) as a ``result`` event,\nthen \u2014 if that\nanswer has an executed result \u2014 generates and persists the chart/table\nbubble itself and streams it back as a ``charts`` event before the stream\ncloses with ``[DONE]``. Callers that only care about the text/SQL answer\ncan still stop reading after ``result``; the chart step and its\npersistence happen server-side regardless of whether anyone keeps\nlistening (see ``_build_charts_event``).\n\nBefore the agent runs, the names in the question are looked up among the\nentities of the Terms with certified entity columns, and each entity found\nis given to the agent with every spelling the sources store for it that\nthe caller may read: a column tagged ``PII`` only for a caller who may\nread its values.\n\nThe ``result`` event, or the ``error`` event of a run that failed, carries\n``sources``: where the answer came from and when, an ``AnswerSources``\n(the question, the ontology generation, each SQL statement that ran with\nits database, data source and the tables it read, the saved analyses used,\nthe entities the question's names were resolved to, the models, the start\nand end time). It is stored with the turn, so the conversation's history\nreturns it too.\n\nRequires a compiled semantic layer and vectors built for it; without\neither the request is rejected with 409 rather than run against a bare\nschema. ``conversation_id`` persists the\nturn and claims that conversation's single run slot \u2014 a second concurrent\nrequest for the same conversation gets 409 too. Omitting ``conversation_id``\nruns the question statelessly: no history, no persisted turn, and no chart\nstep (``_build_charts_event`` needs a conversation to save into).",
         "operationId": "chat_completions_api_chat_completions_post",
         "requestBody": {
           "content": {
@@ -6479,35 +7413,454 @@
         ]
       }
     },
-    "/api/connections": {
+    "/api/configurations/distinct-value-probing": {
       "get": {
-        "description": "List every configured database connection, credential-free.\n\nCredentials \u2014 passwords, private keys and the Kyuubi truststore password \u2014\nare stripped from each connection object, so the payload is safe to render\nin the UI. ``database_name`` doubles as the connection's identity in the\nother routes here.",
-        "operationId": "list_connections_api_connections_get",
+        "description": "Whether compilation may run DISTINCT probes on source columns; on unless switched off.",
+        "operationId": "get_distinct_value_probing_api_configurations_distinct_value_probing_get",
         "responses": {
           "200": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ListResponse_PublicConnection_"
+                  "additionalProperties": {
+                    "type": "boolean"
+                  },
+                  "title": "Response Get Distinct Value Probing Api Configurations Distinct Value Probing Get",
+                  "type": "object"
                 }
               }
             },
             "description": "Successful Response"
           }
         },
-        "summary": "List Connections",
+        "summary": "Get Distinct Value Probing",
         "tags": [
-          "connections"
+          "settings"
         ]
       },
-      "post": {
-        "description": "Register a database connection and return it credential-free.\n\nThe connection is validated on the way in; anything the driver rejects comes\nback as 422 with the failure message rather than a 500. Call\n``POST /connections/test`` first to check credentials and list the schemas\navailable for the picker.",
-        "operationId": "create_connection_api_connections_post",
+      "put": {
+        "operationId": "put_distinct_value_probing_api_configurations_distinct_value_probing_put",
         "requestBody": {
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/ConnectionBody"
+                "$ref": "#/components/schemas/Toggle"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": {
+                    "type": "boolean"
+                  },
+                  "title": "Response Put Distinct Value Probing Api Configurations Distinct Value Probing Put",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Put Distinct Value Probing",
+        "tags": [
+          "settings"
+        ]
+      }
+    },
+    "/api/configurations/entity-resolution-pii": {
+      "get": {
+        "description": "Whether entity resolution resolves the columns tagged PII; off unless\nswitched on. ``ontology.yaml``'s ``entity_resolution_pii`` sets it once,\nwhen the app first starts.",
+        "operationId": "get_entity_resolution_pii_api_configurations_entity_resolution_pii_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": {
+                    "type": "boolean"
+                  },
+                  "title": "Response Get Entity Resolution Pii Api Configurations Entity Resolution Pii Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Entity Resolution Pii",
+        "tags": [
+          "settings"
+        ]
+      },
+      "put": {
+        "description": "Switch entity resolution of the columns tagged PII on or off; the next\nresolution run, and compilation's next proposal of entity columns, follow\nit.",
+        "operationId": "put_entity_resolution_pii_api_configurations_entity_resolution_pii_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Toggle"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": {
+                    "type": "boolean"
+                  },
+                  "title": "Response Put Entity Resolution Pii Api Configurations Entity Resolution Pii Put",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Put Entity Resolution Pii",
+        "tags": [
+          "settings"
+        ]
+      }
+    },
+    "/api/configurations/pii-detection": {
+      "get": {
+        "description": "Whether ingest classifies columns as PII; off unless switched on.",
+        "operationId": "get_pii_detection_api_configurations_pii_detection_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": {
+                    "type": "boolean"
+                  },
+                  "title": "Response Get Pii Detection Api Configurations Pii Detection Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Pii Detection",
+        "tags": [
+          "settings"
+        ]
+      },
+      "put": {
+        "operationId": "put_pii_detection_api_configurations_pii_detection_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Toggle"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": {
+                    "type": "boolean"
+                  },
+                  "title": "Response Put Pii Detection Api Configurations Pii Detection Put",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Put Pii Detection",
+        "tags": [
+          "settings"
+        ]
+      }
+    },
+    "/api/configurations/semantic-compilation": {
+      "get": {
+        "description": "Whether the scheduled compile job compiles; off until switched on.",
+        "operationId": "get_semantic_compilation_api_configurations_semantic_compilation_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": {
+                    "type": "boolean"
+                  },
+                  "title": "Response Get Semantic Compilation Api Configurations Semantic Compilation Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Semantic Compilation",
+        "tags": [
+          "settings"
+        ]
+      },
+      "put": {
+        "description": "Switch compilation on or off; switching it on starts a compile run now.",
+        "operationId": "put_semantic_compilation_api_configurations_semantic_compilation_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Toggle"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": {
+                    "type": "boolean"
+                  },
+                  "title": "Response Put Semantic Compilation Api Configurations Semantic Compilation Put",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Put Semantic Compilation",
+        "tags": [
+          "settings"
+        ]
+      }
+    },
+    "/api/configurations/sql-query-timeout": {
+      "get": {
+        "description": "Seconds one agent-issued SQL statement may run.",
+        "operationId": "get_sql_query_timeout_api_configurations_sql_query_timeout_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": {
+                    "type": "integer"
+                  },
+                  "title": "Response Get Sql Query Timeout Api Configurations Sql Query Timeout Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Sql Query Timeout",
+        "tags": [
+          "settings"
+        ]
+      },
+      "put": {
+        "operationId": "put_sql_query_timeout_api_configurations_sql_query_timeout_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Timeout"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": {
+                    "type": "integer"
+                  },
+                  "title": "Response Put Sql Query Timeout Api Configurations Sql Query Timeout Put",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Put Sql Query Timeout",
+        "tags": [
+          "settings"
+        ]
+      }
+    },
+    "/api/configurations/visualization": {
+      "get": {
+        "description": "Whether charts are generated for chat answers; on unless switched off.",
+        "operationId": "get_visualization_api_configurations_visualization_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": {
+                    "type": "boolean"
+                  },
+                  "title": "Response Get Visualization Api Configurations Visualization Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Visualization",
+        "tags": [
+          "settings"
+        ]
+      },
+      "put": {
+        "operationId": "put_visualization_api_configurations_visualization_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Toggle"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": {
+                    "type": "boolean"
+                  },
+                  "title": "Response Put Visualization Api Configurations Visualization Put",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Put Visualization",
+        "tags": [
+          "settings"
+        ]
+      }
+    },
+    "/api/conversations": {
+      "get": {
+        "operationId": "list_conversations_api_conversations_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  "title": "Response List Conversations Api Conversations Get",
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "List Conversations",
+        "tags": [
+          "conversations"
+        ]
+      },
+      "post": {
+        "operationId": "create_conversation_api_conversations_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConversationCreate"
               }
             }
           },
@@ -6518,7 +7871,9 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/DataResponse_PublicConnection_"
+                  "additionalProperties": true,
+                  "title": "Response Create Conversation Api Conversations Post",
+                  "type": "object"
                 }
               }
             },
@@ -6535,103 +7890,28 @@
             "description": "Validation Error"
           }
         },
-        "summary": "Create Connection",
+        "summary": "Create Conversation",
         "tags": [
-          "connections"
+          "conversations"
         ]
       }
     },
-    "/api/connections/source": {
-      "get": {
-        "description": "Report whether connections are managed via the ``CONNECTION_STRINGS`` env.",
-        "operationId": "is_env_source_api_connections_source_get",
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "title": "Response Is Env Source Api Connections Source Get",
-                  "type": "boolean"
-                }
-              }
-            },
-            "description": "Successful Response"
-          }
-        },
-        "summary": "Is Env Source",
-        "tags": [
-          "connections"
-        ]
-      }
-    },
-    "/api/connections/test": {
-      "post": {
-        "description": "Validate a connection and return its schemas (for the schema picker).\n\nSet ``replacing`` to the ``database_name`` of the connection an edit is\nabout to overwrite. Without it the test rejects the connection for already\nexisting, and blank credentials stay blank instead of being taken from the\nstored connection the way ``PUT /connections/{database_name}`` would.",
-        "operationId": "test_connection_api_connections_test_post",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/ConnectionTestBody"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ConnectionTestResponse"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "Test Connection",
-        "tags": [
-          "connections"
-        ]
-      }
-    },
-    "/api/connections/{database_name}": {
+    "/api/conversations/{conversation_id}": {
       "delete": {
-        "description": "Remove a connection, echoing the database name it tore down.\n\n404 when no connection carries that ``database_name``. The connection\nrecord is removed synchronously, but deleting the data already ingested\nfrom it is handed to the ingestion service and is best-effort \u2014 a 200 means\nthe connection is gone, not that its graph is.",
-        "operationId": "delete_connection_api_connections__database_name__delete",
+        "operationId": "delete_conversation_api_conversations__conversation_id__delete",
         "parameters": [
           {
-            "description": "Catalog database name, which doubles as the connection's identity.",
             "in": "path",
-            "name": "database_name",
+            "name": "conversation_id",
             "required": true,
             "schema": {
-              "description": "Catalog database name, which doubles as the connection's identity.",
-              "title": "Database Name",
+              "title": "Conversation Id",
               "type": "string"
             }
           }
         ],
         "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/DataResponse_PublicConnection_"
-                }
-              }
-            },
+          "204": {
             "description": "Successful Response"
           },
           "422": {
@@ -6645,43 +7925,32 @@
             "description": "Validation Error"
           }
         },
-        "summary": "Delete Connection",
+        "summary": "Delete Conversation",
         "tags": [
-          "connections"
+          "conversations"
         ]
       },
-      "put": {
-        "description": "Rewrite a connection's settings and return it credential-free.\n\n``database`` and ``type`` are the connection's identity and cannot change \u2014\nsending different ones is a 422. Credentials left blank keep their stored\nvalue, since the UI is never given them to send back. Re-ingest is\ntriggered only when the ``schemas`` allowlist changed.\n\n404 when no connection carries that ``database_name``.",
-        "operationId": "update_connection_api_connections__database_name__put",
+      "get": {
+        "operationId": "get_conversation_api_conversations__conversation_id__get",
         "parameters": [
           {
-            "description": "Catalog database name, which doubles as the connection's identity.",
             "in": "path",
-            "name": "database_name",
+            "name": "conversation_id",
             "required": true,
             "schema": {
-              "description": "Catalog database name, which doubles as the connection's identity.",
-              "title": "Database Name",
+              "title": "Conversation Id",
               "type": "string"
             }
           }
         ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/ConnectionBody"
-              }
-            }
-          },
-          "required": true
-        },
         "responses": {
           "200": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/DataResponse_PublicConnection_"
+                  "additionalProperties": true,
+                  "title": "Response Get Conversation Api Conversations  Conversation Id  Get",
+                  "type": "object"
                 }
               }
             },
@@ -6698,25 +7967,74 @@
             "description": "Validation Error"
           }
         },
-        "summary": "Update Connection",
+        "summary": "Get Conversation",
         "tags": [
-          "connections"
+          "conversations"
+        ]
+      },
+      "patch": {
+        "operationId": "rename_conversation_api_conversations__conversation_id__patch",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "conversation_id",
+            "required": true,
+            "schema": {
+              "title": "Conversation Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConversationUpdate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Rename Conversation Api Conversations  Conversation Id  Patch",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Rename Conversation",
+        "tags": [
+          "conversations"
         ]
       }
     },
-    "/api/connections/{database_name}/sso-federation": {
-      "patch": {
-        "description": "Toggle whether chat runs this connection's SQL as the signed-in user.",
-        "operationId": "set_sso_federation_api_connections__database_name__sso_federation_patch",
+    "/api/conversations/{conversation_id}/messages": {
+      "post": {
+        "operationId": "add_message_api_conversations__conversation_id__messages_post",
         "parameters": [
           {
-            "description": "Catalog database name, which doubles as the connection's identity.",
             "in": "path",
-            "name": "database_name",
+            "name": "conversation_id",
             "required": true,
             "schema": {
-              "description": "Catalog database name, which doubles as the connection's identity.",
-              "title": "Database Name",
+              "title": "Conversation Id",
               "type": "string"
             }
           }
@@ -6725,18 +8043,20 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/SsoFederationBody"
+                "$ref": "#/components/schemas/MessageCreate"
               }
             }
           },
           "required": true
         },
         "responses": {
-          "200": {
+          "201": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/DataResponse_SsoFederationState_"
+                  "additionalProperties": true,
+                  "title": "Response Add Message Api Conversations  Conversation Id  Messages Post",
+                  "type": "object"
                 }
               }
             },
@@ -6753,15 +8073,15 @@
             "description": "Validation Error"
           }
         },
-        "summary": "Set Sso Federation",
+        "summary": "Add Message",
         "tags": [
-          "connections"
+          "conversations"
         ]
       }
     },
     "/api/custom-analyses": {
       "get": {
-        "description": "CustomAnalysis nodes joined with their HAS_SQL neighbour.\n\n*query*, when given, keeps the analyses whose name contains it\n(case-insensitive).\n\nAnalyses come back ordered by name, and *skip*/*limit* select one page of\nthat order; ``total`` counts every match, so a caller knows when to stop\nasking. Omitting *limit* returns every matching analysis.",
+        "description": "CustomAnalysis nodes joined with their HAS_SQL neighbour.\n\nThe questions the ontology suggested are listed too, with no SQL and\ntheir ``origin``, ``state`` and ``structured_query``; a rejected one is\nleft out. *query*, when given, keeps the analyses whose name contains it\n(case-insensitive).\n\nAnalyses come back ordered by name, and *skip*/*limit* select one page of\nthat order; ``total`` counts every match, so a caller knows when to stop\nasking. Omitting *limit* returns every matching analysis.",
         "operationId": "list_custom_analyses_api_custom_analyses_get",
         "parameters": [
           {
@@ -6883,6 +8203,79 @@
         "tags": [
           "datasources",
           "connectors"
+        ]
+      }
+    },
+    "/api/custom-analyses/suggestions": {
+      "get": {
+        "description": "The questions the ontology suggested, ordered by name.\n\nEach is a custom analysis with ``origin`` suggested, its ``state``, and\nin ``structured_query`` the semantic-layer query that answers it, whose\n``name`` is its saved query in the database's semantic project.",
+        "operationId": "list_suggested_analyses_api_custom_analyses_suggestions_get",
+        "parameters": [
+          {
+            "description": "Only the questions asked of this catalog database, by name.",
+            "in": "query",
+            "name": "database",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Only the questions asked of this catalog database, by name.",
+              "title": "Database"
+            }
+          },
+          {
+            "description": "Only these states (suggested, certified, rejected), repeated or comma-separated. Omit for all.",
+            "in": "query",
+            "name": "state",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Only these states (suggested, certified, rejected), repeated or comma-separated. Omit for all.",
+              "title": "State"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ListResponse_CustomAnalysis_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List Suggested Analyses",
+        "tags": [
+          "custom-analyses"
         ]
       }
     },
@@ -7022,6 +8415,331 @@
         "tags": [
           "datasources",
           "connectors"
+        ]
+      }
+    },
+    "/api/custom-analyses/{analysis_id}/certify": {
+      "post": {
+        "description": "Certify a suggested question.\n\nIt becomes an example the chat retrieves, and its saved query loses the\nmark of a generated one when the compile job publishes it again, which\nthis starts. ``publication`` says whether that run started. 404 when the\nanalysis is not a suggestion.",
+        "operationId": "certify_suggestion_api_custom_analyses__analysis_id__certify_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "analysis_id",
+            "required": true,
+            "schema": {
+              "title": "Analysis Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DataResponse_SuggestionDecision_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Certify Suggestion",
+        "tags": [
+          "custom-analyses"
+        ]
+      }
+    },
+    "/api/custom-analyses/{analysis_id}/reject": {
+      "post": {
+        "description": "Reject a suggested question.\n\nIt is kept so that it is never suggested again, leaves the chat's\nexamples and the analyses list, and its saved query leaves the semantic\nproject when the compile job publishes it again, which this starts.\n``publication`` says whether that run started. 404 when the analysis is\nnot a suggestion.",
+        "operationId": "reject_suggestion_api_custom_analyses__analysis_id__reject_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "analysis_id",
+            "required": true,
+            "schema": {
+              "title": "Analysis Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DataResponse_SuggestionDecision_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Reject Suggestion",
+        "tags": [
+          "custom-analyses"
+        ]
+      }
+    },
+    "/api/custom-analyses/{analysis_id}/run": {
+      "post": {
+        "description": "Run a suggested or certified question's saved query in the semantic\nlayer and return its rows, :data:`MAX_ROWS` at most, with ``sources``:\nthe question, the semantic project, saved query and serving build, the\nontology generation, and when it ran. The app runs no SQL of its own and\nasks no model for these rows, so the record lists neither.\n\n404 when the analysis is not a suggestion or its database has no\nsemantic project, 409 when it was rejected, 502 when the semantic layer\nrefuses or fails the query.",
+        "operationId": "run_suggestion_api_custom_analyses__analysis_id__run_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "analysis_id",
+            "required": true,
+            "schema": {
+              "title": "Analysis Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DataResponse_SavedQueryRows_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Run Suggestion",
+        "tags": [
+          "custom-analyses"
+        ]
+      }
+    },
+    "/api/custom-prompts": {
+      "get": {
+        "operationId": "list_prompts_api_custom_prompts_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  "title": "Response List Prompts Api Custom Prompts Get",
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "List Prompts",
+        "tags": [
+          "settings"
+        ]
+      },
+      "post": {
+        "operationId": "create_prompt_api_custom_prompts_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PromptBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Create Prompt Api Custom Prompts Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Create Prompt",
+        "tags": [
+          "settings"
+        ]
+      }
+    },
+    "/api/custom-prompts/{prompt_id}": {
+      "delete": {
+        "operationId": "delete_prompt_api_custom_prompts__prompt_id__delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "prompt_id",
+            "required": true,
+            "schema": {
+              "title": "Prompt Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Delete Prompt",
+        "tags": [
+          "settings"
+        ]
+      },
+      "get": {
+        "operationId": "get_prompt_api_custom_prompts__prompt_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "prompt_id",
+            "required": true,
+            "schema": {
+              "title": "Prompt Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Get Prompt Api Custom Prompts  Prompt Id  Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Prompt",
+        "tags": [
+          "settings"
+        ]
+      },
+      "patch": {
+        "operationId": "update_prompt_api_custom_prompts__prompt_id__patch",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "prompt_id",
+            "required": true,
+            "schema": {
+              "title": "Prompt Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PromptBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Update Prompt Api Custom Prompts  Prompt Id  Patch",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Update Prompt",
+        "tags": [
+          "settings"
         ]
       }
     },
@@ -7724,170 +9442,63 @@
         ]
       }
     },
-    "/api/groups": {
+    "/api/graph": {
       "get": {
-        "description": "Return every group, ordered by name, with its members. Requires admin.",
-        "operationId": "list_groups_api_groups_get",
+        "description": "Which generation of the ontology graph the app serves, and where to\nread it with Cypher.\n\n``generation`` is the generation the app reads and ``head_generation``\nthe newest the history accepted; they differ for the seconds the app\ntakes to install what a job published. ``path`` is the graph store's\nroot in the owner's home, and ``checkpoint`` the directory there that\nholds the served generation, which only the owner can read.\n``project_copy`` is where every member reads the project's copy of the\ngraph, which leaves out what an Observer may not see: the newest\n``checkpoint-<generation>-v<allowlist version>-<id>`` directory there,\nbuilt when a job ends and shortly after the app serves an edit.\n``checkpoint_id``, ``published_at``, ``graph_model`` and the counts per\nlabel and relationship type come from the served checkpoint's\npublication manifest; the counts cover the labels and types of the\nproject's copy. 503 when the app serves no graph.",
+        "operationId": "get_graph_api_graph_get",
         "responses": {
           "200": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ListResponse_Group_"
+                  "additionalProperties": true,
+                  "title": "Response Get Graph Api Graph Get",
+                  "type": "object"
                 }
               }
             },
             "description": "Successful Response"
           }
         },
-        "summary": "List Groups",
+        "summary": "Get Graph",
         "tags": [
-          "users"
-        ]
-      },
-      "post": {
-        "description": "Create a group and its members. Requires the admin role.\n\nThe caller is the gateway's identity header. A missing header is 401; a\ncaller who is not an admin is 403.\n\n409 when another group already holds the name, compared\ncase-insensitively on the trimmed value. 400 when a member id is not an\naccount, or when the name, color, or role is missing or invalid.",
-        "operationId": "create_group_api_groups_post",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/GroupCreate"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "201": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/DataResponse_Group_"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "Create Group",
-        "tags": [
-          "users"
+          "graph"
         ]
       }
     },
-    "/api/groups/{group_id}": {
-      "delete": {
-        "description": "Delete one group. Its membership is deleted with it.\n\nRequires the admin role. 404 rather than 204 for an id that is not\nthere: the caller deleted from a list it has already read, so a missing\ngroup means that list is stale.",
-        "operationId": "delete_group_api_groups__group_id__delete",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "group_id",
-            "required": true,
-            "schema": {
-              "title": "Group Id",
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/DataResponse_IdRef_"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "Delete Group",
-        "tags": [
-          "users"
-        ]
-      },
+    "/api/graph/history": {
       "get": {
-        "description": "Return one group. Requires admin.\n\n404 for an unknown id rather than an empty group: the caller asked for a\nrow it expects to exist.",
-        "operationId": "get_group_api_groups__group_id__get",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "group_id",
-            "required": true,
-            "schema": {
-              "title": "Group Id",
-              "type": "string"
-            }
-          }
-        ],
+        "description": "The generations of the ontology graph a restore can publish again,\nnewest first: each accepted, retired or lost generation whose checkpoint\ndirectory is in the graph store's root.\n\nEach has its ``checkpoint_id``, ``generation``, ``epoch`` (a restore\nstarts the next one), ``state``, ``accepted_at`` and ``origin`` (what a\nrestored generation was restored from, else ``null``); ``head`` marks the\nnewest accepted one. Retention keeps the last five generations, every\ngeneration younger than an hour and the last of each of the previous\nseven days; a retired one is listed until its directory is deleted. A\nlost one was found missing or damaged by an earlier restore, and is\nrestored only if what is left of it verifies. 503 when the app serves no\ngraph.",
+        "operationId": "get_graph_history_api_graph_history_get",
         "responses": {
           "200": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/DataResponse_Group_"
+                  "additionalProperties": true,
+                  "title": "Response Get Graph History Api Graph History Get",
+                  "type": "object"
                 }
               }
             },
             "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
           }
         },
-        "summary": "Get Group",
+        "summary": "Get Graph History",
         "tags": [
-          "users"
+          "graph"
         ]
-      },
-      "patch": {
-        "description": "Update a group's fields and, when sent, replace its members.\n\nRequires the admin role, for the same reason create does.\n\nOmitting ``user_ids`` leaves membership alone. Sending a list replaces\nit, and an empty list clears it. A patch that names no field returns the\ngroup unchanged.\n\n404 for an unknown id, 409 for a name another group holds, 400 for an\ninvalid field or a member id that is not an account.",
-        "operationId": "update_group_api_groups__group_id__patch",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "group_id",
-            "required": true,
-            "schema": {
-              "title": "Group Id",
-              "type": "string"
-            }
-          }
-        ],
+      }
+    },
+    "/api/graph/restore": {
+      "post": {
+        "description": "Publish an earlier generation of the ontology graph again, as the next\ngeneration, and serve it.\n\nThe generation is named by its ``checkpoint_id`` in the history (GET\n/api/graph/history); its directory must still be in the graph store's\nroot, as retention left it or as a copy put back there under its\n``checkpoint-<id>`` name. It is verified against the manifest digest the\nhistory recorded, published under the writer's lease as the generation\nafter the current head and the first of a new epoch, and served; the\ngeneration it replaces stays in the history and can be restored in turn.\nThe vectors are reconciled with it in the background, and a job checks\nthem against it when it starts.\n\nReturns the new generation's ``checkpoint_id``, ``generation`` and\n``epoch``, and the ``restored_from`` id and ``restored_generation``. 404\nwhen the history has no accepted, retired or lost generation of that id,\nor its directory is not in the store root; 409 when the directory does\nnot verify, or this build cannot read its graph model, relate version or\nstore format; 423 while a job holds the lease; 503 when the app serves\nno graph.",
+        "operationId": "restore_graph_api_graph_restore_post",
         "requestBody": {
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/GroupUpdate"
+                "$ref": "#/components/schemas/RestoreRequest"
               }
             }
           },
@@ -7898,7 +9509,9 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/DataResponse_Group_"
+                  "additionalProperties": true,
+                  "title": "Response Restore Graph Api Graph Restore Post",
+                  "type": "object"
                 }
               }
             },
@@ -7915,7 +9528,31 @@
             "description": "Validation Error"
           }
         },
-        "summary": "Update Group",
+        "summary": "Restore Graph",
+        "tags": [
+          "graph"
+        ]
+      }
+    },
+    "/api/me": {
+      "get": {
+        "description": "The verified caller: Hopsworks username, ontology role and its permissions.",
+        "operationId": "me_api_me_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Me Api Me Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Me",
         "tags": [
           "users"
         ]
@@ -7971,7 +9608,7 @@
     },
     "/api/model/import": {
       "post": {
-        "description": "Import a native Auto Ontology or Apache Ossie model YAML file or raw YAML body.",
+        "description": "Import a native Auto Ontology or Apache Ossie model YAML file or raw YAML body.\n\nThe import is all or nothing, and a document too large to import within\na request is handed to the import job instead, which imports and embeds\nit: 202, with ``job``, ``file``, ``objects`` and ``format`` in the\nsummary; 409 when an import job is already queued or running. With\n``embed`` the response waits for the vectors of what was imported and\nreports them under ``embeddings``; without, they are built after the\nresponse and ``embeddings`` says they are pending.",
         "operationId": "import_model_api_model_import_post",
         "parameters": [
           {
@@ -8014,6 +9651,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ModelImportResponse"
+                }
+              }
+            },
+            "description": "The document is too large to import within a request: the import job imports it, and the summary names the job's file"
           },
           "422": {
             "content": {
@@ -8098,7 +9745,7 @@
     },
     "/api/owners": {
       "get": {
-        "description": "Return every account and every group that can be shown as an owner.\n\nEach row carries the permissions of its role, which is what a picker uses\nto offer only the people who may own that kind of object. A group's\n``member_ids`` names the caller when they belong to it, and nobody else.\nThe edit button only needs that. The full roster stays on the admin group\nlist.",
+        "description": "Every project member, with the permissions of their ontology role.\n\nA picker uses the permissions to offer only the members who may own that\nkind of object. Groups do not exist on Hopsworks, so every row is a user.",
         "operationId": "list_owners_api_owners_get",
         "responses": {
           "200": {
@@ -8343,7 +9990,7 @@
     },
     "/api/question-entity-coverage": {
       "post": {
-        "description": "Return ranked semantic candidates and a 0\u20131 entity coverage grade.\n\nExtracts entities from the question, retrieves semantic candidates, filters\nby vector distance, enriches from the catalog, and grades how many entities have\nat least one covering ColumnAttribute candidate.\n\nReturns 422 when the flow cannot produce a result for the question.",
+        "description": "Return ranked semantic candidates and a 0\u20131 entity coverage grade.\n\nExtracts entities from the question, retrieves semantic candidates, filters\nby vector distance, enriches from the catalog, and grades how many entities have\nat least one covering ColumnAttribute candidate.\n\nReturns 422 when the flow cannot produce a result for the question, and\n429 when the app is already serving its cap of agent runs.",
         "operationId": "entity_coverage_api_question_entity_coverage_post",
         "requestBody": {
           "content": {
@@ -8752,7 +10399,7 @@
     },
     "/api/semantic-compilation/reset": {
       "post": {
-        "description": "Ask the ingestion service to rebuild the semantic layer.\n\nThe service deletes the semantic nodes and embeddings and compiles them\nagain, so the layer is rebuilt without waiting for the next scheduled run.\nWith ``database_name`` only that database's layer is deleted; without it,\nevery database's.",
+        "description": "Start the reset job for the semantic layer.\n\nThe job deletes the semantic rows and vectors and compiles them again, so\nthe layer is rebuilt without waiting for the next scheduled run. With\n``database_name`` only that database's layer is deleted; without it, every\ndatabase's. 409 when a reset run is already queued or running, which\nwould not start this one, and 502 when the job cannot be started.",
         "operationId": "reset_api_semantic_compilation_reset_post",
         "parameters": [
           {
@@ -8804,7 +10451,7 @@
     },
     "/api/semantic-compilation/status": {
       "get": {
-        "description": "Report whether the semantic layer has been calculated (any Term exists),\nwhether the ingestion service is compiling it right now, when the last\npass completed successfully, and when it last failed.\n\n``running`` needs the live ingestion process, so it goes through the HTTP\nproxy and degrades to ``False`` if that's unreachable. ``last_success_at``\nand ``last_failure_at`` are read straight from the ``semantic_compilation_history``\ntable instead \u2014 a temporarily unreachable ingestion service has no bearing\non Postgres, so history stays visible even while it's down (see\n``auto_ontology/server/ingestion/proxy.py``).",
+        "description": "Report whether the semantic layer has been calculated (any Term exists),\nwhether a compile or reset job is queued or running, where the latest pass\nis, when the last pass completed successfully, and when it last failed.\n\n``running`` reads the compile and reset jobs' executions and degrades to\n``False`` when Hopsworks cannot be asked; ``run`` and the timestamps come from the\n``semantic_compilation_history`` table. ``run`` is the most recently\nstarted pass, ``null`` before the first: its stage, the tables done of\n``tables_total`` while a database compiles, and its ``outcome`` and\n``finished_at`` once it ends. While ``running``, ``run`` can still be a\nfinished pass: the previous one, until a starting job records its own,\nor the job's own once it has recorded its outcome and resolves entities.",
         "operationId": "semantic_status_api_semantic_compilation_status_get",
         "responses": {
           "200": {
@@ -8826,7 +10473,7 @@
     },
     "/api/semantic-compilation/trigger": {
       "post": {
-        "description": "Ask the ingestion service to run (and schedule) semantic compilation.",
+        "description": "Start a compile run now, unless one is already queued or running.",
         "operationId": "trigger_api_semantic_compilation_trigger_post",
         "responses": {
           "202": {
@@ -8843,6 +10490,111 @@
         "summary": "Trigger",
         "tags": [
           "semantic-compilation"
+        ]
+      }
+    },
+    "/api/sources": {
+      "get": {
+        "description": "Every source, with the catalog database name its tables are filed under.",
+        "operationId": "list_sources_api_sources_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  "title": "Response List Sources Api Sources Get",
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "List Sources",
+        "tags": [
+          "sources"
+        ]
+      },
+      "post": {
+        "description": "Add a data source, or change its filters, and start ingesting it.\n\nReturns 422 when the data source is unsupported, uses per-user credentials,\nor reads a database another source already reads, and 502 when it cannot\nbe reached.",
+        "operationId": "add_source_api_sources_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SourceBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Add Source Api Sources Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Add Source",
+        "tags": [
+          "sources"
+        ]
+      }
+    },
+    "/api/sources/{name}": {
+      "delete": {
+        "description": "Stop reading a data source and delete what was ingested from it.",
+        "operationId": "remove_source_api_sources__name__delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "title": "Name",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Remove Source",
+        "tags": [
+          "sources"
         ]
       }
     },
@@ -9138,7 +10890,7 @@
     },
     "/api/sql-attributes/{attr_id}/description-suggestion": {
       "get": {
-        "description": "LLM-generated (or cached) description suggestion for a SqlAttribute.\n\nReturns 404 when no SqlAttribute with that id exists. ``data`` is\n``null`` when a suggestion could not be produced (e.g. the LLM call\nfailed) \u2014 that is not treated as an error. Returns 403 when the caller\nmay not edit this attribute. A suggestion is cached on the attribute,\nso the same edit check as a save applies.",
+        "description": "LLM-generated (or cached) description suggestion for a SqlAttribute.\n\nReturns 404 when no SqlAttribute with that id exists. ``data`` is\n``null`` when a suggestion could not be produced (e.g. the LLM call\nfailed) \u2014 that is not treated as an error. Returns 403 when the caller\nmay not edit this attribute. A suggestion is cached for the attribute,\nso the same edit check as a save applies.",
         "operationId": "get_sql_attribute_description_suggestion_api_sql_attributes__attr_id__description_suggestion_get",
         "parameters": [
           {
@@ -10007,6 +11759,410 @@
         ]
       }
     },
+    "/api/terms/{term_id}/entities": {
+      "get": {
+        "description": "One page of a Term's entities, ordered by name, each with its\nspellings: where each is stored, how it was matched, and who decided it\nand when. ``total`` counts the Term's entities.\n\nA spelling the caller may not read is left out and counted in\n``withheld``: one from a column tagged ``PII`` now or no longer linked\nto the Term, and every spelling for a reader. ``name`` is then null too.\n404 when no Term has the id; 503 when the alias feature groups cannot be\nopened or read.",
+        "operationId": "list_entities_api_terms__term_id__entities_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "term_id",
+            "required": true,
+            "schema": {
+              "title": "Term Id",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Rows to skip before the page starts.",
+            "in": "query",
+            "name": "skip",
+            "required": false,
+            "schema": {
+              "default": 0,
+              "description": "Rows to skip before the page starts.",
+              "minimum": 0,
+              "title": "Skip",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Page size.",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 25,
+              "description": "Page size.",
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PagedListResponse_ResolvedEntity_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List Entities",
+        "tags": [
+          "entities"
+        ]
+      }
+    },
+    "/api/terms/{term_id}/entities/merge": {
+      "post": {
+        "description": "Join entities of a Term into one, as the caller's decision.\n\nEvery spelling of them is pinned to ``into``: no later resolution run\nmoves it. Returns the joined entity as the caller may see it. 404 when no\nTerm or entity has an id; 409 when a spelling of them was decided again\nwhile the merge ran; 422 when nothing is left to join; 423 while a\npipeline job, the resolve job among them, holds the ontology; 503 when\nthe alias feature groups cannot be opened or read. A merge stopped by\n409 or 423 may have pinned some of the spellings already.",
+        "operationId": "merge_entities_api_terms__term_id__entities_merge_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "term_id",
+            "required": true,
+            "schema": {
+              "title": "Term Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EntityMerge"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DataResponse_ResolvedEntity_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Merge Entities",
+        "tags": [
+          "entities"
+        ]
+      }
+    },
+    "/api/terms/{term_id}/entities/{entity_id}/split": {
+      "post": {
+        "description": "Move one spelling out of an entity of a Term, as the caller's decision:\ninto entity ``into``, or into a new entity of its own.\n\nThe spelling is pinned there: no later resolution run moves it back.\nReturns the entity it moved into as the caller may see it. 404 when no\nTerm or entity has an id, or the entity has no such spelling the caller\nmay read; 409 when the spelling, or the entity it joins, was decided\nagain while the split ran; 423 while a pipeline job, the resolve job\namong them, holds the ontology; 503 when the alias feature groups cannot\nbe opened or read.",
+        "operationId": "split_spelling_api_terms__term_id__entities__entity_id__split_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "term_id",
+            "required": true,
+            "schema": {
+              "title": "Term Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "entity_id",
+            "required": true,
+            "schema": {
+              "title": "Entity Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SpellingSplit"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DataResponse_ResolvedEntity_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Split Spelling",
+        "tags": [
+          "entities"
+        ]
+      }
+    },
+    "/api/terms/{term_id}/entity-columns": {
+      "get": {
+        "description": "The columns whose values name entities of a Term, ordered by database,\nschema, table and column.\n\nEntity resolution resolves the values of certified columns only. A\ncolumn tagged ``PII`` (``pii``) is resolved only while entity resolution\nof personal data is switched on. 404 when no Term has the id, 422 for an\nunknown state.",
+        "operationId": "list_entity_columns_api_terms__term_id__entity_columns_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "term_id",
+            "required": true,
+            "schema": {
+              "title": "Term Id",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Only these states (proposed, certified, rejected), repeated or comma-separated. Omit for all.",
+            "in": "query",
+            "name": "state",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Only these states (proposed, certified, rejected), repeated or comma-separated. Omit for all.",
+              "title": "State"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ListResponse_EntityColumn_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List Entity Columns",
+        "tags": [
+          "entities"
+        ]
+      },
+      "post": {
+        "description": "Propose, as the caller, that a column names entities of a Term.\n\nThe proposal waits to be certified. 404 when no Term or column has the\nid; 409 when the link was already certified or rejected, or the column\nis certified for another Term.",
+        "operationId": "propose_entity_column_api_terms__term_id__entity_columns_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "term_id",
+            "required": true,
+            "schema": {
+              "title": "Term Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ColumnProposal"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DataResponse_EntityColumn_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Propose Entity Column",
+        "tags": [
+          "entities"
+        ]
+      }
+    },
+    "/api/terms/{term_id}/entity-columns/{column_id}/certify": {
+      "post": {
+        "description": "Certify, as the caller, that a column names entities of a Term.\n\nOnce the certification is stored the resolve job is started, unless a\nrun is already queued or running, and resolves its values; a link nobody\nproposed is created certified. 404 when no Term or column has the id;\n409 when the column is certified for another Term.",
+        "operationId": "certify_entity_column_api_terms__term_id__entity_columns__column_id__certify_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "term_id",
+            "required": true,
+            "schema": {
+              "title": "Term Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "column_id",
+            "required": true,
+            "schema": {
+              "title": "Column Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DataResponse_EntityColumn_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Certify Entity Column",
+        "tags": [
+          "entities"
+        ]
+      }
+    },
+    "/api/terms/{term_id}/entity-columns/{column_id}/reject": {
+      "post": {
+        "description": "Reject, as the caller, that a column names entities of a Term.\n\nThe link is kept rejected, so compilation never proposes it again. The\naliases its values already have stay until the next resolution run\nremoves them. 404 when no Term or column has the id.",
+        "operationId": "reject_entity_column_api_terms__term_id__entity_columns__column_id__reject_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "term_id",
+            "required": true,
+            "schema": {
+              "title": "Term Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "column_id",
+            "required": true,
+            "schema": {
+              "title": "Column Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DataResponse_EntityColumn_"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Reject Entity Column",
+        "tags": [
+          "entities"
+        ]
+      }
+    },
     "/api/terms/{term_id}/sql-attributes": {
       "get": {
         "description": "Return SqlAttribute nodes for a single Term.\n\nAttributes come back ordered by name, and *skip*/*limit* select one page\nof that order. ``count`` is the length of ``data`` (this page), ``total``\nthe number of attributes the term has in full.",
@@ -10080,301 +12236,6 @@
         "summary": "List Term Sql Attributes By Id",
         "tags": [
           "terms"
-        ]
-      }
-    },
-    "/api/zones": {
-      "get": {
-        "description": "Return every zone to the requesting user.",
-        "operationId": "list_zones_api_zones_get",
-        "parameters": [
-          {
-            "description": "Requesting user id",
-            "in": "query",
-            "name": "uid",
-            "required": true,
-            "schema": {
-              "description": "Requesting user id",
-              "title": "Uid",
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ListResponse_Zone_"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "List Zones",
-        "tags": [
-          "zones"
-        ]
-      },
-      "post": {
-        "description": "Create a zone and attach catalog items.  Requires admin role.",
-        "operationId": "create_zone_api_zones_post",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/ZoneCreate"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "201": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/DataResponse_Zone_"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "Create Zone",
-        "tags": [
-          "zones"
-        ]
-      }
-    },
-    "/api/zones/{zone_id}": {
-      "delete": {
-        "description": "Delete one zone by id.",
-        "operationId": "delete_zone_api_zones__zone_id__delete",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "zone_id",
-            "required": true,
-            "schema": {
-              "title": "Zone Id",
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/DataResponse_IdRef_"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "Delete Zone",
-        "tags": [
-          "zones"
-        ]
-      },
-      "get": {
-        "description": "Return one zone with its catalog data items.",
-        "operationId": "get_zone_api_zones__zone_id__get",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "zone_id",
-            "required": true,
-            "schema": {
-              "title": "Zone Id",
-              "type": "string"
-            }
-          },
-          {
-            "description": "Requesting user id",
-            "in": "query",
-            "name": "uid",
-            "required": true,
-            "schema": {
-              "description": "Requesting user id",
-              "title": "Uid",
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/DataResponse_Zone_"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "Get Zone",
-        "tags": [
-          "zones"
-        ]
-      },
-      "patch": {
-        "description": "Update zone fields and optionally replace catalog data items.",
-        "operationId": "update_zone_api_zones__zone_id__patch",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "zone_id",
-            "required": true,
-            "schema": {
-              "title": "Zone Id",
-              "type": "string"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/ZoneUpdate"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/DataResponse_Zone_"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "Update Zone",
-        "tags": [
-          "zones"
-        ]
-      }
-    },
-    "/api/zones/{zone_id}/status": {
-      "patch": {
-        "description": "Enable or disable a zone.  Requires admin role.\n\nDisabling clears the zone's ``enabled`` flag\n(re-enabling reverses it), which immediately revokes the catalog access\nthe zone granted without deleting it.",
-        "operationId": "set_zone_status_api_zones__zone_id__status_patch",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "zone_id",
-            "required": true,
-            "schema": {
-              "title": "Zone Id",
-              "type": "string"
-            }
-          },
-          {
-            "description": "Admin user id performing the request",
-            "in": "query",
-            "name": "admin_uid",
-            "required": true,
-            "schema": {
-              "description": "Admin user id performing the request",
-              "title": "Admin Uid",
-              "type": "string"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/ZoneStatusUpdate"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/DataResponse_Zone_"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "Set Zone Status",
-        "tags": [
-          "zones"
         ]
       }
     }

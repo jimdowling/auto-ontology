@@ -35,6 +35,10 @@ SKILLS = REPO / "skills"
 OPENAPI = REPO / "docs" / "openapi" / "auto-ontology-api.json"
 MCP_SOURCES = REPO / "mcp" / "auto_ontology_mcp"
 
+# Upstream's MCP package, deployment guide and Next.js app are not in this
+# fork. The skills are upstream's and signed, so they still name those files.
+_REMOVED_UPSTREAM = ("mcp/", "DEPLOYMENT.md", "frontend/auth/")
+
 # Generated or signed files describe an evaluation run, not the product.
 _SKIPPED_NAMES = {"BENCHMARK.md", "skill-card.md", "skill.oms.sig"}
 _METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE")
@@ -204,7 +208,7 @@ def check_file(path: Path) -> list[Finding]:
             exists = (REPO / candidate).exists() or (path.parent / candidate).exists()
             if not exists and "/" not in candidate:
                 exists = any(REPO.rglob(candidate))
-            if not exists:
+            if not exists and not candidate.startswith(_REMOVED_UPSTREAM):
                 add(number, "path", candidate, "does not exist")
 
         for link in _LINK.findall(line):

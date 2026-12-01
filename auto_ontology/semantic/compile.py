@@ -9,19 +9,23 @@ from __future__ import annotations
 import logging
 import os
 import time
+from collections.abc import Callable
 
 from auto_ontology.dal.terms import fetch_fallback_term_names_for_database
 from auto_ontology.semantic.attribute_descriptions import describe_column_attributes
 from auto_ontology.semantic.bridge_tables import build_bridge_tables_sql_attributes
 from auto_ontology.semantic.cancellation import is_cancelled
 from auto_ontology.semantic.domain import DomainSummary, load_domain_summary
-from auto_ontology.semantic.embed import build_semantic_embedder
 from auto_ontology.semantic.semantic_fk import resolve_semantic_fks
 from auto_ontology.semantic.term_families import resolve_term_families
 from auto_ontology.semantic.unmatched_fks import attach_unmatched_fk_columns
 
-from auto_ontology.semantic.pipeline import compile_semantic_layer
+from auto_ontology.semantic.pipeline import (
+    TableCompilationError,
+    compile_semantic_layer,
+)
 from auto_ontology.utils.llm_invoke import limit_inflight
+from auto_ontology.vectors import bound as bound_vectors
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +37,24 @@ logger = logging.getLogger(__name__)
 # limit their own concurrency.
 SEMANTIC_LLM_MAX_INFLIGHT = int(os.environ.get("SEMANTIC_LLM_MAX_INFLIGHT", "6"))
 _FALLBACK_TERM_LOG_LIMIT = 20
+
+
+class VectorsBehindError(RuntimeError):
+    """The database's vectors could not be brought up to date before key
+    inference, which searches them (plan D17): the database fails."""
+
+
+def _bring_vectors_up_to_date(database_name: str) -> None:
+    found = bound_vectors.refresh_database(database_name)
+    if found is None:
+        logger.info("No vectors bound: key inference searches none")
+        return
+    logger.info("Vectors of %s: %s", database_name, found)
+    if found.failed:
+        raise VectorsBehindError(
+            f"{found.failed} object(s) of {database_name} did not embed, so key "
+            "inference would search stale vectors"
+        )
 
 
 def _report_fallback_terms(database_name: str) -> None:
@@ -58,25 +80,34 @@ def run_semantic_compilation(
     database_name: str,
     *,
     domain_summary: DomainSummary | None = None,
+    on_progress: Callable[[int, int], None] | None = None,
 ) -> int:
-    """Compile semantic taxonomy, embed all nodes into the VDB, then resolve FK edges.
+    """Compile semantic taxonomy, bring the database's vectors up to date, then
+    resolve FK edges.
 
-    Returns the number of tables processed.
+    Returns the number of tables processed. Raises
+    :class:`~auto_ontology.semantic.pipeline.TableCompilationError` when any
+    table failed, after the later stages have run over the tables that did
+    compile, and :class:`VectorsBehindError` when the vectors could not be
+    brought up to date before key inference, which then does not run. ``on_progress`` follows the table-by-table pass, as
+    :func:`~auto_ontology.semantic.pipeline.compile_semantic_layer` calls it.
     """
     with limit_inflight(SEMANTIC_LLM_MAX_INFLIGHT):
-        return _run_semantic_compilation(database_name, domain_summary=domain_summary)
+        return _run_semantic_compilation(
+            database_name, domain_summary=domain_summary, on_progress=on_progress
+        )
 
 
 def _run_semantic_compilation(
     database_name: str,
     *,
     domain_summary: DomainSummary | None = None,
+    on_progress: Callable[[int, int], None] | None = None,
 ) -> int:
     """Body of :func:`run_semantic_compilation`, run under the concurrency bound."""
     summary = domain_summary or load_domain_summary(database_name)
 
     started = time.monotonic()
-    embedder = build_semantic_embedder(database_name, reset=False)
 
     logger.info("=" * 60)
     logger.info(
@@ -85,11 +116,20 @@ def _run_semantic_compilation(
     )
     logger.info("=" * 60)
 
-    count = compile_semantic_layer(
-        database_name,
-        domain_summary=summary,
-        embedder=embedder,
-    )
+    # A failed table must fail the pass, but the stages below still run: they
+    # build on the tables that did compile. The error is re-raised once those
+    # stages are done (or skipped by a cancellation). A failed table is retried
+    # on the next pass only if it has no Term; see TableCompilationError.
+    table_failure: TableCompilationError | None = None
+    try:
+        count = compile_semantic_layer(
+            database_name,
+            domain_summary=summary,
+            on_progress=on_progress,
+        )
+    except TableCompilationError as exc:
+        table_failure = exc
+        count = exc.compiled
 
     logger.info("=" * 60)
     logger.info("Semantic compilation finished — %d table visits", count)
@@ -111,14 +151,18 @@ def _run_semantic_compilation(
             count,
             time.monotonic() - started,
         )
+        if table_failure is not None:
+            raise table_failure
         return count
 
     try:
         logger.info("=" * 60)
         logger.info("Resolving term families…")
         logger.info("=" * 60)
-        family_count = resolve_term_families(database_name, embedder)
+        family_count = resolve_term_families(database_name)
         logger.info("Term families found: %d", family_count)
+
+        _bring_vectors_up_to_date(database_name)
 
         logger.info("=" * 60)
         logger.info("Resolving semantic FK edges…")
@@ -130,7 +174,7 @@ def _run_semantic_compilation(
         logger.info("Attaching unmatched FK columns…")
         logger.info("=" * 60)
         unmatched_count = attach_unmatched_fk_columns(
-            database_name, embedder, domain_summary=summary
+            database_name, domain_summary=summary
         )
         logger.info("Unmatched FK columns attached: %d", unmatched_count)
 
@@ -164,14 +208,22 @@ def _run_semantic_compilation(
     # completed compilation logged was the bridge-table count, which is a stage
     # result and not a verdict — there was no way to tell a finished run from one
     # that died after the bridge-table stage. Every stage above propagates its
-    # exceptions, so reaching this means every stage completed.
+    # exceptions, so reaching this means every stage completed -- but only a
+    # pass with no failed table is a success.
+    verdict = (
+        "successfully"
+        if table_failure is None
+        else f"with {len(table_failure.failed_tables)} failed table(s)"
+    )
     logger.info("=" * 60)
-    logger.info(
-        "Semantic calculation finished successfully (database=%r) — "
+    logger.log(
+        logging.INFO if table_failure is None else logging.ERROR,
+        "Semantic calculation finished %s (database=%r) — "
         "%d table(s), %d term family(ies), %d semantic FK edge(s), "
         "%d unmatched FK column(s) attached, "
         "%d SqlAttribute(s), %d bridge table(s), "
         "%d ColumnAttribute(s) described in %.1fs",
+        verdict,
         database_name,
         count,
         family_count,
@@ -184,4 +236,6 @@ def _run_semantic_compilation(
     )
     logger.info("=" * 60)
 
+    if table_failure is not None:
+        raise table_failure
     return count

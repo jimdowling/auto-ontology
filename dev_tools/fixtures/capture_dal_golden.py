@@ -17,10 +17,11 @@ stable token derived from what the node *is* — ``<table:pagila.public.film>``,
 Postgres implementation is free to generate different uuids as long as the
 graph shape matches.
 
-Usage::
-
-    uv run --no-sync python -m dev_tools.fixtures.seed_graph_fixture --reset
-    uv run --no-sync python -m dev_tools.fixtures.capture_dal_golden
+The recording in ``auto_ontology/dal/tests/golden/dal_reads.json`` is the
+specification the relate store replays (``test_golden.py``). It has no
+recorder since the ontology left RonDB: a deliberate change of what a read
+answers edits the recording in the change's own commit, beside the named case
+that pins it.
 """
 
 from __future__ import annotations
@@ -511,12 +512,6 @@ def capture_arg_reads(cap: Capture, ids: dict[str, Any]) -> None:
         "datasources.fetch_node_properties_by_id",
         lambda: datasources.fetch_node_properties_by_id(film, "Table"),
     )
-    run(
-        "datasources.fetch_tables_and_columns_by_node_ids",
-        lambda: datasources.fetch_tables_and_columns_by_node_ids(
-            [film, ids["col_film_title"]]
-        ),
-    )
     # Unknown ids must stay empty rather than raise -- the store returned [] where
     # a careless SQL port might return None or blow up.
     run(
@@ -554,20 +549,10 @@ def capture_arg_reads(cap: Capture, ids: dict[str, Any]) -> None:
         lambda: terms.fetch_terms_and_attributes_for_table(film),
     )
     run("terms.fetch_table_schema_map", lambda: terms.fetch_table_schema_map("pagila"))
-    run(
-        "terms.fetch_term_and_column_attributes_for_embedding",
-        lambda: terms.fetch_term_and_column_attributes_for_embedding(term_film),
-    )
     run("terms.fetch_term_synonyms", lambda: terms.fetch_term_synonyms([attr]))
     run(
         "terms.find_column_attribute_by_column_id",
         lambda: terms.find_column_attribute_by_column_id(ids["col_film_film_id"]),
-    )
-    run(
-        "terms.fetch_column_attribute_embedding_contexts_by_column_id",
-        lambda: terms.fetch_column_attribute_embedding_contexts_by_column_id(
-            ids["col_film_film_id"]
-        ),
     )
     run(
         "terms.get_full_term_by_id__unknown",
@@ -628,10 +613,6 @@ def capture_arg_reads(cap: Capture, ids: dict[str, Any]) -> None:
     run(
         "sql_attributes.count_sql_attributes_by_term_id",
         lambda: sql_attributes.count_sql_attributes_by_term_id(term_film),
-    )
-    run(
-        "sql_attributes.fetch_sql_attribute_docs",
-        lambda: sql_attributes.fetch_sql_attribute_docs(sqlattr),
     )
     run(
         "sql_attributes.fetch_sql_attributes_with_sql",
@@ -712,7 +693,8 @@ def capture_arg_reads(cap: Capture, ids: dict[str, Any]) -> None:
 
 
 def capture_all() -> Capture:
-    """Run every capture against the live graph. Used by the replay test too."""
+    """Run every capture against the bound graph, which the caller binds
+    (:func:`dev_tools.fixtures.binding.bound`)."""
     import importlib
 
     id_map = build_id_map()
@@ -744,34 +726,3 @@ def load_golden() -> dict[str, Any]:
     if not path.is_file():
         return {"results": {}, "errors": {}}
     return json.loads(path.read_text())
-
-
-def main() -> None:
-    logging.basicConfig(
-        level=logging.INFO, format="%(levelname)s %(name)s: %(message)s"
-    )
-
-    logger.info("capturing...")
-    cap = capture_all()
-
-    GOLDEN_DIR.mkdir(parents=True, exist_ok=True)
-    out = GOLDEN_DIR / "dal_reads.json"
-    out.write_text(
-        json.dumps(
-            {"results": cap.results, "errors": cap.errors},
-            indent=2,
-            sort_keys=True,
-            default=str,
-        )
-        + "\n"
-    )
-
-    logger.info("wrote %s", out)
-    logger.info("  captured: %d", len(cap.results))
-    logger.info("  raised:   %d", len(cap.errors))
-    for name, err in sorted(cap.errors.items()):
-        logger.info("    %s -> %s", name, err)
-
-
-if __name__ == "__main__":
-    main()

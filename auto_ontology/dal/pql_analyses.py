@@ -2,37 +2,35 @@
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""``PqlAnalysis`` reads and writes — the predictive twin of CustomAnalysis.
+"""``PqlAnalysis`` reads and writes on the relate store: the predictive twin
+of CustomAnalysis.
 
-A PqlAnalysis is a verified natural-language question paired with a KumoRFM PQL
-query. Unlike a CustomAnalysis it does not parse into a statement/table
-subgraph — PQL resolves its tables against the prediction graph at predict time
-— so the PQL text is a plain column with no link table behind it.
+A PqlAnalysis is a verified natural-language question paired with a KumoRFM
+PQL query. PQL resolves its tables against the prediction graph at predict
+time, so the PQL text is a property and the node has no relationship. These
+are kept out of text-to-SQL retrieval; they are embedded and retrieved only as
+few-shot examples for PQL generation.
 
-These are kept out of SQL text-to-SQL retrieval entirely; they are embedded and
-retrieved only as few-shot examples for PQL generation.
+:func:`fetch_pql_analyses_by_ids` answers empty when the store fails, as on
+RonDB, and raises :class:`~auto_ontology.store.context.GraphContextError`
+when no graph is bound: a programming error.
 """
 
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
-from sqlalchemy import delete, func, select
-from sqlalchemy.dialects.postgresql import insert
-
-from auto_ontology.dal import schema as s
-from auto_ontology.dal.session import store
-from auto_ontology.dal.sql_fragments import name_contains
 from auto_ontology.semantic.constants import LABEL_PQL_ANALYSIS
-
-if TYPE_CHECKING:
-    from auto_ontology.utils.embedding import EmbedParams
-    from auto_ontology.vdb.postgres import PostgresVDB
+from auto_ontology.store import cypher, graph_schema
+from auto_ontology.store.context import GraphContextError
 
 logger = logging.getLogger(__name__)
 
 _LABEL = LABEL_PQL_ANALYSIS
+_MODEL = graph_schema.node(graph_schema.PQL_ANALYSIS)
+
+_FIELDS = "p.id AS id, p.name AS name, p.description AS description, p.pql AS pql"
 
 
 class PqlAnalysisNameConflict(Exception):
@@ -48,16 +46,15 @@ class PqlAnalysisPqlConflict(Exception):
 # ---------------------------------------------------------------------------
 
 
-def _matching(search: str | None) -> list:
-    """The WHERE for *search*, or nothing at all when there is none.
-
-    One function so :func:`list_pql_analyses` and :func:`count_pql_analyses`
-    cannot come to disagree about what matches — a page and a total taken from
-    different filters would leave the list asking for rows that are not there.
-    """
+def _matching(search: str | None) -> tuple[str, dict[str, Any]]:
+    """The ``WHERE`` on ``p`` for *search*, a name containing it in any case,
+    or nothing when there is none: one function, so the list and its count
+    cannot disagree."""
     if not search or not search.strip():
-        return []
-    return [name_contains(s.pql_analysis.c.name, search)]
+        return "", {}
+    return "WHERE toLower(p.name) CONTAINS toLower($search)\n", {
+        "search": search.strip()
+    }
 
 
 def list_pql_analyses(
@@ -66,54 +63,40 @@ def list_pql_analyses(
     skip: int = 0,
     limit: int | None = None,
 ) -> list[dict[str, Any]]:
-    """PqlAnalyses as ``{id, name, description, pql}``, paged.
-
-    *search*, when given, keeps the analyses whose name contains it,
-    case-insensitively.
-
-    Ordered by name case-insensitively then by id — the id breaks ties between
-    same-named analyses, without which a page boundary could repeat one and
-    skip another. *skip* and *limit* select a window of that order, and *limit*
-    omitted returns every matching analysis. Pair with
-    :func:`count_pql_analyses` for the total.
-    """
-    statement = (
-        select(
-            s.pql_analysis.c.id,
-            s.pql_analysis.c.name,
-            s.pql_analysis.c.description,
-            s.pql_analysis.c.pql,
-        )
-        .where(*_matching(search))
-        .order_by(func.lower(s.pql_analysis.c.name), s.pql_analysis.c.id)
-        .offset(skip or None)
+    """PqlAnalyses as ``{id, name, description, pql}``, by name in lower case
+    then id; *search* keeps the names containing it in any case, *skip* and
+    *limit* select a window of that order. Pair with
+    :func:`count_pql_analyses` for the total."""
+    where, parameters = _matching(search)
+    order, paging = cypher.page(["toLower(p.name)"], "p.id", skip=skip, limit=limit)
+    return cypher.read(
+        f"MATCH (p:PqlAnalysis)\n{where}RETURN {_FIELDS}\n{order}",
+        **parameters,
+        **paging,
     )
-    if limit is not None:
-        statement = statement.limit(limit)
-
-    return [dict(r) for r in store().query_read(statement)]
 
 
 def count_pql_analyses(*, search: str | None = None) -> int:
     """The unpaged size of :func:`list_pql_analyses`, from the same filter."""
-    rows = store().query_read(
-        select(func.count(s.pql_analysis.c.id).label("total")).where(*_matching(search))
+    where, parameters = _matching(search)
+    rows = cypher.read(
+        f"MATCH (p:PqlAnalysis)\n{where}RETURN count(p) AS total", **parameters
     )
     return int(rows[0]["total"]) if rows else 0
 
 
-def _find_conflict(column, value: str, exclude_id: str | None):
-    """Another analysis already using *value* in *column*, or ``None``.
-
-    *exclude_id* is the analysis being edited — without it, saving one unchanged
-    reports a conflict with itself.
-    """
-    statement = select(s.pql_analysis.c.id, s.pql_analysis.c.name).where(
-        column == value
+def _find_conflict(
+    prop: str, value: str, exclude_id: str | None
+) -> dict[str, str] | None:
+    """Another analysis whose *prop* is exactly *value*, the lowest id of
+    several, or ``None``. *exclude_id* is the analysis being edited."""
+    rows = cypher.read(
+        f"MATCH (p:PqlAnalysis {{{prop}: $value}})\n"
+        "WHERE $exclude_id IS NULL OR p.id <> $exclude_id\n"
+        "RETURN p.id AS id, p.name AS name ORDER BY id LIMIT 1",
+        value=value,
+        exclude_id=exclude_id,
     )
-    if exclude_id is not None:
-        statement = statement.where(s.pql_analysis.c.id != exclude_id)
-    rows = store().query_read(statement.order_by(s.pql_analysis.c.id).limit(1))
     return {"id": rows[0]["id"], "name": rows[0]["name"]} if rows else None
 
 
@@ -121,44 +104,42 @@ def find_pql_analysis_by_name(
     name: str,
     exclude_id: str | None,
 ) -> dict[str, str] | None:
-    return _find_conflict(s.pql_analysis.c.name, name, exclude_id)
+    return _find_conflict("name", name, exclude_id)
 
 
 def find_pql_analysis_by_pql(
     pql: str,
     exclude_id: str | None,
 ) -> dict[str, str] | None:
-    return _find_conflict(s.pql_analysis.c.pql, pql, exclude_id)
+    return _find_conflict("pql", pql, exclude_id)
 
 
 def get_pql_analysis_by_id(analysis_id: str) -> str | None:
-    """The analysis id if it exists, else ``None`` — an existence check."""
-    rows = store().query_read(
-        select(s.pql_analysis.c.id).where(s.pql_analysis.c.id == analysis_id).limit(1)
+    """The analysis id if it exists, else ``None``."""
+    rows = cypher.read(
+        "MATCH (p:PqlAnalysis {id: $id}) RETURN p.id AS id", id=analysis_id
     )
     return rows[0]["id"] if rows else None
 
 
 def fetch_pql_analyses_by_ids(analysis_ids: list[str]) -> dict[str, dict[str, str]]:
-    """``{id: {id, name, description, pql}}``.
+    """``{id: {id, name, description, pql}}``, values stripped and a missing
+    one ``""``: they go into a prompt.
 
-    Values are stripped, and a missing one becomes ``""`` — these go straight
-    into a prompt, where ``None`` would render as the word "None".
-
-    Returns ``{}`` on failure rather than raising: this decorates retrieval
-    results, and losing the examples beats losing the answer.
+    Returns ``{}`` on failure: this decorates retrieval results, and losing
+    the examples beats losing the answer.
     """
     if not analysis_ids:
         return {}
     try:
-        rows = store().query_read(
-            select(
-                s.pql_analysis.c.id,
-                s.pql_analysis.c.name,
-                s.pql_analysis.c.description,
-                s.pql_analysis.c.pql,
-            ).where(s.pql_analysis.c.id.in_(list(analysis_ids)))
+        rows = cypher.read_rows(
+            "UNWIND $rows AS analysis_id\n"
+            "MATCH (p:PqlAnalysis {id: analysis_id})\n"
+            f"RETURN {_FIELDS}",
+            list(dict.fromkeys(analysis_ids)),
         )
+    except GraphContextError:
+        raise
     except Exception:
         logger.warning("fetch_pql_analyses_by_ids: query failed", exc_info=True)
         return {}
@@ -170,7 +151,7 @@ def fetch_pql_analyses_by_ids(analysis_ids: list[str]) -> dict[str, dict[str, st
             "description": (row["description"] or "").strip(),
             "pql": (row["pql"] or "").strip(),
         }
-        for row in rows
+        for row in sorted(rows, key=lambda row: row["id"])
         if row["id"]
     }
 
@@ -186,108 +167,18 @@ def upsert_pql_analysis_node(
     description: str,
     pql: str,
 ) -> None:
-    """Create or overwrite an analysis by id.
-
-    The caller supplies the id — this is an upsert *by id*, not a merge by name,
-    so the service layer can decide identity before writing. Every field is
-    assigned rather than coalesced: it is a PUT, and the conflict checks above
-    have already run.
-    """
-    statement = insert(s.pql_analysis).values(
-        id=analysis_id, name=name, description=description, pql=pql
-    )
-    store().query_write(
-        statement.on_conflict_do_update(
-            index_elements=[s.pql_analysis.c.id],
-            set_={
-                "name": statement.excluded.name,
-                "description": statement.excluded.description,
-                "pql": statement.excluded.pql,
-            },
-        )
-    )
+    """Create the analysis *analysis_id*, or overwrite every field of the one
+    that has it: a PUT by id, after the conflict checks have run. A ``None``
+    field is cleared."""
+    values = {"name": name, "description": description, "pql": pql}
+    cypher.merge_node(_MODEL, {"id": analysis_id, **values}, values)
 
 
 def delete_pql_analysis_node(analysis_id: str) -> None:
-    """Delete the analysis. Nothing hangs off it, so nothing cascades."""
-    store().query_write(
-        delete(s.pql_analysis).where(s.pql_analysis.c.id == analysis_id)
-    )
+    """Delete the analysis. Nothing hangs off it."""
+    cypher.delete_nodes(graph_schema.PQL_ANALYSIS, [analysis_id])
 
 
 # ---------------------------------------------------------------------------
 # Embedding
 # ---------------------------------------------------------------------------
-
-
-def _pql_analysis_docs(analysis_id: str | None) -> list[dict[str, Any]]:
-    """Embedding-ready docs — **the question text only**.
-
-    The PQL body is deliberately not embedded. Retrieval here is
-    question-to-question similarity, so the PQL is payload, fetched by id once a
-    match is found. Embedding it would push the vector toward query syntax and
-    away from the question a user actually asks.
-    """
-    statement = select(
-        s.pql_analysis.c.id, s.pql_analysis.c.name, s.pql_analysis.c.description
-    )
-    if analysis_id is not None:
-        statement = statement.where(s.pql_analysis.c.id == analysis_id)
-
-    docs: list[dict[str, Any]] = []
-    for row in store().query_read(statement.order_by(s.pql_analysis.c.id)):
-        description = row["description"]
-        text = row["name"]
-        if description is not None and str(description).strip():
-            text += f": {description}"
-        docs.append({"text": text, "name": row["name"], "id": row["id"]})
-    return docs
-
-
-def embed_pql_analyses(
-    embed_params: "EmbedParams",
-    vdb: "PostgresVDB",
-    analysis_id: str | None = None,
-    database_name: str | None = None,
-) -> None:
-    """Embed PqlAnalysis docs and append them to *vdb*."""
-    from auto_ontology.utils.embedding import embed_rows_into_vdb
-
-    docs = _pql_analysis_docs(analysis_id)
-    if not docs:
-        logger.info(
-            "No PqlAnalysis rows found for analysis_id=%r; skipping VDB upsert.",
-            analysis_id,
-        )
-        return
-
-    rows = []
-    for item in docs:
-        node_id = item.get("id")
-        # An opaque provenance key. Nothing matches on it -- deletes go
-        # through `metadata["id"]` -- but changing it leaves rows already
-        # written carrying the old value.
-        path = (
-            f"auto_ontology:{node_id}"
-            if node_id is not None
-            else "auto_ontology:unknown"
-        )
-        tabular_fields = {
-            "id": node_id,
-            "label": _LABEL,
-            "name": item.get("name", ""),
-            "source_path": path,
-            "database_name": database_name,
-        }
-        rows.append(
-            {
-                "text": (item.get("text") or "").strip(),
-                "path": path,
-                "page_number": -1,
-                "metadata": {
-                    **tabular_fields,
-                    "content_metadata": dict(tabular_fields),
-                },
-            }
-        )
-    embed_rows_into_vdb(rows, embed_params, vdb, what="PqlAnalysis")

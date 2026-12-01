@@ -69,33 +69,28 @@ def _updated_row(**extra: object) -> dict[str, object]:
     }
 
 
-@patch.object(service, "build_semantic_embedder")
+@patch.object(service.bound_vectors, "refresh")
 @patch("auto_ontology.dal.attributes.update_column_attribute")
 def test_a_description_edit_does_not_re_embed_the_attribute(
     mock_update: MagicMock,
-    mock_embedder: MagicMock,
+    mock_refresh: MagicMock,
 ) -> None:
     mock_update.return_value = _updated_row()
 
     row = service.update_column_attribute("term-1", "attr-1", description="New text")
 
     assert row["sample_values"] == ["10"]
-    mock_embedder.assert_not_called()
+    mock_refresh.assert_not_called()
 
 
-@patch.object(service, "build_semantic_embedder")
+@patch.object(service.bound_vectors, "refresh")
 @patch("auto_ontology.dal.attributes.update_column_attribute")
-def test_a_rename_re_embeds_from_the_column_description(
+def test_a_rename_refreshes_the_attribute(
     mock_update: MagicMock,
-    mock_embedder: MagicMock,
+    mock_refresh: MagicMock,
 ) -> None:
     mock_update.return_value = _updated_row(name="Order Total")
-    embedder = mock_embedder.return_value
 
     service.update_column_attribute("term-1", "attr-1", name="Order Total")
 
-    embedder.vdb.delete_by_id.assert_called_once_with("attr-1")
-    (_, (attr,)) = embedder.embed_term.call_args.args
-    assert attr["column_description"] == "Order total"
-    assert attr["family_prefix"] == "NEW_"
-    assert "description" not in attr
+    mock_refresh.assert_called_once_with({"ColumnAttribute": ["attr-1"]})

@@ -2,9 +2,9 @@
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Zone CRUD on Postgres.
+"""Zone CRUD.
 
-Concentrated on the two things that do not survive the move unchanged:
+Concentrated on the two things that are less obvious than they look:
 
 * **polymorphic targets** — callers pass a flat list of ids without saying
   whether each is a database, schema or table, which a graph never needed to
@@ -19,18 +19,17 @@ Needs a migrated database and skips without one.
 
 from __future__ import annotations
 
-import os
 import uuid
+from collections.abc import Iterator
 
 import pytest
 
-pytest.importorskip("sqlalchemy")
-
-from auto_ontology.dal import schema as s  # noqa: E402
-from auto_ontology.dal.session import store  # noqa: E402
-from auto_ontology.dal.zones import (  # noqa: E402
+from auto_ontology.catalog.store.db import delete_table
+from auto_ontology.dal.tests.builders import Ontology
+from auto_ontology.dal.zones import (
     create_zone,
     delete_zone,
+    fetch_table_zones_map,
     get_zone_by_id,
     list_zones,
     set_zone_enabled,
@@ -38,41 +37,24 @@ from auto_ontology.dal.zones import (  # noqa: E402
 )
 
 
-@pytest.fixture(scope="module", autouse=True)
-def require_schema():
-    if not os.environ.get("POSTGRES_USER"):
-        pytest.skip("POSTGRES_* not set")
-    try:
-        store().query_read("SELECT 1 FROM zone LIMIT 1")
-    except Exception as exc:  # noqa: BLE001
-        pytest.skip(f"auto_ontology schema unavailable (alembic upgrade head): {exc}")
-
-
 @pytest.fixture
-def catalog():
+def catalog(ontology: Ontology) -> Iterator[dict[str, str]]:
     """Two databases, each with a schema and a table."""
     prefix = f"z-{uuid.uuid4().hex[:8]}"
     ids: dict[str, str] = {"prefix": prefix}
 
-    def insert(table, **values):
-        return store().query_write(
-            table.insert().values(**values).returning(table.c.id)
-        )[0]["id"]
-
     for n in (1, 2):
-        db_id = insert(s.catalog_database, name=f"{prefix}-db{n}")
-        schema_id = insert(s.catalog_schema, database_id=db_id, name="shop")
-        table_id = insert(s.catalog_table, schema_id=schema_id, name="customer")
+        db_id = ontology.database(f"{prefix}-db{n}")
+        schema_id = ontology.schema(db_id, "shop")
         ids[f"db{n}"] = db_id
         ids[f"db{n}.schema"] = schema_id
-        ids[f"db{n}.table"] = table_id
+        ids[f"db{n}.table"] = ontology.table(schema_id, "customer")
 
     yield ids
 
-    store().query_write(s.zone.delete().where(s.zone.c.name.like(f"{prefix}%")))
-    store().query_write(
-        s.catalog_database.delete().where(s.catalog_database.c.name.like(f"{prefix}%"))
-    )
+    for zone in list_zones():
+        if zone["name"].startswith(prefix):
+            delete_zone(zone["id"])
 
 
 def _name(catalog, suffix: str = "") -> str:
@@ -104,24 +86,20 @@ def test_a_zone_can_target_all_three_tiers_at_once(catalog) -> None:
 
 
 def test_each_target_lands_in_its_own_column(catalog) -> None:
-    """``CHECK (num_nonnulls(...) = 1)`` would reject a row filled in twice."""
+    """Exactly one target per item, of its own tier: a database and a table
+    of it are two targets, each read back as what it is."""
     zone = create_zone(
         name=_name(catalog),
         description=None,
         color="#fff",
         item_ids=[catalog["db1"], catalog["db1.table"]],
     )
-    rows = store().query_read(
-        s.zone_target.select().where(s.zone_target.c.zone_id == zone["id"])
+
+    items = get_zone_by_id(zone["id"])["items"]
+
+    assert sorted((item["label"], item["id"]) for item in items) == sorted(
+        [("database", catalog["db1"]), ("table", catalog["db1.table"])]
     )
-    assert len(rows) == 2
-    for row in rows:
-        filled = [
-            row["database_id"] is not None,
-            row["schema_id"] is not None,
-            row["table_id"] is not None,
-        ]
-        assert sum(filled) == 1
 
 
 def test_unknown_item_ids_are_dropped_not_rejected(catalog) -> None:
@@ -284,14 +262,12 @@ def test_delete_removes_the_zone_and_its_targets(catalog) -> None:
         color="#fff",
         item_ids=[catalog["db1"]],
     )
+    covered = fetch_table_zones_map(table_ids=[catalog["db1.table"]])
+    assert [z["id"] for z in covered[catalog["db1.table"]]] == [zone["id"]]
+
     assert delete_zone(zone["id"]) is True
     assert get_zone_by_id(zone["id"]) is None
-    assert (
-        store().query_read(
-            s.zone_target.select().where(s.zone_target.c.zone_id == zone["id"])
-        )
-        == []
-    )
+    assert fetch_table_zones_map(table_ids=[catalog["db1.table"]]) == {}
 
 
 def test_deleting_a_table_removes_its_zone_membership(catalog) -> None:
@@ -302,9 +278,7 @@ def test_deleting_a_table_removes_its_zone_membership(catalog) -> None:
         color="#fff",
         item_ids=[catalog["db1.table"]],
     )
-    store().query_write(
-        s.catalog_table.delete().where(s.catalog_table.c.id == catalog["db1.table"])
-    )
+    delete_table(catalog["db1.table"])
     assert get_zone_by_id(zone["id"])["items"] == []
 
 

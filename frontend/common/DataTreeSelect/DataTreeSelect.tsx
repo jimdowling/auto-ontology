@@ -2,8 +2,6 @@
 // All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-'use client';
-
 import { useEffect, useRef, useState } from 'react';
 import type { Database, Schema, Table } from '@/types/datasources';
 import { DataModels, TableType } from '@/enums/datasources';
@@ -52,7 +50,7 @@ export type DataTreeSelectProps = {
 	/**
 	 * Whether clicking a row replaces the selection with that row alone.
 	 *
-	 * Off by default — Discovery and zones tick many nodes at once. On for a
+	 * Off by default — Discovery ticks many nodes at once. On for a
 	 * caller that can only draw one database at a time, where a checkbox
 	 * that added to the set would let two catalogs through.
 	 */
@@ -91,7 +89,7 @@ export const DataTreeSelect = ({
 }: DataTreeSelectProps) => {
 	const [openIds, setOpenIds] = useState<Record<string, boolean>>({});
 	const [loadingIds, setLoadingIds] = useState<Record<string, boolean>>({});
-	const [appliedExpandKey, setAppliedExpandKey] = useState<number | undefined>(undefined);
+	const lastAppliedExpandKeyRef = useRef<number | undefined>(undefined);
 	const showTableRows = showSchemas && showTables;
 
 	const setLoading = (id: string, loading: boolean) => {
@@ -194,37 +192,38 @@ export const DataTreeSelect = ({
 		}
 	}, [databases, selectedItems, onSelectedItemsChange, showSchemas, showTableRows]);
 
-	// Each new `expandSelectedOnlyKey` opens exactly the nodes that hold a
-	// selection, once. That is state following a prop, so it is adjusted while
-	// rendering (React re-renders at once, before anything is painted) rather
-	// than in an effect that would set it a commit late.
-	if (expandSelectedOnlyKey != null && appliedExpandKey !== expandSelectedOnlyKey) {
-		setAppliedExpandKey(expandSelectedOnlyKey);
+	useEffect(() => {
+		if (expandSelectedOnlyKey == null) return;
+		if (lastAppliedExpandKeyRef.current === expandSelectedOnlyKey) return;
+		lastAppliedExpandKeyRef.current = expandSelectedOnlyKey;
 
 		const nextOpenIds: Record<string, boolean> = {};
-		if (showSchemas) {
-			databases.forEach((db) => {
-				const dbHasSelectedSchema = db.schemas.some(
-					(schema) =>
-						selectedItems.has(schema.id) ||
-						schema.tables.some((table) => selectedItems.has(table.id)),
-				);
-				if (selectedItems.has(db.id) || dbHasSelectedSchema) {
-					nextOpenIds[db.id] = true;
-				}
-
-				db.schemas.forEach((schema) => {
-					const schemaHasSelectedTable = schema.tables.some((table) =>
-						selectedItems.has(table.id),
-					);
-					if (selectedItems.has(schema.id) || schemaHasSelectedTable) {
-						nextOpenIds[schema.id] = true;
-					}
-				});
-			});
+		if (!showSchemas) {
+			setOpenIds(nextOpenIds);
+			return;
 		}
+		databases.forEach((db) => {
+			const dbHasSelectedSchema = db.schemas.some(
+				(schema) =>
+					selectedItems.has(schema.id) ||
+					schema.tables.some((table) => selectedItems.has(table.id)),
+			);
+			if (selectedItems.has(db.id) || dbHasSelectedSchema) {
+				nextOpenIds[db.id] = true;
+			}
+
+			db.schemas.forEach((schema) => {
+				const schemaHasSelectedTable = schema.tables.some((table) =>
+					selectedItems.has(table.id),
+				);
+				if (selectedItems.has(schema.id) || schemaHasSelectedTable) {
+					nextOpenIds[schema.id] = true;
+				}
+			});
+		});
+
 		setOpenIds(nextOpenIds);
-	}
+	}, [databases, selectedItems, expandSelectedOnlyKey, showSchemas]);
 
 	const toggleDatabase = async (db: Database) => {
 		if (!showSchemas) return;
@@ -352,7 +351,7 @@ export const DataTreeSelect = ({
 					}
 				}}
 				onChange={onSelectionChange}
-				className={`h-4 w-4 cursor-pointer border-zinc-300 text-[#76b900] focus:ring-[#76b900]/40 dark:border-zinc-600 ${
+				className={`h-4 w-4 cursor-pointer border-zinc-300 text-accent focus:ring-accent/40 dark:border-zinc-600 ${
 					singleSelect ? '' : 'rounded'
 				}`}
 			/>

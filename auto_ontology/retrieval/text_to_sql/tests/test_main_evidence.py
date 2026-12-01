@@ -195,8 +195,7 @@ def test_build_state_propagates_information(
 
 
 @pytest.mark.parametrize(
-    ("extra", "expected"),
-    [({}, False), ({"conversation": True}, True), ({"conversation": False}, False)],
+    ("extra", "expected"), [({}, False), ({"conversation": False}, False)]
 )
 def test_build_state_propagates_conversation(
     main_module: ModuleType, extra: dict, expected: bool
@@ -217,14 +216,11 @@ def test_build_state_propagates_calculation(
 def test_connectors_are_required_only_when_there_is_querying_to_do(
     main_module: ModuleType,
 ) -> None:
-    # A database that holds transcripts and no tables has no connector, and
-    # refusing it would be refusing the case conversation search exists for.
+    # An answer in words from the ontology alone reads no warehouse.
     with pytest.raises(ValueError, match="missing required 'connectors'"):
         _state_with(main_module, connectors=[])
 
-    state = _state_with(
-        main_module, connectors=[], calculation=False, conversation=True
-    )
+    state = _state_with(main_module, connectors=[], calculation=False)
 
     assert state["calculation"] is False
 
@@ -243,6 +239,20 @@ def test_no_calculation_without_the_submit_tool_is_refused(
     monkeypatch.setenv("TEXT_TO_SQL_REACT_SUBMIT_TOOL", "false")
 
     with pytest.raises(ValueError, match="needs the submit tool"):
-        _state_with(main_module, connectors=[], calculation=False, conversation=True)
+        _state_with(main_module, connectors=[], calculation=False)
 
     assert _state_with(main_module)["calculation"] is True
+
+
+def test_build_state_refuses_conversation_search(
+    main_module: ModuleType,
+) -> None:
+    payload = {
+        "question": "What did we agree on the rate limit?",
+        "data_retriever": object(),
+        "connectors": [SimpleNamespace(dialect="sqlite", database_name="db_test")],
+        "conversation": True,
+    }
+
+    with pytest.raises(ValueError, match="conversation transcripts were not moved"):
+        main_module._build_state(cast(TextToSQLPayload, payload))

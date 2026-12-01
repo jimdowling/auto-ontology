@@ -31,7 +31,7 @@ requirement and not a batching detail; the reason is on that function.
 Creating a rule labels what the person saw, so it goes through
 ``global_search`` and inherits its cap: a rule that labelled more than the
 dialog showed is a rule they did not agree to. Replaying one labels what the
-catalog now holds, so it goes through ``search_service.match_selects``, which
+catalog now holds, so it goes through ``search_service.match_ids``, which
 is uncapped -- a rule matching five thousand columns must not stop at the size
 of a page it is no longer showing anybody.
 """
@@ -39,9 +39,8 @@ of a page it is no longer showing anybody.
 from __future__ import annotations
 
 import logging
+from contextlib import AbstractContextManager
 from typing import Any, Callable
-
-from sqlalchemy import Select
 
 from auto_ontology.dal import rules as rules_dal
 from auto_ontology.dal import tags as tags_dal
@@ -52,7 +51,7 @@ from auto_ontology.dal.tags import (
     TARGET_TABLE,
     TARGET_TERM,
 )
-from auto_ontology.ingestion_service.pii import run_pii_withholding
+from auto_ontology.ingestion_service.pii import withhold_pii_in_request
 from auto_ontology.semantic.constants import (
     LABEL_COLUMN_ATTRIBUTE,
     LABEL_SQL_ATTRIBUTE,
@@ -60,6 +59,7 @@ from auto_ontology.semantic.constants import (
 )
 from auto_ontology.catalog.constants import Labels
 from auto_ontology.server.search import service as search_service
+from auto_ontology.store.context import graph_transaction
 
 logger = logging.getLogger(__name__)
 
@@ -179,32 +179,34 @@ def withhold_pii_of_targets(targets: list[tuple[str, str]]) -> None:
 
     Call after the transaction :func:`label_targets` ran in has committed,
     never inside it: re-embedding calls the embedding endpoint, which must not
-    hold that transaction open. Columns the rule did not tag ``PII`` are left
-    alone -- the withholding reads the labels, not the rule.
+    hold that transaction open. On the graph the request is one write, and
+    the re-embedding waits for its acceptance
+    (:func:`~auto_ontology.ingestion_service.pii.withhold_pii_in_request`).
+    Columns the rule did not tag ``PII`` are left alone -- the withholding
+    reads the labels, not the rule.
     """
     column_ids = [item_id for kind, item_id in targets if kind == TARGET_COLUMN]
     if column_ids:
-        run_pii_withholding("rules", column_ids)
+        withhold_pii_in_request("rules", column_ids)
 
 
-def _taggable_selects(selects: dict[str, Select]) -> dict[str, Select]:
-    """*selects* keyed by tag target kind, with the untaggable kinds dropped.
+def _taggable_ids(matched: dict[str, set[str]]) -> dict[str, set[str]]:
+    """*matched* keyed by tag target kind, with the untaggable kinds dropped.
 
-    The same reduction :func:`_taggable_targets` performs on hits, one step
-    earlier: these are statements, so a kind is dropped by not asking for it
-    rather than by discarding its rows. Databases, Schemas and the two
-    analysis kinds have no ``tag_target`` column, and a rule saved from the
-    *All* tab matches them legitimately -- it still means "label what you can".
+    The same reduction :func:`_taggable_targets` performs on hits, for the
+    uncapped match: Databases, Schemas and the two analysis kinds have no
+    ``tag_target`` column, and a rule saved from the *All* tab matches them
+    legitimately -- it still means "label what you can".
     """
     return {
-        TAGGABLE_SEARCH_TYPES[label]: statement
-        for label, statement in selects.items()
+        TAGGABLE_SEARCH_TYPES[label]: ids
+        for label, ids in matched.items()
         if label in TAGGABLE_SEARCH_TYPES
     }
 
 
-def replay_search(rule: dict[str, Any]) -> dict[str, Select]:
-    """What *rule*'s saved search matches now, as a statement per taggable kind.
+def replay_search(rule: dict[str, Any]) -> dict[str, set[str]]:
+    """What *rule*'s saved search matches now, as ids per taggable kind.
 
     *rule* is a row of :func:`auto_ontology.dal.rules.list_rules`: the stored search and
     the tags, read from the database rather than passed in, so what is
@@ -219,14 +221,18 @@ def replay_search(rule: dict[str, Any]) -> dict[str, Select]:
     means the rule's labels all come off. That is the correct reading of a
     rule whose objects have been renamed out from under it, and the wrong one
     of a rule that could not be replayed at all -- so
-    :func:`search_service.match_selects` raises for the second case rather
+    :func:`search_service.match_ids` raises for the second case rather
     than handing back the empty mapping the first produces. Separated from the
     writes for that reason as much as any: :func:`reapply_rules` runs this for
     every rule first, and a rule that raises here is left out of both write
     phases rather than having its labels removed and then not re-applied.
+
+    The ids are read once, before either phase: an object created after this
+    read is labelled by the next replay, and one deleted after it is skipped
+    by the write.
     """
     filters = rule["filters"] or {}
-    selects = search_service.match_selects(
+    matched = search_service.match_ids(
         search_term=rule["search_term"],
         text_match_option=rule["text_match_option"],
         objects=filters.get("objects"),
@@ -235,7 +241,7 @@ def replay_search(rule: dict[str, Any]) -> dict[str, Select]:
         tags=filters.get("tags"),
         data=filters.get("data"),
     )
-    return _taggable_selects(selects)
+    return _taggable_ids(matched)
 
 
 def reapply_rules() -> tuple[int, int]:
@@ -332,7 +338,7 @@ def reapply_rules() -> tuple[int, int]:
 
 
 #: One rule and what its search matches, as the phases below consume it.
-_Replayed = list[tuple[dict[str, Any], dict[str, Select]]]
+_Replayed = list[tuple[dict[str, Any], dict[str, set[str]]]]
 
 
 def _replay_searches(rules: list[dict[str, Any]]) -> tuple[_Replayed, set[str]]:
@@ -357,11 +363,11 @@ def _replay_searches(rules: list[dict[str, Any]]) -> tuple[_Replayed, set[str]]:
     return replayed, failed
 
 
-def _remove_one(rule: dict[str, Any], targets: dict[str, Select]) -> int:
+def _remove_one(rule: dict[str, Any], targets: dict[str, set[str]]) -> int:
     return tags_dal.remove_labels_no_longer_matched(rule_id=rule["id"], targets=targets)
 
 
-def _apply_one(rule: dict[str, Any], targets: dict[str, Select]) -> int:
+def _apply_one(rule: dict[str, Any], targets: dict[str, set[str]]) -> int:
     return tags_dal.apply_labels_now_matched(
         rule_id=rule["id"],
         tag_ids=[tag["id"] for tag in rule["tags"]],
@@ -369,9 +375,17 @@ def _apply_one(rule: dict[str, Any], targets: dict[str, Select]) -> int:
     )
 
 
+def _one_rule() -> AbstractContextManager[None]:
+    """One rule's phase as a transaction of its own on the graph, so that a
+    statement that fails rolls back that rule's phase alone, which then
+    leaves the job's candidate good for the next: relate lets a transaction
+    whose statement failed do nothing but roll back."""
+    return graph_transaction()
+
+
 def _run_phase(
     replayed: _Replayed,
-    phase: Callable[[dict[str, Any], dict[str, Select]], int],
+    phase: Callable[[dict[str, Any], dict[str, set[str]]], int],
     name: str,
     failed: set[str],
 ) -> dict[str, int]:
@@ -385,7 +399,8 @@ def _run_phase(
     changed: dict[str, int] = {}
     for rule, targets in replayed:
         try:
-            changed[rule["id"]] = phase(rule, targets)
+            with _one_rule():
+                changed[rule["id"]] = phase(rule, targets)
         except Exception:
             failed.add(rule["id"])
             logger.exception("Rule %s could not %s its labels", rule["name"], name)

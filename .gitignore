@@ -6,6 +6,9 @@
 .venv/
 **/__pycache__/
 
+# make relate-cli
+dev_tools/bin/
+
 # Build artefacts (e.g. auto-ontology-mcp wheels from `uv build`)
 dist/
 *.egg-info/
@@ -94,3 +97,6 @@ helm.sh
 /temp.txt
 /vectors_wiki.py
 /vectors_wiki_load.py
+
+# The write golden's un-normalised diagnostic capture; the oracle beside it is tracked
+auto_ontology/dal/tests/golden/dal_writes.raw.json.gz

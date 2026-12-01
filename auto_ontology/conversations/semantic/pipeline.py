@@ -35,6 +35,7 @@ from collections import Counter
 from dataclasses import dataclass
 from typing import Any
 
+from auto_ontology import conversations
 from auto_ontology.conversations.semantic import store as semantic_store
 from auto_ontology.conversations.semantic.audit import (
     check_subjects,
@@ -204,7 +205,11 @@ def populate_conversation_graph(
     arrives as a description rather than as the turns that state it. Off by
     default: it is several calls a batch against one, and the common case does
     not need them.
+
+    Raises :class:`~auto_ontology.conversations.ConversationsNotOffered` in
+    this fork, before any model call.
     """
+    conversations.refuse()
     started = time.monotonic()
     turns = fetch_turns(database_name, spans=[(conversation_id, 0, 10**9)])
     if not turns:
@@ -889,7 +894,11 @@ def relate_conversation(*, database_name: str, conversation_id: str) -> int:
     The new edges are computed before anything is deleted, and the delete, the
     reconciled keys and the new edges are written in one transaction, so a
     failed model call leaves the previous edges in place.
+
+    Raises :class:`~auto_ontology.conversations.ConversationsNotOffered` in
+    this fork, before any model call.
     """
+    conversations.refuse()
     from sqlalchemy import and_, delete, update
 
     from auto_ontology.dal import schema as sch

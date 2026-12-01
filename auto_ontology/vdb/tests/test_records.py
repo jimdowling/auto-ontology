@@ -7,26 +7,28 @@
 Retrieval reads a hit's ``metadata["id"]``, ``label``, ``name`` and friends
 from the *top level* of the stored metadata, so a converter that tucked them
 away, or a search that returned something else, would make every hit look
-empty without raising. The round trip below writes through the real
-:class:`PostgresVDB` and reads back through the real :class:`Retriever`; only
-the embedding endpoint is replaced.
+empty without raising. The round trip below writes through the relate
+adapter into a vectors store on local disk and reads back through the real
+:class:`Retriever`; only the embedding endpoint is replaced.
 """
 
 from __future__ import annotations
 
-import uuid
+from pathlib import Path
 from typing import Any, Iterator
 
-import psycopg
 import pytest
 
-from auto_ontology.infra.postgres import get_postgres_connection_string
 from auto_ontology.utils.embedding import EmbedParams
 from auto_ontology.utils.embedding_rows import build_embed_row
-from auto_ontology.vdb.postgres import PostgresVDB
-from auto_ontology.vdb.records import to_vdb_records, write_embedded_rows
+from auto_ontology.vdb import DATA_VDB_COLLECTION
+from auto_ontology.vdb.records import to_vdb_records
+from auto_ontology.vdb.relate import RelateVDB
+from auto_ontology.vectors.documents import EmbeddingSpace
+from auto_ontology.vectors.store import VectorsStore
+from auto_ontology.vectors.tests.support import LocalStore
 
-_DIMENSIONS = 2048
+_DIMENSIONS = 64
 
 
 def _row(node_id: str, embedding: Any, text: str = "orders table") -> dict:
@@ -98,7 +100,7 @@ def test_a_dataframe_is_accepted() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Round trip through Postgres
+# Round trip through a store with the vector-store interface
 # ---------------------------------------------------------------------------
 
 
@@ -109,39 +111,32 @@ def _unit(axis: int) -> list[float]:
 
 
 @pytest.fixture
-def vdb() -> Iterator["PostgresVDB"]:
-    connection_string = get_postgres_connection_string()
+def vdb(tmp_path: Path) -> Iterator[RelateVDB]:
+    store = LocalStore(tmp_path / "vectors")
+    space = EmbeddingSpace("m", _DIMENSIONS, False)
+    vectors = VectorsStore.on(store)
+    vectors.prepare(space)
     try:
-        psycopg.connect(connection_string, connect_timeout=3).close()
-    except Exception as exc:  # noqa: BLE001 -- no database, nothing to assert
-        pytest.skip(f"postgres not reachable: {exc}")
-
-    name = f"probe_{uuid.uuid4().hex[:8]}"
-    store = PostgresVDB(
-        connection_string=connection_string,
-        collection_name=name,
-        schema_name="vdb",
-    )
-    try:
-        yield store
+        yield RelateVDB(
+            vectors, collection_name=DATA_VDB_COLLECTION, space=space, check=False
+        )
     finally:
         store.close()
-        with psycopg.connect(connection_string) as conn:
-            conn.execute(f"DROP TABLE IF EXISTS vdb.{name}")
 
 
 def test_written_rows_come_back_from_a_search(
-    vdb: Any, monkeypatch: pytest.MonkeyPatch
+    vdb: RelateVDB, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from auto_ontology.utils import retriever as retriever_mod
 
-    written = write_embedded_rows(
-        vdb,
-        [
-            _row("orders", _unit(0), text="orders table"),
-            _row("customers", _unit(1), text="customers table"),
-            _row("failed", [], text="never embedded"),
-        ],
+    written = vdb.run(
+        to_vdb_records(
+            [
+                _row("orders", _unit(0), text="orders table"),
+                _row("customers", _unit(1), text="customers table"),
+                _row("failed", [], text="never embedded"),
+            ]
+        )
     )
     assert written == 2
 
@@ -173,66 +168,14 @@ def test_written_rows_come_back_from_a_search(
     )
 
 
-def _turn(node_id: str, conversation_id: str, axis: int) -> dict:
-    row = build_embed_row(
-        text=f"turn {node_id}",
-        node_id=node_id,
-        label="Conversation",
-        name=node_id,
-        schema_name="",
-        database_name="shared",
-        extra={"conversation_id": conversation_id},
-    )
-    row["metadata"]["embedding"] = _unit(axis)
-    return row
-
-
-def _count(vdb: Any) -> int:
-    with psycopg.connect(vdb.connection_string) as conn:
-        return conn.execute(
-            f"SELECT count(*) FROM vdb.{vdb.collection_name}"
-        ).fetchone()[0]
-
-
-def test_an_upsert_replaces_the_vector_rather_than_adding_a_copy(vdb: Any) -> None:
-    vdb.run(to_vdb_records([_turn("t1", "c1", 0)]), upsert=True)
-    vdb.run(to_vdb_records([_turn("t1", "c1", 1)]), upsert=True)
-
-    assert _count(vdb) == 1
-    with psycopg.connect(vdb.connection_string) as conn:
-        content, vector = conn.execute(
-            f"SELECT langchain_metadata ->> 'id', embedding::text "
-            f"FROM vdb.{vdb.collection_name}"
-        ).fetchone()
-    assert content == "t1"
-    # The second vector, not the first. One row with the right id is also what
-    # a write that did nothing on conflict would leave behind.
-    assert [float(value) for value in vector.strip("[]").split(",")] == _unit(1)
-
-
-def test_an_id_is_hashed_as_given(vdb: Any) -> None:
+def test_a_write_replaces_the_vector_and_keeps_the_id_as_given(
+    vdb: RelateVDB,
+) -> None:
     """Padding is part of the id everywhere else that reads this metadata, so
-    folding it away here would have one record replace the other."""
-    vdb.run(to_vdb_records([_turn("t1", "c1", 0)]), upsert=True)
-    vdb.run(to_vdb_records([_turn(" t1", "c1", 1)]), upsert=True)
+    folding it away would have one record replace the other."""
+    vdb.run(to_vdb_records([_row("t1", _unit(0))]))
+    vdb.run(to_vdb_records([_row("t1", _unit(1))]))
+    vdb.run(to_vdb_records([_row(" t1", _unit(2))]))
 
-    assert _count(vdb) == 2
-
-
-def test_a_plain_write_still_appends(vdb: Any) -> None:
-    vdb.run(to_vdb_records([_turn("t1", "c1", 0)]))
-    vdb.run(to_vdb_records([_turn("t1", "c1", 0)]))
-
-    assert _count(vdb) == 2
-
-
-def test_clearing_one_conversation_leaves_the_others(vdb: Any) -> None:
-    vdb.run(to_vdb_records([_turn("a", "c1", 0), _turn("b", "c2", 1)]), upsert=True)
-
-    assert vdb.delete_by_conversation("shared", "c1") == 1
-    with psycopg.connect(vdb.connection_string) as conn:
-        left = conn.execute(
-            f"SELECT langchain_metadata ->> 'conversation_id' "
-            f"FROM vdb.{vdb.collection_name}"
-        ).fetchall()
-    assert left == [("c2",)]
+    assert sorted(vdb.vectors.fingerprints()) == [" t1", "t1"]
+    assert vdb.vectors.vectors(["t1"])["t1"].tolist() == _unit(1)

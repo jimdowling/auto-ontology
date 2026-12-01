@@ -4,50 +4,61 @@
 
 """ColumnAttribute and SEMANTIC_FK reads and writes, plus join-path traversal.
 
-``find_join_path`` and ``find_table_bridge`` both project semantic FK/owner
-relationships into undirected table edges (``_find_table_join_hops``), then
-run BFS over tables while retaining the exact join columns on every edge.
+``find_join_path`` and ``find_table_bridge`` both project semantic FK and
+owner relationships into undirected table edges (``_find_table_join_hops``),
+then run BFS over tables while keeping the join columns on every edge.
+
+A statement matches each hop in a ``MATCH`` clause of its own. Where SQL
+picked "the lowest-id row", the candidates are read with the row and the
+pick is made here.
 """
 
 from __future__ import annotations
 
-from collections import defaultdict, deque
 import itertools
 import logging
+from collections import defaultdict, deque
 from typing import Any
 
-from sqlalchemy import (
-    and_,
-    any_,
-    bindparam,
-    case,
-    func,
-    literal,
-    or_,
-    select,
-    update,
-)
-from sqlalchemy.dialects.postgresql import insert
-
-from auto_ontology.dal import schema as s
+from auto_ontology.dal.types import utcnow
 from auto_ontology.dal.datasources import fetch_col_table_contexts
-from auto_ontology.dal.session import store, write_transaction
-from auto_ontology.dal.tags import PII_TAG_NAME
-from auto_ontology.dal.term_families import attribute_family_prefix
+from auto_ontology.dal.term_families import ATTRIBUTE_FAMILY_PREFIXES
 from auto_ontology.semantic.constants import SEMANTIC_SOURCE
+from auto_ontology.store import cypher, graph_schema
+from auto_ontology.store.context import GraphContextError, graph_transaction
+from auto_ontology.utils.sample_values import stringify_sample_values
 
 logger = logging.getLogger(__name__)
 
-#: Path length ceiling, in **edges**.
-#:
-#: It is tempting to lower this on the grounds that real join paths are 2-4
-#: hops. That reasoning is wrong, and the depth-bound test catches it: a *hop*
-#: here is four edges, not one. Getting from one FK column to the next runs
-#: Column -SEMANTIC_FK-> ColumnAttribute -HAS_ATTRIBUTE-> Column -CONTAINS->
-#: Table -CONTAINS-> Column, so an n-hop join path is ``4n - 2`` edges. A
-#: perfectly ordinary 4-hop path is 14, and a ceiling of 10 would have silently
-#: returned "no path" for it.
+#: Path length ceiling, in **edges**: a hop from one FK column to the next is
+#: four edges (Column -SEMANTIC_FK-> ColumnAttribute -HAS_ATTRIBUTE-> Column
+#: -CONTAINS- Table -CONTAINS- Column), so an n-hop path is ``4n - 2``.
 MAX_PATH_DEPTH = 30
+
+_ATTRIBUTE = graph_schema.node(graph_schema.COLUMN_ATTRIBUTE)
+
+#: A SEMANTIC_FK ``r`` that join paths may use. The SQL column was NOT NULL
+#: with default true.
+_USED = "coalesce(r.use_in_join_paths, true) = true"
+
+#: Name of the PII tag, as ``auto_ontology.dal.tags`` has it.
+_PII = "pii"
+
+#: The table ``x``, schema ``s`` and database ``d`` of a bound column ``c``,
+#: when that database is ``$database_name``. The reads by database start
+#: from the attributes and their links, which are few, and climb to the
+#: database: from the database down they would walk every column.
+_COLUMN_IN_DATABASE = (
+    "MATCH (x:Table {id: c.table_id})\n"
+    "MATCH (s:Schema {id: x.schema_id})\n"
+    "MATCH (d:Database {id: s.database_id})\n"
+    "WHERE d.name = $database_name\n"
+)
+
+
+def _blank(text: str | None) -> bool:
+    """MySQL's ``trim(coalesce(text, '')) = ''``: spaces only are trimmed."""
+    return (text or "").strip(" ") == ""
 
 
 # ---------------------------------------------------------------------------
@@ -64,93 +75,72 @@ def merge_column_attribute(
     datatype: str,
     description: str | None = None,
 ) -> str | None:
-    """Upsert a ColumnAttribute and link it to its column and Term.
+    """Upsert a ``semantic`` ColumnAttribute on its five-part key, link it to
+    its column (``HAS_ATTRIBUTE``) and its Term (``PROPERTY_OF``), and return
+    its id.
 
-    Returns ``None`` when the column or the Term does not exist — the guards
-    below refuse rather than create an attribute that dangles.
-
-    ``description`` is coalesced, not assigned: a merge that has nothing to say
-    about the description must not erase a curated one. ``datatype`` *is*
-    assigned, as before — it describes the column, not the human's opinion of it.
+    Returns ``None``, writing nothing, when the table has no column
+    *source_column* or there is no ``semantic`` Term *term_name*. An existing
+    attribute takes *datatype*, and *description* only when one is given. An
+    attribute that already is a property of a Term keeps that Term. One
+    transaction.
     """
-    column = store().query_read(
-        select(s.catalog_column.c.id).where(
-            s.catalog_column.c.table_id == table_id,
-            s.catalog_column.c.name == source_column,
-        )
-    )
-    term = store().query_read(
-        select(s.term.c.id).where(
-            s.term.c.name == term_name, s.term.c.source == SEMANTIC_SOURCE
-        )
-    )
-    if not column or not term:
-        return None
-    column_id, term_id = column[0]["id"], term[0]["id"]
-
-    statement = insert(s.column_attribute).values(
-        name=attr_name,
+    found = cypher.read(
+        "OPTIONAL MATCH (c:Column {table_id: $table_id, name: $source_column})\n"
+        "OPTIONAL MATCH (t:Term {name: $term_name, source: $semantic})\n"
+        "RETURN c.id AS column_id, t.id AS term_id",
+        table_id=table_id,
         source_column=source_column,
         term_name=term_name,
-        table_id=table_id,
-        source=SEMANTIC_SOURCE,
-        datatype=datatype,
-        description=description,
+        semantic=SEMANTIC_SOURCE,
     )
-    # One transaction: the attribute and its two links are a single fact. Without
-    # this each statement autocommits, so a failure on the second leaves a
-    # ColumnAttribute with no link to its column and no link to its Term --
-    # visible in the Term's list, uncounted by the certification rollup, and
-    # permanent. This runs inside the ingestion thread fan-out against a bounded
-    # pool, so a pool timeout mid-way is the realistic trigger, not a crash.
-    with write_transaction():
-        rows = store().query_write(
-            statement.on_conflict_do_update(
-                constraint="uq_column_attribute_merge_key",
-                set_={
-                    "datatype": statement.excluded.datatype,
-                    "description": func.coalesce(
-                        statement.excluded.description,
-                        s.column_attribute.c.description,
-                    ),
-                },
-            ).returning(s.column_attribute.c.id)
+    if not found or not found[0]["column_id"] or not found[0]["term_id"]:
+        return None
+    column_id, term_id = found[0]["column_id"], found[0]["term_id"]
+
+    values = {
+        "name": attr_name,
+        "source_column": source_column,
+        "term_name": term_name,
+        "table_id": table_id,
+        "source": SEMANTIC_SOURCE,
+        "datatype": datatype,
+        "description": description,
+    }
+    on_match: dict[str, Any] = {"datatype": datatype}
+    if description is not None:
+        on_match["description"] = description
+    with graph_transaction():
+        attribute_id = cypher.merge_node(_ATTRIBUTE, values, on_match)
+        cypher.write(
+            "MATCH (c:Column {id: $column_id})\n"
+            "MATCH (a:ColumnAttribute {id: $attribute_id})\n"
+            "MERGE (c)-[r:HAS_ATTRIBUTE]->(a) ON CREATE SET r += $prov",
+            column_id=column_id,
+            attribute_id=attribute_id,
         )
-        attribute_id = rows[0]["id"]
-
-        for table, values in (
-            (
-                s.column__has_attribute,
-                {"column_id": column_id, "attribute_id": attribute_id},
-            ),
-            (
-                s.column_attribute__term,
-                {"attribute_id": attribute_id, "term_id": term_id},
-            ),
-        ):
-            store().query_write(insert(table).values(**values).on_conflict_do_nothing())
-
+        # One Term per attribute: a link to another Term is left as it is, as
+        # the SQL insert that collided on UNIQUE(attribute_id) did.
+        cypher.write(
+            "MATCH (a:ColumnAttribute {id: $attribute_id})\n"
+            "MATCH (t:Term {id: $term_id})\n"
+            "WITH a, t WHERE NOT EXISTS { MATCH (a)-[:PROPERTY_OF]->(:Term) }\n"
+            "CREATE (a)-[r:PROPERTY_OF]->(t) SET r += $prov",
+            attribute_id=attribute_id,
+            term_id=term_id,
+        )
     return attribute_id
 
 
 def fetch_column_attribute_column(attr_id: str) -> dict[str, Any] | None:
-    """Return ``{id, data_type}`` of the Column owning a ColumnAttribute.
-
-    ``None`` when the attribute is missing or has no owning Column. Read on
-    its own, ahead of ``update_column_attribute``, so a sample-value edit can
-    be refused against the Column's declared type before any metadata is
-    written (see ``auto_ontology.server.terms.service.update_column_attribute``).
-    """
-    rows = store().query_read(
-        select(s.catalog_column.c.id, s.catalog_column.c.data_type)
-        .select_from(
-            s.catalog_column.join(
-                s.column__has_attribute,
-                s.column__has_attribute.c.column_id == s.catalog_column.c.id,
-            )
-        )
-        .where(s.column__has_attribute.c.attribute_id == attr_id)
-        .limit(1)
+    """``{id, data_type}`` of the lowest-id Column that has the attribute, or
+    ``None`` when there is none or the attribute is missing."""
+    rows = cypher.read(
+        "MATCH (a:ColumnAttribute {id: $attr_id})\n"
+        "MATCH (c:Column)-[:HAS_ATTRIBUTE]->(a)\n"
+        "RETURN c.id AS id, c.data_type AS data_type\n"
+        "ORDER BY id LIMIT 1",
+        attr_id=attr_id,
     )
     return dict(rows[0]) if rows else None
 
@@ -167,117 +157,122 @@ def update_column_attribute(
 ) -> dict[str, Any] | None:
     """Update an attribute's metadata and return the context an embed needs.
 
-    ``None`` when the attribute does not exist *or* is not a property of
-    *term_id*. The pairing is the point: the caller has both ids from a URL, and
-    accepting a mismatched pair would let one term's request edit another's
-    attribute.
+    ``None``, changing nothing, when the attribute does not exist or is not a
+    property of *term_id*. A ``None`` argument leaves its property alone.
+    *touch* marks a person's edit: ``modified`` and ``modified_by`` are set.
 
-    Every field is coalesced, so omitting one leaves it alone rather than
-    nulling it — this is a PATCH, not a PUT.
-
-    **A rename can fail.** ``name`` is part of the five-part merge key, which
-    is a unique constraint, so renaming onto an existing key raises
-    ``IntegrityError``. Left to surface rather than caught: the constraint is
-    describing a genuine conflict between two attributes, and swallowing it
-    would leave a duplicate no read can choose between.
+    The context is that of the lowest-id column that has the attribute, with
+    ``None`` column and database fields when there is none. Raises
+    ``relate.IntegrityError`` when a rename lands on another attribute's
+    five-part key.
     """
-    owned = (
-        select(literal(1))
-        .where(
-            s.column_attribute__term.c.attribute_id == attr_id,
-            s.column_attribute__term.c.term_id == term_id,
-        )
-        .exists()
-    )
     values: dict[str, Any] = {
-        "name": func.coalesce(name, s.column_attribute.c.name),
-        "description": func.coalesce(description, s.column_attribute.c.description),
-        "certified": func.coalesce(certified, s.column_attribute.c.certified),
+        key: value
+        for key, value in (
+            ("name", name),
+            ("description", description),
+            ("certified", certified),
+        )
+        if value is not None
     }
     if touch:
-        values["modified"] = func.now()
+        values["modified"] = utcnow()
         values["modified_by"] = modified_by
-    updated = store().query_write(
-        update(s.column_attribute)
-        .where(s.column_attribute.c.id == attr_id, owned)
-        .values(**values)
-        .returning(s.column_attribute.c.id)
+    updated = cypher.write(
+        "MATCH (a:ColumnAttribute {id: $attr_id})\n"
+        "MATCH (a)-[:PROPERTY_OF]->(:Term {id: $term_id})\n"
+        + cypher.changing("a", "SET a += $values")
+        + "\nRETURN a.id AS id",
+        attr_id=attr_id,
+        term_id=term_id,
+        values=_ATTRIBUTE.stored(values),
     )
     if not updated:
         return None
 
-    # An attribute reaches at most one column, but order the pick anyway so
-    # repeated calls agree with each other.
-    rows = store().query_read(
-        select(
-            s.column_attribute.c.id,
-            s.column_attribute.c.name,
-            s.column_attribute.c.description,
-            s.column_attribute.c.term_name,
-            s.column_attribute.c.source_column,
-            s.column_attribute.c.certified,
-            s.catalog_column.c.id.label("column_id"),
-            s.catalog_column.c.description.label("column_description"),
-            s.catalog_column.c.sample_values,
-            attribute_family_prefix(s.column_attribute.c.id).label("family_prefix"),
-            s.term.c.id.label("term_id"),
-            s.term.c.synonyms.label("term_synonyms"),
-            s.catalog_database.c.name.label("database_name"),
-        )
-        .select_from(
-            s.column_attribute.join(
-                s.column_attribute__term,
-                s.column_attribute__term.c.attribute_id == s.column_attribute.c.id,
-            )
-            .join(s.term, s.term.c.id == s.column_attribute__term.c.term_id)
-            .outerjoin(
-                s.column__has_attribute,
-                s.column__has_attribute.c.attribute_id == s.column_attribute.c.id,
-            )
-            .outerjoin(
-                s.catalog_column,
-                s.catalog_column.c.id == s.column__has_attribute.c.column_id,
-            )
-            .outerjoin(
-                s.catalog_table, s.catalog_table.c.id == s.catalog_column.c.table_id
-            )
-            .outerjoin(
-                s.catalog_schema, s.catalog_schema.c.id == s.catalog_table.c.schema_id
-            )
-            .outerjoin(
-                s.catalog_database,
-                s.catalog_database.c.id == s.catalog_schema.c.database_id,
-            )
-        )
-        .where(s.column_attribute.c.id == attr_id, s.term.c.id == term_id)
-        .order_by(s.catalog_column.c.id)
-        .limit(1)
+    rows = cypher.read(
+        "MATCH (a:ColumnAttribute {id: $attr_id})\n"
+        "MATCH (a)-[:PROPERTY_OF]->(t:Term {id: $term_id})\n"
+        "OPTIONAL MATCH (c:Column)-[:HAS_ATTRIBUTE]->(a)\n"
+        "OPTIONAL MATCH (x:Table)-[:CONTAINS]->(c)\n"
+        "OPTIONAL MATCH (s:Schema)-[:CONTAINS]->(x)\n"
+        "OPTIONAL MATCH (d:Database)-[:CONTAINS]->(s)\n"
+        "RETURN a.id AS id, a.name AS name, a.description AS description,\n"
+        "  a.term_name AS term_name, a.source_column AS source_column,\n"
+        "  coalesce(a.certified, false) AS certified, c.id AS column_id,\n"
+        "  c.description AS column_description,\n"
+        "  c.sample_values AS sample_values,\n"
+        f"  {ATTRIBUTE_FAMILY_PREFIXES} AS family_prefixes,\n"
+        "  t.id AS term_id, t.synonyms AS term_synonyms,\n"
+        "  d.name AS database_name\n"
+        f"ORDER BY {cypher.nulls_first('c.id')} LIMIT 1",
+        attr_id=attr_id,
+        term_id=term_id,
     )
-    return dict(rows[0]) if rows else None
+    if not rows:
+        return None
+    row = dict(rows[0])
+    prefixes = [prefix for prefix in row.pop("family_prefixes") if prefix is not None]
+    row["family_prefix"] = min(prefixes, default=None)
+    return row
 
 
 def find_column_attribute_by_column_id(column_id: str) -> str | None:
-    """The semantic ColumnAttribute a column carries, if any.
-
-    ``LIMIT 1`` over a genuinely one-to-many link, as before. Ordered by id so
-    the arbitrary choice is at least a consistent one.
-    """
-    rows = store().query_read(
-        select(s.column_attribute.c.id)
-        .select_from(
-            s.column__has_attribute.join(
-                s.column_attribute,
-                s.column_attribute.c.id == s.column__has_attribute.c.attribute_id,
-            )
-        )
-        .where(
-            s.column__has_attribute.c.column_id == column_id,
-            s.column_attribute.c.source == SEMANTIC_SOURCE,
-        )
-        .order_by(s.column_attribute.c.id)
-        .limit(1)
+    """The lowest-id ``semantic`` ColumnAttribute the column has, if any."""
+    rows = cypher.read(
+        "MATCH (c:Column {id: $column_id})\n"
+        "MATCH (c)-[:HAS_ATTRIBUTE]->(a:ColumnAttribute)\n"
+        "WHERE a.source = $semantic\n"
+        "RETURN a.id AS id ORDER BY id LIMIT 1",
+        column_id=column_id,
+        semantic=SEMANTIC_SOURCE,
     )
     return rows[0]["id"] if rows else None
+
+
+def fetch_attr_sample_values(attr_ids: list[str]) -> dict[str, list[str]]:
+    """Profiled sample values of each attribute's owning column, keyed by attribute id.
+
+    The owning column is the one linked by ``HAS_ATTRIBUTE``. Values are the
+    column's persisted ``sample_values``: the full distinct set for a
+    low-cardinality text column, the most common few otherwise, so a value that
+    is absent here may still exist in the warehouse. PII-tagged columns and
+    empty profiles are left out, including samples stored before a column was
+    tagged. An attribute with several owning columns gets their values in
+    column id order.
+
+    Returns ``{}`` on a failed read rather than raising, like its neighbours:
+    this only widens what counts as covered. A missing graph binding raises
+    :class:`~auto_ontology.store.context.GraphContextError`.
+    """
+    if not attr_ids:
+        return {}
+    try:
+        rows = cypher.read_rows(
+            "UNWIND $rows AS attr_id\n"
+            "MATCH (a:ColumnAttribute) WHERE a.id = attr_id\n"
+            "WITH attr_id, a MATCH (c:Column)-[:HAS_ATTRIBUTE]->(a)\n"
+            "WHERE c.sample_values IS NOT NULL\n"
+            "RETURN attr_id, c.id AS column_id, c.sample_values AS sample_values,\n"
+            "  [(c)-[:TAGGED]->(g:Tag) | g.name] AS tags\n"
+            "ORDER BY attr_id, column_id",
+            list(dict.fromkeys(attr_ids)),
+        )
+    except GraphContextError:
+        raise
+    except Exception:
+        logger.warning("fetch_attr_sample_values: query failed", exc_info=True)
+        return {}
+
+    result: dict[str, list[str]] = {}
+    for row in rows:
+        # MySQL's lower(trim(name)): spaces only are trimmed.
+        if any((name or "").strip(" ").lower() == _PII for name in row["tags"]):
+            continue
+        values = stringify_sample_values(row["sample_values"])
+        if values:
+            result.setdefault(row["attr_id"], []).extend(values)
+    return result
 
 
 def fetch_attr_column_contexts(
@@ -287,117 +282,77 @@ def fetch_attr_column_contexts(
 ) -> dict[str, dict]:
     """Catalog context for each attribute id, keyed by that id.
 
-    **Reads SEMANTIC_FK backwards**, and is the reason the stored direction and
-    the traversal direction have to be kept apart: it binds an attribute and
-    finds the columns pointing *at* it. ``join_path_edge`` deliberately omits
-    that row, so this queries :data:`~auto_ontology.dal.schema.column__semantic_fk`
-    directly.
+    The column is the lowest-id one that has the attribute
+    (``HAS_ATTRIBUTE``), else the lowest-id one that references it
+    (``SEMANTIC_FK``): the attribute describes its owning column. An
+    attribute with neither still gets an entry, with empty names. With
+    *database_name*, a column of another database keeps its column, table
+    and schema and has an empty ``database_name``.
 
-    Returns ``{}`` on failure rather than raising — this decorates results, and
-    losing the decoration beats losing the result.
-
-    One entry per attribute even though an attribute may be referenced by many
-    columns: **the owning column wins** — the one linked by ``HAS_ATTRIBUTE``
-    rather than one merely pointing at the attribute through ``SEMANTIC_FK``.
-
-    That distinction matters. The attribute *describes* its owning column, so
-    returning a referencing column's name and table as the attribute's context
-    is simply wrong.
+    Returns ``{}`` on failure rather than raising: this decorates results.
     """
     if not attr_ids:
         return {}
-
-    # The database filter lives in the JOIN condition, not the WHERE. In the
-    # WHERE it would delete the attribute's row outright when its column belongs
-    # to another database. On the join it leaves the attribute in place with a
-    # null database, and the empty-string defaults below take over. Callers read
-    # these keys directly, so the difference would show up as a missing entry
-    # rather than an error.
-    database_join = s.catalog_database.c.id == s.catalog_schema.c.database_id
-    if database_name is not None:
-        database_join = and_(database_join, s.catalog_database.c.name == database_name)
-
-    # 0 for the owning link, 1 for a referencing one -- the sort key that makes
-    # "which column describes this attribute" a decision rather than an accident.
-    link = (
-        select(
-            s.column__has_attribute.c.attribute_id,
-            s.column__has_attribute.c.column_id,
-            literal(0).label("rank"),
-        )
-        .union(
-            select(
-                s.column__semantic_fk.c.attribute_id,
-                s.column__semantic_fk.c.column_id,
-                literal(1).label("rank"),
-            )
-        )
-        .subquery("link")
-    )
-    statement = (
-        select(
-            s.column_attribute.c.id.label("attr_id"),
-            s.column_attribute.c.name.label("attr_name"),
-            s.column_attribute.c.description.label("attr_description"),
-            s.column_attribute.c.datatype.label("datatype"),
-            s.catalog_column.c.id.label("col_id"),
-            s.catalog_column.c.name.label("col_name"),
-            s.catalog_table.c.id.label("table_id"),
-            s.catalog_table.c.name.label("table_name"),
-            s.catalog_schema.c.name.label("schema_name"),
-            s.catalog_database.c.name.label("database_name"),
-            s.term.c.name.label("term_name"),
-        )
-        .select_from(
-            s.column_attribute.outerjoin(
-                link, link.c.attribute_id == s.column_attribute.c.id
-            )
-            .outerjoin(s.catalog_column, s.catalog_column.c.id == link.c.column_id)
-            .outerjoin(
-                s.catalog_table, s.catalog_table.c.id == s.catalog_column.c.table_id
-            )
-            .outerjoin(
-                s.catalog_schema, s.catalog_schema.c.id == s.catalog_table.c.schema_id
-            )
-            .outerjoin(s.catalog_database, database_join)
-            .outerjoin(
-                s.column_attribute__term,
-                s.column_attribute__term.c.attribute_id == s.column_attribute.c.id,
-            )
-            .outerjoin(s.term, s.term.c.id == s.column_attribute__term.c.term_id)
-        )
-        .where(s.column_attribute.c.id.in_(list(attr_ids)))
-        .order_by(s.column_attribute.c.id, link.c.rank, s.catalog_column.c.id)
-    )
     try:
-        rows = store().query_read(statement)
+        rows = cypher.read_rows(
+            "UNWIND $rows AS attr_id\n"
+            "MATCH (a:ColumnAttribute {id: attr_id})\n"
+            "RETURN attr_id, a.name AS attr_name,\n"
+            "  a.description AS attr_description, a.datatype AS datatype,\n"
+            "  [(c:Column)-[:HAS_ATTRIBUTE]->(a) | c.id] AS owners,\n"
+            "  [(c:Column)-[:SEMANTIC_FK]->(a) | c.id] AS referrers,\n"
+            "  [(a)-[:PROPERTY_OF]->(t:Term) | t.name] AS terms",
+            list(dict.fromkeys(attr_ids)),
+        )
+        picked = {
+            row["attr_id"]: (min(row["owners"]) if row["owners"] else None)
+            or (min(row["referrers"]) if row["referrers"] else None)
+            for row in rows
+        }
+        contexts = _column_contexts(
+            [column_id for column_id in picked.values() if column_id]
+        )
     except Exception:
         logger.warning("fetch_attr_column_contexts: query failed", exc_info=True)
         return {}
 
-    # First row per attribute wins, and the ORDER BY above put the owning
-    # column first. `setdefault` rather than a comprehension, which would keep
-    # the last.
     result: dict[str, dict] = {}
     for row in rows:
-        if not row["attr_id"]:
-            continue
-        result.setdefault(
-            row["attr_id"],
-            {
-                "attr_name": row["attr_name"] or "",
-                "attr_description": row["attr_description"] or "",
-                "col_id": row["col_id"],
-                "col_name": row["col_name"] or "",
-                "table_id": row["table_id"],
-                "table_name": row["table_name"] or "",
-                "schema_name": row["schema_name"] or "",
-                "database_name": row["database_name"] or "",
-                "term_name": row["term_name"] or "",
-                "datatype": row["datatype"] or "",
-            },
-        )
+        column = contexts.get(picked[row["attr_id"]], {})
+        database = column.get("database_name")
+        if database_name is not None and database != database_name:
+            database = None
+        result[row["attr_id"]] = {
+            "attr_name": row["attr_name"] or "",
+            "attr_description": row["attr_description"] or "",
+            "col_id": column.get("col_id"),
+            "col_name": column.get("col_name") or "",
+            "table_id": column.get("table_id"),
+            "table_name": column.get("table_name") or "",
+            "schema_name": column.get("schema_name") or "",
+            "database_name": database or "",
+            "term_name": min(row["terms"], default=None) or "",
+            "datatype": row["datatype"] or "",
+        }
     return result
+
+
+def _column_contexts(column_ids: list[str]) -> dict[str, dict[str, Any]]:
+    """Column id to its name and its table, schema and database names."""
+    return {
+        row["col_id"]: row
+        for row in cypher.read_rows(
+            "UNWIND $rows AS column_id\n"
+            "MATCH (c:Column {id: column_id})\n"
+            "MATCH (x:Table)-[:CONTAINS]->(c)\n"
+            "MATCH (s:Schema)-[:CONTAINS]->(x)\n"
+            "MATCH (d:Database)-[:CONTAINS]->(s)\n"
+            "RETURN c.id AS col_id, c.name AS col_name, x.id AS table_id,\n"
+            "  x.name AS table_name, s.name AS schema_name,\n"
+            "  d.name AS database_name",
+            sorted(set(column_ids)),
+        )
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -406,33 +361,17 @@ def fetch_attr_column_contexts(
 
 
 def column_participates_in_semantic_fk(col_id: str) -> bool:
-    """Whether *col_id* is already known to the FK graph, on either side.
-
-    True if the column is itself an FK-holder (outgoing ``SEMANTIC_FK``) or is
-    the referenced/identity side of one (its own ``ColumnAttribute``, via
-    ``HAS_ATTRIBUTE``, is the target of some other column's ``SEMANTIC_FK``).
-    Used to scope the join-path check to columns ingestion already treats as
-    FK-shaped, rather than flagging arbitrary equality joins (date ranges,
-    status matches, business logic) the catalog was never meant to model.
-    """
+    """Whether *col_id* has an outgoing ``SEMANTIC_FK``, or has a
+    ColumnAttribute some column's ``SEMANTIC_FK`` points at."""
     if not col_id:
         return False
-    direct = (
-        select(literal(1)).where(s.column__semantic_fk.c.column_id == col_id).exists()
+    rows = cypher.read(
+        "MATCH (c:Column {id: $col_id})\n"
+        "RETURN EXISTS { MATCH (c)-[:SEMANTIC_FK]->(:ColumnAttribute) }\n"
+        "  OR EXISTS { MATCH (c)-[:HAS_ATTRIBUTE]->(a:ColumnAttribute)\n"
+        "    MATCH (:Column)-[:SEMANTIC_FK]->(a) } AS participates",
+        col_id=col_id,
     )
-    via_attribute = (
-        select(literal(1))
-        .select_from(
-            s.column__has_attribute.join(
-                s.column__semantic_fk,
-                s.column__semantic_fk.c.attribute_id
-                == s.column__has_attribute.c.attribute_id,
-            )
-        )
-        .where(s.column__has_attribute.c.column_id == col_id)
-        .exists()
-    )
-    rows = store().query_read(select(or_(direct, via_attribute).label("participates")))
     return bool(rows and rows[0]["participates"])
 
 
@@ -444,271 +383,168 @@ def column_participates_in_semantic_fk(col_id: str) -> bool:
 def find_unlinked_fk_columns(
     database_name: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Columns carrying neither a SEMANTIC_FK nor a HAS_ATTRIBUTE link.
+    """Columns with neither a ``SEMANTIC_FK`` nor a ``HAS_ATTRIBUTE``, in no
+    order: the work list for FK resolution, one database's with
+    *database_name*.
 
-    The work list for FK resolution. Scoped to one database when asked, for the
-    same reason as ``fetch_all_tables_without_term``: several databases share a
-    store, and a compile pass tags its output with one database's name.
-
-    When *database_name* is provided, only columns belonging to that database
-    are returned. Multiple databases can be co-resident in the same store, so
-    scoping keeps each compile pass' FK-resolution isolated to a single
-    database. When omitted, every unlinked FK column is returned.
-
-    ``fk_target_col_id`` comes from an outer join, so a column with no declared
-    foreign key still appears with ``None`` — those are exactly the ones the
-    semantic resolver is for.
+    One row per declared foreign key of the column, ``fk_target_col_id``
+    naming its target, or one with ``None`` when it declares none.
     """
-    statement = (
-        select(
-            s.catalog_column.c.id,
-            s.catalog_column.c.name,
-            s.catalog_column.c.description,
-            s.catalog_column.c.sample_values,
-            s.catalog_column.c.distinct_values,
-            s.catalog_column.c.data_type,
-            s.catalog_column.c.is_unique,
-            s.catalog_table.c.id.label("table_id"),
-            s.catalog_table.c.name.label("table_name"),
-            s.catalog_schema.c.name.label("schema_name"),
-            s.column__foreign_key.c.target_column_id.label("fk_target_col_id"),
-        )
-        .select_from(
-            s.catalog_column.join(
-                s.catalog_table, s.catalog_table.c.id == s.catalog_column.c.table_id
-            )
-            .join(
-                s.catalog_schema,
-                s.catalog_schema.c.id == s.catalog_table.c.schema_id,
-            )
-            .outerjoin(
-                s.column__foreign_key,
-                s.column__foreign_key.c.source_column_id == s.catalog_column.c.id,
-            )
-        )
-        .where(
-            ~select(s.column__semantic_fk.c.attribute_id)
-            .where(s.column__semantic_fk.c.column_id == s.catalog_column.c.id)
-            .exists(),
-            ~select(s.column__has_attribute.c.attribute_id)
-            .where(s.column__has_attribute.c.column_id == s.catalog_column.c.id)
-            .exists(),
-        )
+    database = "{name: $database_name}" if database_name is not None else ""
+    parameters = {"database_name": database_name} if database_name is not None else {}
+    return cypher.read(
+        f"MATCH (d:Database {database})\n"
+        "MATCH (d)-[:CONTAINS]->(s:Schema)\n"
+        "MATCH (s)-[:CONTAINS]->(x:Table)\n"
+        "MATCH (x)-[:CONTAINS]->(c:Column)\n"
+        "WHERE NOT EXISTS { MATCH (c)-[:SEMANTIC_FK]->(:ColumnAttribute) }\n"
+        "  AND NOT EXISTS { MATCH (c)-[:HAS_ATTRIBUTE]->(:ColumnAttribute) }\n"
+        "OPTIONAL MATCH (c)-[:FOREIGN_KEY]->(o:Column)\n"
+        "RETURN c.id AS id, c.name AS name, c.description AS description,\n"
+        "  c.sample_values AS sample_values,\n"
+        "  c.distinct_values AS distinct_values, c.data_type AS data_type,\n"
+        "  c.is_unique AS is_unique, x.id AS table_id, x.name AS table_name,\n"
+        "  s.name AS schema_name, o.id AS fk_target_col_id",
+        **parameters,
     )
-    if database_name is not None:
-        statement = statement.where(
-            s.catalog_schema.c.database_id.in_(
-                select(s.catalog_database.c.id).where(
-                    s.catalog_database.c.name == database_name
-                )
-            )
-        )
-
-    return [dict(r) for r in store().query_read(statement)]
 
 
 def fetch_value_key_candidates(database_name: str) -> list[dict[str, Any]]:
-    """Every column of *database_name* a semantic FK may point at.
+    """Every column of *database_name* a semantic FK may point at: one that
+    has a ColumnAttribute and was profiled unique, and is not tagged ``PII``.
 
-    The same targets the vector search allows: a column that owns a
-    ColumnAttribute and was profiled unique. One row per column, carrying the
-    attribute to link to (the lowest id when it owns several) and its stored
-    ``distinct_values``, which is ``None`` until a probe has written them.
-
-    A column tagged ``PII`` is never a candidate, whatever its profile says: a
-    candidate without stored values gets them probed from the warehouse.
-
-    Rows carry ``attribute_id``, ``column_id``, ``column_name``, ``data_type``,
-    ``distinct_values``, ``table_id``, ``table_name`` and ``schema_name``.
+    One row per column, by table name, column name, then column id, with the
+    lowest-id attribute it has and its stored ``distinct_values``, ``None``
+    until a probe wrote them. Rows carry ``attribute_id``, ``column_id``,
+    ``column_name``, ``data_type``, ``distinct_values``, ``table_id``,
+    ``table_name`` and ``schema_name``.
     """
-    pii_tagged = (
-        select(literal(1))
-        .select_from(s.tag_target.join(s.tag, s.tag.c.id == s.tag_target.c.tag_id))
-        .where(
-            s.tag_target.c.column_id == s.catalog_column.c.id,
-            func.lower(func.trim(s.tag.c.name)) == PII_TAG_NAME.lower(),
-        )
-        .exists()
+    rows = cypher.read(
+        "MATCH (a:ColumnAttribute)\n"
+        "WITH a MATCH (c:Column)-[:HAS_ATTRIBUTE]->(a)\n"
+        # The filter in a WITH of its own: as the MATCH's WHERE, before the
+        # aggregation, relate 1.4.0 takes 65 ms here instead of 3.
+        "WITH c, a WHERE c.is_unique = true\n"
+        "WITH c, min(a.id) AS attribute_id\n"
+        f"{_COLUMN_IN_DATABASE}"
+        "RETURN attribute_id, c.id AS column_id,\n"
+        "  c.name AS column_name, c.data_type AS data_type,\n"
+        "  c.distinct_values AS distinct_values, x.id AS table_id,\n"
+        "  x.name AS table_name, s.name AS schema_name,\n"
+        "  [(c)-[:TAGGED]->(g:Tag) | g.name] AS tags\n"
+        "ORDER BY table_name, column_name, column_id",
+        database_name=database_name,
     )
-    statement = (
-        select(
-            func.min(s.column__has_attribute.c.attribute_id).label("attribute_id"),
-            s.catalog_column.c.id.label("column_id"),
-            s.catalog_column.c.name.label("column_name"),
-            s.catalog_column.c.data_type,
-            s.catalog_column.c.distinct_values,
-            s.catalog_table.c.id.label("table_id"),
-            s.catalog_table.c.name.label("table_name"),
-            s.catalog_schema.c.name.label("schema_name"),
-        )
-        .select_from(
-            s.column__has_attribute.join(
-                s.catalog_column,
-                s.catalog_column.c.id == s.column__has_attribute.c.column_id,
-            )
-            .join(s.catalog_table, s.catalog_table.c.id == s.catalog_column.c.table_id)
-            .join(
-                s.catalog_schema, s.catalog_schema.c.id == s.catalog_table.c.schema_id
-            )
-            .join(
-                s.catalog_database,
-                s.catalog_database.c.id == s.catalog_schema.c.database_id,
-            )
-        )
-        .where(
-            s.catalog_database.c.name == database_name,
-            s.catalog_column.c.is_unique.is_(True),
-            ~pii_tagged,
-        )
-        .group_by(
-            s.catalog_column.c.id,
-            s.catalog_table.c.id,
-            s.catalog_schema.c.name,
-        )
-        .order_by(s.catalog_table.c.name, s.catalog_column.c.name)
-    )
-    return [dict(row) for row in store().query_read(statement)]
+    found = []
+    for row in rows:
+        # MySQL's lower(trim(name)): spaces only are trimmed.
+        if any((name or "").strip(" ").lower() == _PII for name in row.pop("tags")):
+            continue
+        found.append(row)
+    return found
 
 
 def fetch_attributes_to_describe(database_name: str) -> list[dict[str, Any]]:
-    """Every semantic ColumnAttribute of *database_name* with no description yet.
+    """Every ``semantic`` ColumnAttribute of *database_name* with no
+    description yet, one row per column that has it, by table name, then
+    ordinal position (none first), then attribute and column id.
 
-    One row per attribute, joined to its owning column, table and Term, with
-    everything a description is written from: ``attribute_id``,
-    ``attribute_name``, ``term_name``, ``term_description``, ``table_id``,
-    ``table_name``, ``table_description``, ``column_id``, ``column_name``,
+    Rows carry ``attribute_id``, ``attribute_name``, ``term_name``,
+    ``term_description``, ``table_id``, ``table_name``,
+    ``table_description``, ``column_id``, ``column_name``,
     ``column_description``, ``data_type``, ``sample_values``, ``format`` and
     ``family_prefix``.
     """
-    blank = func.trim(func.coalesce(s.column_attribute.c.description, "")) == ""
-    statement = (
-        select(
-            s.column_attribute.c.id.label("attribute_id"),
-            s.column_attribute.c.name.label("attribute_name"),
-            s.term.c.name.label("term_name"),
-            s.term.c.description.label("term_description"),
-            s.catalog_table.c.id.label("table_id"),
-            s.catalog_table.c.name.label("table_name"),
-            s.catalog_table.c.description.label("table_description"),
-            s.catalog_column.c.id.label("column_id"),
-            s.catalog_column.c.name.label("column_name"),
-            s.catalog_column.c.description.label("column_description"),
-            s.catalog_column.c.data_type,
-            s.catalog_column.c.sample_values,
-            s.catalog_column.c.format,
-            attribute_family_prefix(s.column_attribute.c.id).label("family_prefix"),
-        )
-        .select_from(
-            s.column_attribute.join(
-                s.column__has_attribute,
-                s.column__has_attribute.c.attribute_id == s.column_attribute.c.id,
-            )
-            .join(
-                s.catalog_column,
-                s.catalog_column.c.id == s.column__has_attribute.c.column_id,
-            )
-            .join(s.catalog_table, s.catalog_table.c.id == s.catalog_column.c.table_id)
-            .join(
-                s.catalog_schema, s.catalog_schema.c.id == s.catalog_table.c.schema_id
-            )
-            .join(
-                s.catalog_database,
-                s.catalog_database.c.id == s.catalog_schema.c.database_id,
-            )
-            .join(
-                s.column_attribute__term,
-                s.column_attribute__term.c.attribute_id == s.column_attribute.c.id,
-            )
-            .join(s.term, s.term.c.id == s.column_attribute__term.c.term_id)
-        )
-        .where(
-            s.catalog_database.c.name == database_name,
-            s.column_attribute.c.source == SEMANTIC_SOURCE,
-            blank,
-        )
-        .order_by(s.catalog_table.c.name, s.catalog_column.c.ordinal_position)
+    rows = cypher.read(
+        "MATCH (a:ColumnAttribute {source: $semantic})\n"
+        # A superset of the blank ones: Cypher's trim takes all whitespace.
+        "WHERE a.description IS NULL OR trim(a.description) = ''\n"
+        "WITH a MATCH (c:Column)-[:HAS_ATTRIBUTE]->(a)\n"
+        f"{_COLUMN_IN_DATABASE}"
+        "MATCH (a)-[:PROPERTY_OF]->(t:Term)\n"
+        "RETURN a.id AS attribute_id, a.name AS attribute_name,\n"
+        "  a.description AS description,\n"
+        "  t.name AS term_name, t.description AS term_description,\n"
+        "  x.id AS table_id, x.name AS table_name,\n"
+        "  x.description AS table_description, c.id AS column_id,\n"
+        "  c.name AS column_name, c.description AS column_description,\n"
+        "  c.data_type AS data_type, c.sample_values AS sample_values,\n"
+        "  c.format AS format, c.ordinal_position AS ordinal_position,\n"
+        f"  {ATTRIBUTE_FAMILY_PREFIXES} AS family_prefixes\n"
+        "ORDER BY table_name, "
+        f"{cypher.nulls_first('ordinal_position')}, attribute_id, column_id",
+        database_name=database_name,
+        semantic=SEMANTIC_SOURCE,
     )
-    return [dict(row) for row in store().query_read(statement)]
+    found = []
+    for row in rows:
+        if not _blank(row.pop("description")):
+            continue
+        del row["ordinal_position"]
+        prefixes = [p for p in row.pop("family_prefixes") if p is not None]
+        row["family_prefix"] = min(prefixes, default=None)
+        found.append(row)
+    return found
 
 
 def fetch_semantic_fk_ends(database_name: str) -> list[dict[str, Any]]:
-    """Both ends of every SEMANTIC_FK whose source column is in *database_name*.
+    """Both ends of every SEMANTIC_FK whose source column is in
+    *database_name*: one row per column that has the referenced attribute, by
+    source table name, source column name, then the ids.
 
     Rows carry ``source_column_id``, ``source_table_name``,
-    ``source_column_name``, ``target_attribute_id``, ``target_table_name`` and
-    ``target_column_name`` — the target being the column that owns the
-    referenced attribute.
+    ``source_column_name``, ``target_attribute_id``, ``target_table_name``
+    and ``target_column_name``.
     """
-    source_column = s.catalog_column.alias("fk_end_source_column")
-    source_table = s.catalog_table.alias("fk_end_source_table")
-    source_schema = s.catalog_schema.alias("fk_end_source_schema")
-    target_column = s.catalog_column.alias("fk_end_target_column")
-    target_table = s.catalog_table.alias("fk_end_target_table")
-    statement = (
-        select(
-            source_column.c.id.label("source_column_id"),
-            source_table.c.name.label("source_table_name"),
-            source_column.c.name.label("source_column_name"),
-            s.column__semantic_fk.c.attribute_id.label("target_attribute_id"),
-            target_table.c.name.label("target_table_name"),
-            target_column.c.name.label("target_column_name"),
-        )
-        .select_from(
-            s.column__semantic_fk.join(
-                source_column, source_column.c.id == s.column__semantic_fk.c.column_id
-            )
-            .join(source_table, source_table.c.id == source_column.c.table_id)
-            .join(source_schema, source_schema.c.id == source_table.c.schema_id)
-            .join(
-                s.catalog_database,
-                s.catalog_database.c.id == source_schema.c.database_id,
-            )
-            .join(
-                s.column__has_attribute,
-                s.column__has_attribute.c.attribute_id
-                == s.column__semantic_fk.c.attribute_id,
-            )
-            .join(
-                target_column,
-                target_column.c.id == s.column__has_attribute.c.column_id,
-            )
-            .join(target_table, target_table.c.id == target_column.c.table_id)
-        )
-        .where(s.catalog_database.c.name == database_name)
-        .order_by(source_table.c.name, source_column.c.name)
+    rows = cypher.read(
+        "MATCH (a:ColumnAttribute)\n"
+        "WITH a MATCH (c:Column)-[:SEMANTIC_FK]->(a)\n"
+        f"{_COLUMN_IN_DATABASE}"
+        "MATCH (o:Column)-[:HAS_ATTRIBUTE]->(a)\n"
+        "MATCH (y:Table {id: o.table_id})\n"
+        "RETURN c.id AS source_column_id, x.name AS source_table_name,\n"
+        "  c.name AS source_column_name, a.id AS target_attribute_id,\n"
+        "  y.name AS target_table_name, o.name AS target_column_name,\n"
+        "  o.id AS target_column_id\n"
+        "ORDER BY source_table_name, source_column_name, source_column_id,\n"
+        "  target_attribute_id, target_column_id",
+        database_name=database_name,
     )
-    return [dict(row) for row in store().query_read(statement)]
+    for row in rows:
+        del row["target_column_id"]
+    return rows
 
 
 def store_attribute_descriptions(descriptions: dict[str, str]) -> int:
-    """Write descriptions onto attributes that still have none.
+    """Write descriptions, keyed by attribute id, onto attributes that still
+    have none, and return how many were written.
 
-    Keyed by attribute id. An attribute described in the meantime — by a person
-    editing it while a compile runs — keeps its description. Returns the number
-    of attributes written.
+    An attribute described in the meantime, by a person editing it while a
+    compile runs, keeps its description; a missing id is skipped.
     """
     if not descriptions:
         return 0
-    attribute = s.column_attribute
-    rows = store().query_write(
-        update(attribute)
-        .where(
-            attribute.c.id.in_(list(descriptions)),
-            func.trim(func.coalesce(attribute.c.description, "")) == "",
+    written = 0
+    for batch in cypher.batches(list(descriptions)):
+        rows = cypher.read_rows(
+            "UNWIND $rows AS attr_id\n"
+            "MATCH (a:ColumnAttribute {id: attr_id})\n"
+            "RETURN attr_id, a.description AS description",
+            batch,
         )
-        .values(
-            description=case(
-                {
-                    attr_id: literal(text, attribute.c.description.type)
-                    for attr_id, text in descriptions.items()
-                },
-                value=attribute.c.id,
-                else_=attribute.c.description,
-            )
+        blank = [
+            {"id": row["attr_id"], "description": descriptions[row["attr_id"]]}
+            for row in rows
+            if _blank(row["description"])
+        ]
+        cypher.write_rows(
+            "UNWIND $rows AS row\n"
+            "MATCH (a:ColumnAttribute {id: row.id})\n"
+            + cypher.changing("a", "SET a.description = row.description"),
+            blank,
         )
-        .returning(attribute.c.id)
-    )
-    return len(rows)
+        written += len(blank)
+    return written
 
 
 def _same_database(src_column_id: str, tgt_attr_id: str) -> bool:
@@ -721,16 +557,12 @@ def _same_database(src_column_id: str, tgt_attr_id: str) -> bool:
 
 
 def merge_semantic_fk(src_column_id: str, tgt_attr_id: str) -> bool:
-    """Point a column at the attribute it references. Idempotent.
+    """Point a column at the attribute it references, ``use_in_join_paths``
+    true on a new link and kept on an existing one. Idempotent.
 
-    Refuses — writes nothing, returns ``False`` — when the two belong to
-    different ingested databases. This is the one place a ``SEMANTIC_FK``
-    edge is created, so it is the one place that has to enforce that it never
-    crosses a database boundary: a path built from such an edge would later
-    name a table that doesn't exist in the query's target database. Enforcing
-    it here, rather than in each caller, means every writer — compilation,
-    test fixtures, dev tooling — gets the guarantee for free instead of having
-    to remember to check first.
+    Refuses, writing nothing and returning ``False``, when the two belong to
+    different databases: this is the one place a ``SEMANTIC_FK`` is created,
+    so the one place that keeps it inside a database.
     """
     if not _same_database(src_column_id, tgt_attr_id):
         logger.warning(
@@ -739,81 +571,46 @@ def merge_semantic_fk(src_column_id: str, tgt_attr_id: str) -> bool:
             tgt_attr_id,
         )
         return False
-    store().query_write(
-        insert(s.column__semantic_fk)
-        .values(column_id=src_column_id, attribute_id=tgt_attr_id)
-        .on_conflict_do_nothing()
+    cypher.write(
+        "MATCH (c:Column {id: $column_id})\n"
+        "MATCH (a:ColumnAttribute {id: $attribute_id})\n"
+        "MERGE (c)-[r:SEMANTIC_FK]->(a)\n"
+        "ON CREATE SET r.use_in_join_paths = true, r += $prov",
+        column_id=src_column_id,
+        attribute_id=tgt_attr_id,
     )
     return True
 
 
 def fetch_semantic_fk_join_groups(database_name: str) -> list[dict[str, Any]]:
-    """Return semantic FKs with the context needed to choose one join default."""
-    source_column = s.catalog_column.alias("join_default_source_column")
-    source_table = s.catalog_table.alias("join_default_source_table")
-    source_schema = s.catalog_schema.alias("join_default_source_schema")
-    source_database = s.catalog_database.alias("join_default_source_database")
-    target_column = s.catalog_column.alias("join_default_target_column")
-    target_table = s.catalog_table.alias("join_default_target_table")
-    target_schema = s.catalog_schema.alias("join_default_target_schema")
-
-    statement = (
-        select(
-            source_table.c.id.label("source_table_id"),
-            source_table.c.name.label("source_table_name"),
-            source_table.c.description.label("source_table_description"),
-            source_schema.c.name.label("source_schema_name"),
-            source_column.c.id.label("source_column_id"),
-            source_column.c.name.label("source_column_name"),
-            source_column.c.description.label("source_column_description"),
-            s.column__semantic_fk.c.attribute_id.label("target_attribute_id"),
-            s.column_attribute.c.name.label("target_attribute_name"),
-            s.column_attribute.c.description.label("target_attribute_description"),
-            target_table.c.id.label("target_table_id"),
-            target_table.c.name.label("target_table_name"),
-            target_table.c.description.label("target_table_description"),
-            target_schema.c.name.label("target_schema_name"),
-            target_column.c.id.label("target_column_id"),
-            target_column.c.name.label("target_column_name"),
-            target_column.c.description.label("target_column_description"),
-            s.column__semantic_fk.c.use_in_join_paths,
-        )
-        .select_from(
-            s.column__semantic_fk.join(
-                source_column,
-                source_column.c.id == s.column__semantic_fk.c.column_id,
-            )
-            .join(source_table, source_table.c.id == source_column.c.table_id)
-            .join(source_schema, source_schema.c.id == source_table.c.schema_id)
-            .join(
-                source_database,
-                source_database.c.id == source_schema.c.database_id,
-            )
-            .join(
-                s.column_attribute,
-                s.column_attribute.c.id == s.column__semantic_fk.c.attribute_id,
-            )
-            .join(
-                s.column__has_attribute,
-                s.column__has_attribute.c.attribute_id
-                == s.column__semantic_fk.c.attribute_id,
-            )
-            .join(
-                target_column,
-                target_column.c.id == s.column__has_attribute.c.column_id,
-            )
-            .join(target_table, target_table.c.id == target_column.c.table_id)
-            .join(target_schema, target_schema.c.id == target_table.c.schema_id)
-        )
-        .where(source_database.c.name == database_name)
-        .order_by(
-            source_table.c.id,
-            s.column__semantic_fk.c.attribute_id,
-            func.lower(source_column.c.name),
-            source_column.c.id,
-        )
+    """Semantic FKs whose source column is in *database_name*, with the
+    context needed to choose one join default: one row per column that has
+    the referenced attribute. By source table id, attribute id, lowered
+    source column name, source column id, then target column id."""
+    return cypher.read(
+        "MATCH (a:ColumnAttribute)\n"
+        "WITH a MATCH (c:Column)-[r:SEMANTIC_FK]->(a)\n"
+        f"{_COLUMN_IN_DATABASE}"
+        "MATCH (o:Column)-[:HAS_ATTRIBUTE]->(a)\n"
+        "MATCH (y:Table {id: o.table_id})\n"
+        "MATCH (ys:Schema {id: y.schema_id})\n"
+        "RETURN x.id AS source_table_id, x.name AS source_table_name,\n"
+        "  x.description AS source_table_description,\n"
+        "  s.name AS source_schema_name, c.id AS source_column_id,\n"
+        "  c.name AS source_column_name,\n"
+        "  c.description AS source_column_description,\n"
+        "  a.id AS target_attribute_id, a.name AS target_attribute_name,\n"
+        "  a.description AS target_attribute_description,\n"
+        "  y.id AS target_table_id, y.name AS target_table_name,\n"
+        "  y.description AS target_table_description,\n"
+        "  ys.name AS target_schema_name, o.id AS target_column_id,\n"
+        "  o.name AS target_column_name,\n"
+        "  o.description AS target_column_description,\n"
+        f"  {_USED} AS use_in_join_paths\n"
+        "ORDER BY source_table_id, target_attribute_id,\n"
+        "  toLower(source_column_name), source_column_id, target_column_id",
+        database_name=database_name,
     )
-    return [dict(row) for row in store().query_read(statement)]
 
 
 def set_semantic_fk_join_default(
@@ -821,56 +618,27 @@ def set_semantic_fk_join_default(
     target_attribute_id: str,
     selected_column_id: str,
 ) -> None:
-    """Atomically enable one semantic FK in a source-table/target group."""
-    source_column_ids = select(s.catalog_column.c.id).where(
-        s.catalog_column.c.table_id == source_table_id
-    )
-    statement = (
-        update(s.column__semantic_fk)
-        .where(
-            s.column__semantic_fk.c.attribute_id == target_attribute_id,
-            s.column__semantic_fk.c.column_id.in_(source_column_ids),
-        )
-        .values(
-            use_in_join_paths=case(
-                (
-                    s.column__semantic_fk.c.column_id == selected_column_id,
-                    True,
-                ),
-                else_=False,
+    """Of the semantic FKs from the columns of *source_table_id* to
+    *target_attribute_id*, let only *selected_column_id*'s be used in join
+    paths. One transaction: raises ``ValueError``, changing nothing, when the
+    selected column has no such FK."""
+    with graph_transaction():
+        updated = cypher.write(
+            "MATCH (a:ColumnAttribute {id: $attribute_id})\n"
+            "MATCH (c:Column)-[r:SEMANTIC_FK]->(a)\n"
+            "WHERE c.table_id = $table_id\n"
+            + cypher.changing(
+                "r", "SET r.use_in_join_paths = (c.id = $selected_column_id)"
             )
+            + "\nRETURN c.id AS column_id",
+            attribute_id=target_attribute_id,
+            table_id=source_table_id,
+            selected_column_id=selected_column_id,
         )
-        .returning(s.column__semantic_fk.c.column_id)
-    )
-    with write_transaction():
-        updated = store().query_write(statement)
         if selected_column_id not in {row["column_id"] for row in updated}:
             raise ValueError(
                 "Selected semantic FK column does not belong to the requested group"
             )
-
-
-def _column_path_select(link_table):
-    """Column with its full catalog path, joined through *link_table*."""
-    return select(
-        link_table.c.attribute_id.label("attr_id"),
-        s.catalog_column.c.id,
-        s.catalog_column.c.name.label("column_name"),
-        s.catalog_table.c.id.label("table_id"),
-        s.catalog_table.c.name.label("table_name"),
-        s.catalog_schema.c.id.label("schema_id"),
-        s.catalog_database.c.id.label("db_id"),
-    ).select_from(
-        link_table.join(
-            s.catalog_column, s.catalog_column.c.id == link_table.c.column_id
-        )
-        .join(s.catalog_table, s.catalog_table.c.id == s.catalog_column.c.table_id)
-        .join(s.catalog_schema, s.catalog_schema.c.id == s.catalog_table.c.schema_id)
-        .join(
-            s.catalog_database,
-            s.catalog_database.c.id == s.catalog_schema.c.database_id,
-        )
-    )
 
 
 def _column_path_dict(row: dict[str, Any]) -> dict[str, Any]:
@@ -890,39 +658,41 @@ def fetch_column_attribute_columns_map(
 ) -> dict[str, dict[str, Any]]:
     """``attr_id -> {primary_column, referenced_columns}``.
 
-    The primary column *has* the attribute; the referenced columns point at it.
-    Every requested id gets an entry, defaulted rather than omitted, so callers
-    need no ``.get`` dance.
-
-    ``primary_column`` keeps the **first** row and ignores later ones, ordered
-    by column id so "first" is the same first each time.
+    The primary column is the lowest-id column that *has* the attribute; the
+    referenced columns point at it, by table name, column name, then id.
+    Every requested id gets an entry, defaulted rather than omitted.
     """
     if not attr_ids:
         return {}
-
     ids = list(attr_ids)
-    primary = store().query_read(
-        _column_path_select(s.column__has_attribute)
-        .where(s.column__has_attribute.c.attribute_id.in_(ids))
-        .order_by(s.catalog_column.c.id)
+    rows = cypher.read_rows(
+        "UNWIND $rows AS attr_id\n"
+        "MATCH (a:ColumnAttribute {id: attr_id})\n"
+        "MATCH (c:Column)-[r:HAS_ATTRIBUTE|SEMANTIC_FK]->(a)\n"
+        "MATCH (x:Table)-[:CONTAINS]->(c)\n"
+        "MATCH (s:Schema)-[:CONTAINS]->(x)\n"
+        "RETURN attr_id, type(r) AS link, c.id AS id, c.name AS column_name,\n"
+        "  x.id AS table_id, x.name AS table_name, s.id AS schema_id,\n"
+        "  s.database_id AS db_id",
+        list(dict.fromkeys(ids)),
     )
-    referenced = store().query_read(
-        _column_path_select(s.column__semantic_fk)
-        .where(s.column__semantic_fk.c.attribute_id.in_(ids))
-        .order_by(s.catalog_table.c.name, s.catalog_column.c.name)
-    )
-
     result: dict[str, dict[str, Any]] = {
         attr_id: {"primary_column": None, "referenced_columns": []} for attr_id in ids
     }
-    for row in primary:
-        entry = result.get(row["attr_id"])
-        if entry is not None and entry["primary_column"] is None:
+    owners = sorted(
+        (row for row in rows if row["link"] == graph_schema.HAS_ATTRIBUTE),
+        key=lambda row: row["id"],
+    )
+    for row in owners:
+        entry = result[row["attr_id"]]
+        if entry["primary_column"] is None:
             entry["primary_column"] = _column_path_dict(row)
-    for row in referenced:
-        entry = result.get(row["attr_id"])
-        if entry is not None:
-            entry["referenced_columns"].append(_column_path_dict(row))
+    referrers = sorted(
+        (row for row in rows if row["link"] == graph_schema.SEMANTIC_FK),
+        key=lambda row: (row["table_name"], row["column_name"], row["id"]),
+    )
+    for row in referrers:
+        result[row["attr_id"]]["referenced_columns"].append(_column_path_dict(row))
     return result
 
 
@@ -930,47 +700,28 @@ def fetch_column_attribute_columns_map(
 # Join path traversal
 # ---------------------------------------------------------------------------
 
-_fk_column = s.catalog_column.alias("join_fk_column")
-_fk_table = s.catalog_table.alias("join_fk_table")
-_fk_schema = s.catalog_schema.alias("join_fk_schema")
-_owner_column = s.catalog_column.alias("join_owner_column")
-_owner_table = s.catalog_table.alias("join_owner_table")
-_owner_schema = s.catalog_schema.alias("join_owner_schema")
 
-_SEMANTIC_TABLE_EDGES = (
-    select(
-        _fk_table.c.id.label("fk_table_id"),
-        _fk_column.c.id.label("fk_column_id"),
-        _owner_table.c.id.label("owner_table_id"),
-        _owner_column.c.id.label("owner_column_id"),
-        (_owner_column.c.name == any_(_owner_table.c.pk)).label("owner_is_pk"),
+def _semantic_table_edges(database_id: str) -> list[dict[str, Any]]:
+    """Every usable SEMANTIC_FK of the database as a table edge, each once:
+    ``fk_table_id``, ``fk_column_id``, ``owner_table_id``,
+    ``owner_column_id`` and ``owner_is_pk``, whether the owning column is in
+    its table's declared primary key."""
+    return cypher.read(
+        "MATCH (a:ColumnAttribute)\n"
+        "WITH a MATCH (c:Column)-[r:SEMANTIC_FK]->(a)\n"
+        f"WHERE {_USED}\n"
+        "MATCH (x:Table {id: c.table_id})\n"
+        "MATCH (s:Schema {id: x.schema_id})\n"
+        "WHERE s.database_id = $database_id\n"
+        "MATCH (o:Column)-[:HAS_ATTRIBUTE]->(a)\n"
+        "MATCH (y:Table {id: o.table_id})\n"
+        "MATCH (ys:Schema {id: y.schema_id})\n"
+        "WHERE ys.database_id = $database_id\n"
+        "RETURN DISTINCT x.id AS fk_table_id, c.id AS fk_column_id,\n"
+        "  y.id AS owner_table_id, o.id AS owner_column_id,\n"
+        "  o.name IN coalesce(y.pk, []) AS owner_is_pk",
+        database_id=database_id,
     )
-    .select_from(
-        s.column__semantic_fk.join(
-            _fk_column,
-            _fk_column.c.id == s.column__semantic_fk.c.column_id,
-        )
-        .join(_fk_table, _fk_table.c.id == _fk_column.c.table_id)
-        .join(_fk_schema, _fk_schema.c.id == _fk_table.c.schema_id)
-        .join(
-            s.column__has_attribute,
-            s.column__has_attribute.c.attribute_id
-            == s.column__semantic_fk.c.attribute_id,
-        )
-        .join(
-            _owner_column,
-            _owner_column.c.id == s.column__has_attribute.c.column_id,
-        )
-        .join(_owner_table, _owner_table.c.id == _owner_column.c.table_id)
-        .join(_owner_schema, _owner_schema.c.id == _owner_table.c.schema_id)
-    )
-    .where(
-        _fk_schema.c.database_id == bindparam("database_id"),
-        _owner_schema.c.database_id == bindparam("database_id"),
-        s.column__semantic_fk.c.use_in_join_paths.is_(True),
-    )
-    .distinct()
-)
 
 
 def _find_table_join_hops(
@@ -978,29 +729,16 @@ def _find_table_join_hops(
     dest_table_id: str,
     database_id: str,
 ) -> list[tuple[str, str]]:
-    """Find table-to-table joins, oriented from anchor table to destination.
+    """Table-to-table joins from the anchor table to the destination, as
+    ``(source column id, target column id)`` hops; ``[]`` for none.
 
-    Each semantic relationship becomes a table edge whose payload is the
-    actual FK/owner column pair, letting input column choice be irrelevant.
-    The FK -> owner direction is always a real join (that is what a foreign
-    key means) and is added both ways. The reverse, owner -> FK, is only
-    added when the owner column is the owner table's own declared primary
-    key — i.e. a genuine identity, not just any attribute two unrelated FK
-    columns happen to share. Without that check, two FK columns referencing
-    the same non-identity attribute (e.g. two different tables' FKs into a
-    shared, non-PK status-code column) would read as joinable to each other
-    through it, which is a fabricated join: the columns merely reference the
-    same thing, not each other. See :func:`find_shared_hub_bridge`, which
-    applies the identical PK-only discipline for the one case this still
-    can't reach (both endpoints are FK columns *into* the same identity hub,
-    so there's no forward edge on either side to start from).
+    A semantic FK is an edge from its column's table to the table of the
+    column that has the attribute, both ways when that column is its table's
+    declared primary key, one way otherwise: two FK columns that merely
+    reference one non-identity attribute do not join each other.
     """
-    rows = store().query_read(
-        _SEMANTIC_TABLE_EDGES,
-        {"database_id": database_id},
-    )
     adjacency: dict[str, list[tuple[str, str, str]]] = defaultdict(list)
-    for row in rows:
+    for row in _semantic_table_edges(database_id):
         fk_table_id = row["fk_table_id"]
         owner_table_id = row["owner_table_id"]
         if fk_table_id == owner_table_id:
@@ -1040,128 +778,100 @@ def _find_table_join_hops(
 
 
 def _table_database_id(table_id: str) -> str | None:
-    """The database a table belongs to, for scoping :func:`_find_table_join_hops`."""
-    rows = store().query_read(
-        select(s.catalog_schema.c.database_id)
-        .select_from(
-            s.catalog_table.join(
-                s.catalog_schema, s.catalog_table.c.schema_id == s.catalog_schema.c.id
-            )
-        )
-        .where(s.catalog_table.c.id == table_id)
+    """The database a table belongs to."""
+    rows = cypher.read(
+        "MATCH (x:Table {id: $table_id})\n"
+        "MATCH (s:Schema)-[:CONTAINS]->(x)\n"
+        "RETURN s.database_id AS database_id",
+        table_id=table_id,
     )
     return rows[0]["database_id"] if rows else None
 
 
-def _name_columns(node_ids: list[str]) -> dict[str, str]:
+def _names(label: str, node_ids: list[str]) -> dict[str, str]:
     if not node_ids:
         return {}
     return {
-        r["id"]: r["name"]
-        for r in store().query_read(
-            select(s.catalog_column.c.id, s.catalog_column.c.name).where(
-                s.catalog_column.c.id.in_(node_ids)
-            )
+        row["id"]: row["name"]
+        for row in cypher.read_rows(
+            f"UNWIND $rows AS id\nMATCH (n:{label} {{id: id}})\n"
+            "RETURN n.id AS id, n.name AS name",
+            list(dict.fromkeys(node_ids)),
         )
     }
 
 
-def _name_tables(node_ids: list[str]) -> dict[str, str]:
-    if not node_ids:
-        return {}
-    return {
-        r["id"]: r["name"]
-        for r in store().query_read(
-            select(s.catalog_table.c.id, s.catalog_table.c.name).where(
-                s.catalog_table.c.id.in_(node_ids)
-            )
-        )
+def _hop(
+    source_id: str,
+    target_id: str,
+    names: dict[str, str],
+    contexts: dict[str, dict[str, str]],
+    *,
+    databases: bool,
+) -> dict[str, str]:
+    source = contexts.get(source_id, {})
+    target = contexts.get(target_id, {})
+    hop = {
+        "source_database": source.get("database_name", ""),
+        "source_schema": source.get("schema_name", ""),
+        "source_table": source.get("table_name", ""),
+        "source_column": names.get(source_id, ""),
+        "target_database": target.get("database_name", ""),
+        "target_schema": target.get("schema_name", ""),
+        "target_table": target.get("table_name", ""),
+        "target_column": names.get(target_id, ""),
     }
+    if not databases:
+        del hop["source_database"], hop["target_database"]
+    return hop
 
 
 def find_connected_junction_tables(
     table_ids: list[str],
 ) -> tuple[list[dict], list[list[dict]]]:
-    """Return junction tables with a one-hop FK into any supplied table.
+    """Junction tables with a one-hop foreign key into any of *table_ids*.
 
-    Both declared ``FOREIGN_KEY`` edges and inferred ``SEMANTIC_FK`` edges
-    count. Each returned hop contains the exact source and target columns so
-    callers can safely expose the added table to SQL generation.
+    A declared ``FOREIGN_KEY`` from a junction column to a column of the
+    table counts, and so does a usable ``SEMANTIC_FK`` from a junction column
+    to an attribute a column of the table has, within one database. Returns
+    ``(junctions, paths)``: ``{id, name}`` per junction table, and a
+    one-hop path per link, by junction name and id, then column ids. Both
+    empty when the read fails.
     """
     kept_ids = list(dict.fromkeys(table_id for table_id in table_ids if table_id))
     if not kept_ids:
         return [], []
 
-    junction_column = s.catalog_column.alias("connected_junction_column")
-    junction_table = s.catalog_table.alias("connected_junction_table")
-    junction_schema = s.catalog_schema.alias("connected_junction_schema")
-    target_column = s.catalog_column.alias("connected_target_column")
-    target_table = s.catalog_table.alias("connected_target_table")
-    target_schema = s.catalog_schema.alias("connected_target_schema")
-
-    declared = (
-        select(
-            junction_table.c.id.label("junction_table_id"),
-            junction_table.c.name.label("junction_table_name"),
-            junction_column.c.id.label("source_column_id"),
-            target_column.c.id.label("target_column_id"),
-        )
-        .select_from(
-            s.column__foreign_key.join(
-                junction_column,
-                junction_column.c.id == s.column__foreign_key.c.source_column_id,
-            )
-            .join(junction_table, junction_table.c.id == junction_column.c.table_id)
-            .join(junction_schema, junction_schema.c.id == junction_table.c.schema_id)
-            .join(
-                target_column,
-                target_column.c.id == s.column__foreign_key.c.target_column_id,
-            )
-            .join(target_table, target_table.c.id == target_column.c.table_id)
-            .join(target_schema, target_schema.c.id == target_table.c.schema_id)
-        )
-        .where(
-            junction_table.c.is_junction_table,
-            target_table.c.id.in_(kept_ids),
-            junction_table.c.id != target_table.c.id,
-            junction_schema.c.database_id == target_schema.c.database_id,
-        )
+    junction = (
+        "MATCH (j:Table)-[:CONTAINS]->(jc)\n"
+        "WHERE j.is_junction_table = true AND j <> x\n"
+        "MATCH (js:Schema)-[:CONTAINS]->(j)\n"
+        "MATCH (xs:Schema)-[:CONTAINS]->(x)\n"
+        "WHERE js.database_id = xs.database_id\n"
+        "RETURN DISTINCT j.id AS junction_table_id, j.name AS junction_table_name,\n"
+        "  jc.id AS source_column_id, tc.id AS target_column_id"
     )
-
-    semantic_owner = s.column__has_attribute.alias("connected_semantic_owner")
-    semantic = (
-        select(
-            junction_table.c.id.label("junction_table_id"),
-            junction_table.c.name.label("junction_table_name"),
-            junction_column.c.id.label("source_column_id"),
-            target_column.c.id.label("target_column_id"),
-        )
-        .select_from(
-            s.column__semantic_fk.join(
-                junction_column,
-                junction_column.c.id == s.column__semantic_fk.c.column_id,
-            )
-            .join(junction_table, junction_table.c.id == junction_column.c.table_id)
-            .join(junction_schema, junction_schema.c.id == junction_table.c.schema_id)
-            .join(
-                semantic_owner,
-                semantic_owner.c.attribute_id == s.column__semantic_fk.c.attribute_id,
-            )
-            .join(target_column, target_column.c.id == semantic_owner.c.column_id)
-            .join(target_table, target_table.c.id == target_column.c.table_id)
-            .join(target_schema, target_schema.c.id == target_table.c.schema_id)
-        )
-        .where(
-            junction_table.c.is_junction_table,
-            target_table.c.id.in_(kept_ids),
-            junction_table.c.id != target_table.c.id,
-            junction_schema.c.database_id == target_schema.c.database_id,
-            s.column__semantic_fk.c.use_in_join_paths.is_(True),
-        )
+    anchor = (
+        "UNWIND $rows AS table_id\n"
+        "MATCH (x:Table {id: table_id})\n"
+        "MATCH (x)-[:CONTAINS]->(tc:Column)\n"
     )
-
     try:
-        rows = store().query_read(declared.union(semantic))
+        found = {
+            tuple(row.values()): row
+            for row in [
+                *cypher.read_rows(
+                    f"{anchor}MATCH (jc:Column)-[:FOREIGN_KEY]->(tc)\n{junction}",
+                    kept_ids,
+                ),
+                *cypher.read_rows(
+                    f"{anchor}MATCH (tc)-[:HAS_ATTRIBUTE]->(a:ColumnAttribute)\n"
+                    f"MATCH (jc:Column)-[r:SEMANTIC_FK]->(a)\nWHERE {_USED}\n"
+                    f"{junction}",
+                    kept_ids,
+                ),
+            ]
+        }
     except Exception:
         logger.warning(
             "find_connected_junction_tables: query failed for %d table(s)",
@@ -1170,13 +880,14 @@ def find_connected_junction_tables(
         )
         return [], []
 
-    rows.sort(
+    rows = sorted(
+        found.values(),
         key=lambda row: (
             row["junction_table_name"] or "",
             row["junction_table_id"] or "",
             row["source_column_id"] or "",
             row["target_column_id"] or "",
-        )
+        ),
     )
     column_ids = list(
         dict.fromkeys(
@@ -1185,7 +896,7 @@ def find_connected_junction_tables(
             for column_id in (row["source_column_id"], row["target_column_id"])
         )
     )
-    names = _name_columns(column_ids)
+    names = _names("Column", column_ids)
     contexts = fetch_col_table_contexts(column_ids)
     junctions: dict[str, dict] = {}
     paths: list[list[dict]] = []
@@ -1193,40 +904,22 @@ def find_connected_junction_tables(
         junction_id = row["junction_table_id"]
         source_id = row["source_column_id"]
         target_id = row["target_column_id"]
-        source = contexts.get(source_id, {})
-        target = contexts.get(target_id, {})
-        if not junction_id or not source or not target:
+        if not junction_id or source_id not in contexts or target_id not in contexts:
             continue
         junctions.setdefault(
             junction_id,
             {"id": junction_id, "name": row["junction_table_name"] or ""},
         )
-        paths.append(
-            [
-                {
-                    "source_database": source.get("database_name", ""),
-                    "source_schema": source.get("schema_name", ""),
-                    "source_table": source.get("table_name", ""),
-                    "source_column": names.get(source_id, ""),
-                    "target_database": target.get("database_name", ""),
-                    "target_schema": target.get("schema_name", ""),
-                    "target_table": target.get("table_name", ""),
-                    "target_column": names.get(target_id, ""),
-                }
-            ]
-        )
+        paths.append([_hop(source_id, target_id, names, contexts, databases=True)])
     return list(junctions.values()), paths
 
 
 def find_join_path(anchor_col_id: str, dest_col_id: str) -> list[dict]:
-    """The shortest semantic join route between the columns' tables.
+    """The shortest semantic join route between the columns' tables, as hops
+    naming the columns each crossing joins on.
 
-    The endpoint columns identify the tables to connect; they do not have to be
-    the join columns. Returned hops contain the actual columns for each
-    adjacent table crossing.
-
-    ``[]`` when both columns belong to the same table, no semantic route exists,
-    either endpoint is missing, or the endpoints belong to different databases.
+    ``[]`` when both columns are in one table, no route exists, either is
+    missing, the read fails, or they are in different databases.
     """
     if anchor_col_id == dest_col_id:
         return []
@@ -1265,94 +958,42 @@ def find_join_path(anchor_col_id: str, dest_col_id: str) -> list[dict]:
         return []
 
     col_ids = list(dict.fromkeys(col_id for pair in hop_pairs for col_id in pair))
-    names = _name_columns(col_ids)
+    names = _names("Column", col_ids)
     contexts = fetch_col_table_contexts(col_ids)
-
-    hops: list[dict] = []
-    for source_id, target_id in hop_pairs:
-        source_context = contexts.get(source_id, {})
-        target_context = contexts.get(target_id, {})
-        hops.append(
-            {
-                "source_database": source_context.get("database_name", ""),
-                "source_schema": source_context.get("schema_name", ""),
-                "source_table": source_context.get("table_name", ""),
-                "source_column": names.get(source_id, ""),
-                "target_database": target_context.get("database_name", ""),
-                "target_schema": target_context.get("schema_name", ""),
-                "target_table": target_context.get("table_name", ""),
-                "target_column": names.get(target_id, ""),
-            }
-        )
-    return hops
+    return [
+        _hop(source_id, target_id, names, contexts, databases=True)
+        for source_id, target_id in hop_pairs
+    ]
 
 
 def find_shared_hub_bridge(col_a_id: str, col_b_id: str) -> dict:
-    """Find a genuine shared-identity hub connecting two FK columns that
-    :func:`find_join_path` cannot reach.
+    """``{hub_table, hub_column}`` of a primary-key hub both columns reach by
+    a usable ``SEMANTIC_FK`` to the same attribute, or ``{}``.
 
-    ``find_join_path``'s forward-only ``SEMANTIC_FK`` traversal is a
-    deliberate guard: two unrelated FK columns that merely reference the
-    same target (e.g. two ``person_id`` columns for different roles) must
-    never be reported as directly joined by walking the edge backwards.
-    But that guard also blocks a *legitimate* case with the identical shape
-    — two spokes of the same real identity hub (e.g. ``robot_details`` and
-    ``actuation_data`` both referencing ``robot_record`` via its own primary
-    key) — from ever being discovered, since neither spoke has anything
-    pointing *out* toward the other.
-
-    This is intentionally much narrower than lifting the forward-only guard
-    in general: it only reports a bridge when BOTH columns independently
-    hold a *forward* ``SEMANTIC_FK`` edge to the exact same
-    ``ColumnAttribute``, AND that attribute's defining column is the real,
-    declared primary key of its own table (``hubCol.name IN hubTable.pk``)
-    — the same discipline :func:`find_anchor_hub_siblings` already applies.
-    Requiring the shared target to be a genuine identity column (not just
-    any attribute two FK columns happen to share) is what keeps this from
-    reopening the "two unrelated FK columns, coincidentally shared target"
-    fabrication risk the forward-only design exists to prevent.
-
-    Returns ``{"hub_table", "hub_column"}`` (schema-unqualified — callers
-    already have the written table/column names and schema from the SQL
-    itself, so this only needs to supply the hub side), or ``{}`` if no such
-    shared, PK-anchored hub exists.
+    The shared attribute has to be had by a column in its table's declared
+    primary key: two FK columns that merely reference the same non-identity
+    attribute are not bridged. Of several hubs, the first by table name,
+    column name and ids. ``{}`` also for one column twice and when the read
+    fails.
     """
     if col_a_id == col_b_id:
         return {}
-
-    fk_a = s.column__semantic_fk.alias("fk_a")
-    fk_b = s.column__semantic_fk.alias("fk_b")
-    statement = (
-        select(
-            s.catalog_column.c.name.label("hub_column"),
-            s.catalog_table.c.name.label("hub_table"),
-        )
-        .select_from(
-            fk_a.join(fk_b, fk_b.c.attribute_id == fk_a.c.attribute_id)
-            .join(
-                s.column__has_attribute,
-                s.column__has_attribute.c.attribute_id == fk_a.c.attribute_id,
-            )
-            .join(
-                s.catalog_column,
-                s.catalog_column.c.id == s.column__has_attribute.c.column_id,
-            )
-            .join(s.catalog_table, s.catalog_table.c.id == s.catalog_column.c.table_id)
-        )
-        .where(
-            fk_a.c.column_id == col_a_id,
-            fk_b.c.column_id == col_b_id,
-            fk_a.c.use_in_join_paths.is_(True),
-            fk_b.c.use_in_join_paths.is_(True),
-            # The shared target must be the hub table's own declared PK, not
-            # just any attribute the two columns happen to share -- see the
-            # docstring above.
-            s.catalog_column.c.name == any_(s.catalog_table.c.pk),
-        )
-        .limit(1)
-    )
     try:
-        rows = store().query_read(statement)
+        rows = cypher.read(
+            "MATCH (ca:Column {id: $col_a})\n"
+            "MATCH (cb:Column {id: $col_b})\n"
+            "MATCH (ca)-[r:SEMANTIC_FK]->(a:ColumnAttribute)\n"
+            f"WHERE {_USED}\n"
+            "MATCH (cb)-[rb:SEMANTIC_FK]->(a)\n"
+            "WHERE coalesce(rb.use_in_join_paths, true) = true\n"
+            "MATCH (o:Column)-[:HAS_ATTRIBUTE]->(a)\n"
+            "MATCH (y:Table {id: o.table_id})\n"
+            "WHERE o.name IN coalesce(y.pk, [])\n"
+            "RETURN y.name AS hub_table, o.name AS hub_column\n"
+            "ORDER BY hub_table, hub_column, y.id, o.id LIMIT 1",
+            col_a=col_a_id,
+            col_b=col_b_id,
+        )
     except Exception:
         logger.warning(
             "find_shared_hub_bridge: query failed for %s / %s",
@@ -1372,99 +1013,36 @@ def find_shared_hub_bridge(col_a_id: str, col_b_id: str) -> dict:
 def find_anchor_hub_siblings(
     anchor_table_id: str, max_siblings: int | None = 6
 ) -> tuple[list[dict], int]:
-    """Find tables that share a hub table with *anchor_table_id* via FK.
+    """Tables that share a primary-key hub table with *anchor_table_id*.
 
-    Looser than :func:`find_join_path` on purpose: it takes ONE step backward
-    through a hub table's real, DB-declared primary key (verified against
-    ``Table.pk``, not just any ColumnAttribute) — starting only from the
-    anchor table's own outgoing SEMANTIC_FK edges, never from every
-    candidate table's PK. This finds sibling tables (e.g. two tables that
-    both reference the same parent) that :func:`find_join_path`'s
-    forward-only traversal structurally cannot reach, without risking the
-    false-positive fan-out find_join_path guards against.
+    From the anchor's own usable ``SEMANTIC_FK``s to an attribute had by a
+    column in its table's declared primary key (the hub), to the other tables
+    whose columns reference the same attribute (the siblings). A discovery
+    signal, not a join path.
 
-    Includes the hub table itself (not just its siblings) — a question can
-    need the hub as its own base/pivot table (e.g. to count every row even
-    when a sibling has no matching data), and the hub is cheap and safe to
-    add: exactly one verified, single-hop forward FK per distinct hub, not
-    proportional to how many siblings reference it.
-
-    Sibling count is capped at *max_siblings* per hub, applied here in
-    DB-return order (arbitrary — no relevance signal). *max_siblings=None*
-    skips capping entirely and returns every sibling; callers that want a
-    relevance-ranked cap (e.g. embedding similarity to the question) should
-    pass ``None`` here and rank+truncate themselves — see
-    ``CandidatePreparationAgent._rank_and_cap_hub_siblings`` for the ranked
-    version used in production, which replaced a blind order-based cap after
-    an audit found it was silently dropping the one relevant sibling in
-    ~30% of truncation events. This function's own cap stays as a safety-net
-    default for any other/future caller that doesn't rank — measured against
-    the live graph, most hubs have few siblings (median 2), but some are
-    genuine mega-hubs (up to 20), and an uncapped expansion would dump a
-    large, low-precision batch of tables into the candidate set for those.
-
-    This is a discovery/relevance signal, not a verified join path — it
-    does NOT claim the anchor and sibling should be joined directly (they
-    usually should each join the shared hub instead). Callers must not feed
-    this into SQL-generation join instructions; it exists only to stop the
-    relevance filter from dropping a structurally-connected table it has no
-    other way to recognize.
-
-    Returns ``(results, truncated_count)``. Each result dict has
-    ``{source_table, target_table, id, hub_table, is_hub}`` — the first two
-    keys match :func:`find_join_path`'s hop shape for prompt rendering: for
-    hub entries ``target_table`` is the hub name, for sibling entries it's
-    the sibling name. ``truncated_count`` is how many sibling tables were
-    dropped by the cap (0 if none were).
+    Returns ``(results, truncated_count)``: per hub, by name then id, a hub
+    entry and then its siblings, by name then id, at most *max_siblings* of
+    them (``None`` for all). Each result is ``{source_table, target_table,
+    id, hub_table, is_hub}``; ``truncated_count`` counts the siblings the cap
+    dropped. ``([], 0)`` when the read fails.
     """
-    fk_col = s.catalog_column.alias("fk_col")
-    hub_col = s.catalog_column.alias("hub_col")
-    hub_table = s.catalog_table.alias("hub_table")
-    sibling_fk = s.column__semantic_fk.alias("sibling_fk")
-    sibling_col = s.catalog_column.alias("sibling_col")
-    sibling_table = s.catalog_table.alias("sibling_table")
-
-    statement = (
-        select(
-            sibling_table.c.id.label("sibling_id"),
-            sibling_table.c.name.label("sibling_table"),
-            hub_table.c.id.label("hub_id"),
-            hub_table.c.name.label("hub_table"),
-            s.catalog_table.c.name.label("anchor_table"),
-        )
-        .distinct()
-        .select_from(
-            s.catalog_table.join(fk_col, fk_col.c.table_id == s.catalog_table.c.id)
-            .join(
-                s.column__semantic_fk,
-                s.column__semantic_fk.c.column_id == fk_col.c.id,
-            )
-            .join(
-                s.column__has_attribute,
-                s.column__has_attribute.c.attribute_id
-                == s.column__semantic_fk.c.attribute_id,
-            )
-            .join(hub_col, hub_col.c.id == s.column__has_attribute.c.column_id)
-            .join(hub_table, hub_table.c.id == hub_col.c.table_id)
-            .join(
-                sibling_fk,
-                sibling_fk.c.attribute_id == s.column__semantic_fk.c.attribute_id,
-            )
-            .join(sibling_col, sibling_col.c.id == sibling_fk.c.column_id)
-            .join(sibling_table, sibling_table.c.id == sibling_col.c.table_id)
-        )
-        .where(
-            s.catalog_table.c.id == anchor_table_id,
-            s.column__semantic_fk.c.use_in_join_paths.is_(True),
-            sibling_fk.c.use_in_join_paths.is_(True),
-            # The hub column must be the hub table's own declared PK -- the
-            # same discipline find_shared_hub_bridge applies.
-            hub_col.c.name == any_(hub_table.c.pk),
-            sibling_table.c.id != s.catalog_table.c.id,
-        )
-    )
     try:
-        rows = store().query_read(statement)
+        rows = cypher.read(
+            "MATCH (x:Table {id: $anchor_table_id})\n"
+            "MATCH (x)-[:CONTAINS]->(c:Column)\n"
+            "MATCH (c)-[r:SEMANTIC_FK]->(a:ColumnAttribute)\n"
+            f"WHERE {_USED}\n"
+            "MATCH (o:Column)-[:HAS_ATTRIBUTE]->(a)\n"
+            "MATCH (h:Table {id: o.table_id})\n"
+            "WHERE o.name IN coalesce(h.pk, [])\n"
+            "MATCH (sc:Column)-[sr:SEMANTIC_FK]->(a)\n"
+            "WHERE coalesce(sr.use_in_join_paths, true) = true\n"
+            "MATCH (y:Table {id: sc.table_id})\n"
+            "WHERE y.id <> x.id\n"
+            "RETURN DISTINCT y.id AS sibling_id, y.name AS sibling_table,\n"
+            "  h.id AS hub_id, h.name AS hub_table, x.name AS anchor_table",
+            anchor_table_id=anchor_table_id,
+        )
     except Exception:
         logger.warning(
             "find_anchor_hub_siblings: query failed for table %s",
@@ -1474,23 +1052,18 @@ def find_anchor_hub_siblings(
         return [], 0
 
     anchor_name = ""
-    hubs: dict[str, str] = {}  # hub_id -> hub_name
-    siblings_by_hub: dict[str, list[dict]] = {}
+    hubs: dict[str, str] = {}
+    siblings_by_hub: dict[str, dict[str, str]] = {}
     for row in rows:
         anchor_name = row["anchor_table"] or anchor_name
-        hub_id, hub_name = row["hub_id"], row["hub_table"]
-        if not hub_id:
-            continue
-        hubs[hub_id] = hub_name or ""
-        sib_id, sib_name = row["sibling_id"], row["sibling_table"]
-        if sib_id:
-            siblings_by_hub.setdefault(hub_id, []).append(
-                {"id": sib_id, "name": sib_name or ""}
-            )
+        hubs[row["hub_id"]] = row["hub_table"] or ""
+        siblings_by_hub.setdefault(row["hub_id"], {})[row["sibling_id"]] = (
+            row["sibling_table"] or ""
+        )
 
     results: list[dict] = []
     truncated = 0
-    for hub_id, hub_name in hubs.items():
+    for hub_id, hub_name in sorted(hubs.items(), key=lambda item: (item[1], item[0])):
         results.append(
             {
                 "source_table": anchor_name,
@@ -1500,16 +1073,18 @@ def find_anchor_hub_siblings(
                 "is_hub": True,
             }
         )
-        sibs = siblings_by_hub.get(hub_id, [])
+        sibs = sorted(
+            siblings_by_hub.get(hub_id, {}).items(), key=lambda item: (item[1], item[0])
+        )
         if max_siblings is not None and len(sibs) > max_siblings:
             truncated += len(sibs) - max_siblings
             sibs = sibs[:max_siblings]
-        for sib in sibs:
+        for sib_id, sib_name in sibs:
             results.append(
                 {
                     "source_table": anchor_name,
-                    "target_table": sib["name"],
-                    "id": sib["id"],
+                    "target_table": sib_name,
+                    "id": sib_id,
                     "hub_table": hub_name,
                     "is_hub": False,
                 }
@@ -1522,48 +1097,16 @@ def find_table_bridge(
     table_b_id: str,
     allowed_table_ids: set[str] | None = None,
 ) -> tuple[list[dict], list[dict]]:
-    """Find bridge tables AND their join hops (if any) needed to connect two tables.
+    """Bridge tables, and the join hops through them, that connect two
+    tables: ``(bridge_tables, hops)``.
 
-    Delegates to :func:`_find_table_join_hops`, the same table-level
-    traversal :func:`find_join_path` uses — table_a and table_b are already
-    table IDs, so there's no need for find_join_path's column-to-table
-    resolution step.
-
-    Tried in both directions, same as before: the traversal isn't fully
-    symmetric even now. A real outgoing FK (table_a -> owner) is always a
-    legitimate step; entering a table from its *owner* side only works when
-    that table's own declared PK is the shared attribute (see
-    ``_find_table_join_hops``'s docstring) — so a table reachable as the
-    anchor isn't guaranteed reachable as the destination, or vice versa.
-
-    IMPORTANT: an unrestricted traversal can find a real but coincidental
-    path through a table that was never presented to (or judged by) the
-    relevance filter at all — e.g. two tables that both happen to FK into an
-    unrelated "preferences" table for reasons having nothing to do with the
-    actual question. That's not "the filter missed a bridge it should have
-    kept", it's introducing information the filter never had a chance to
-    accept or reject. So when *allowed_table_ids* is given, a found path is
-    only returned if every intermediate table on it is a member of that set
-    (typically: the tables that were candidates *before* the relevance
-    filter ran) — this keeps the function to "restore a bridge the filter
-    had and dropped", never "discover a new one".
-
-    Returns ``(bridge_tables, hops)``:
-      - ``bridge_tables``: ``{id, name}`` dicts for every distinct table
-        strictly between table_a and table_b on the shortest path found —
-        excludes the two endpoint tables themselves.
-      - ``hops``: join hop dicts in the same shape :func:`find_join_path`
-        produces (``{source_schema, source_table, source_column,
-        target_schema, target_table, target_column}``), describing the
-        actual FK columns connecting table_a -> ... -> table_b. Without
-        this, callers only learn a bridge table's *name*, not how to join
-        it — earlier versions of this function returned table names alone
-        and downstream SQL-gen had to guess the join, which produced a
-        fabricated join between two unrelated PK columns.
-
-    Both empty if the tables aren't in the same database, no path exists in
-    either direction, or the only path found steps outside
-    *allowed_table_ids*.
+    Tried from each table in turn, since entering a table from its owner side
+    needs that table's primary key. ``bridge_tables`` are the ``{id, name}``
+    of the tables strictly between the two on the shortest path; ``hops``
+    name the columns each crossing joins on. With *allowed_table_ids*, a path
+    through a table outside it is discarded: this restores a bridge the
+    relevance filter had, never discovers a new one. Both empty when the
+    tables are in different databases or nothing connects them.
     """
     for src, dst in ((table_a_id, table_b_id), (table_b_id, table_a_id)):
         database_id = _table_database_id(src)
@@ -1583,11 +1126,9 @@ def find_table_bridge(
             continue
 
         col_ids = list(dict.fromkeys(cid for pair in hop_pairs for cid in pair))
-        names = _name_columns(col_ids)
+        names = _names("Column", col_ids)
         col_ctx = fetch_col_table_contexts(col_ids)
 
-        # Every hop's target table is the next table on the path; the last
-        # hop's target is dst itself, so everything before it is a bridge.
         bridge_ids = list(
             dict.fromkeys(
                 col_ctx.get(target_id, {}).get("table_id")
@@ -1601,28 +1142,18 @@ def find_table_bridge(
             allowed_table_ids
         ):
             logger.info(
-                "find_table_bridge: discarding path %s -> %s — bridge table(s) "
+                "find_table_bridge: discarding path %s -> %s; bridge table(s) "
                 "were never a candidate, not just restoring a dropped one",
                 src,
                 dst,
             )
             continue
 
-        hops: list[dict] = []
-        for source_id, target_id in hop_pairs:
-            source_context = col_ctx.get(source_id, {})
-            target_context = col_ctx.get(target_id, {})
-            hops.append(
-                {
-                    "source_schema": source_context.get("schema_name", ""),
-                    "source_table": source_context.get("table_name", ""),
-                    "source_column": names.get(source_id, ""),
-                    "target_schema": target_context.get("schema_name", ""),
-                    "target_table": target_context.get("table_name", ""),
-                    "target_column": names.get(target_id, ""),
-                }
-            )
-        table_names = _name_tables(bridge_ids)
+        hops = [
+            _hop(source_id, target_id, names, col_ctx, databases=False)
+            for source_id, target_id in hop_pairs
+        ]
+        table_names = _names("Table", bridge_ids)
         bridge_tables = [
             {"id": tid, "name": table_names.get(tid, "")} for tid in bridge_ids
         ]
@@ -1635,39 +1166,14 @@ def find_kept_table_bridges(
     allowed_table_ids: set[str] | None = None,
     max_bridge_tables: int = 5,
 ) -> tuple[list[dict], list[list[dict]], int]:
-    """Find bridge tables AND their join hops needed to connect pairs of
-    already-kept tables.
+    """Bridge tables, and their join hops, that connect pairs of already-kept
+    tables: ``(bridge_tables, bridge_paths, skipped_pairs)``.
 
-    Runs *after* the relevance filter has already narrowed candidates down
-    — kept sets are consistently small in practice (2-4 tables), so
-    checking every pair is cheap by construction. Stops early once
-    *max_bridge_tables* distinct bridge tables have been found regardless,
-    as a hard safety cap for the rare case a kept set is larger than usual.
-
-    *allowed_table_ids*, if given, is passed through to
-    :func:`find_table_bridge` to restrict results to tables that were
-    already candidates before the relevance filter ran — see its docstring
-    for why this matters.
-
-    If the LLM already kept a genuine bridge table C alongside A and B, the
-    A-C and C-B pairs would otherwise "rediscover" C as if it were new,
-    burning cap budget on a table that was never missing — so any table
-    already present in *table_ids* is excluded from counting as a found
-    bridge (it needs no restoring; it's already there). Join hops for such
-    a pair are still collected — even an already-kept table needs its join
-    condition surfaced, or SQL-gen has the table but not the join, same
-    failure this whole function exists to prevent.
-
-    Returns ``(bridge_tables, bridge_paths, skipped_pairs)``:
-      - ``bridge_tables``: ``{id, name}`` dicts (deduped across all pairs,
-        excluding tables already in *table_ids*).
-      - ``bridge_paths``: one hop-list per pair that found a bridge (each
-        hop shaped like :func:`find_join_path`'s output) — meant to be
-        appended to ``attribute_join_paths`` as ``{"path": hops}`` entries
-        so SQL-gen actually learns how to join the bridge table in, not
-        just that it exists.
-      - ``skipped_pairs``: how many remaining pairs were never checked
-        because the cap was already hit.
+    Every pair is checked, in :func:`itertools.combinations` order, until
+    *max_bridge_tables* distinct bridges were found; ``skipped_pairs`` counts
+    the pairs left unchecked. A table already in *table_ids* is not counted
+    as a bridge, but its pair's hops are still returned.
+    *allowed_table_ids* is passed to :func:`find_table_bridge`.
     """
     if len(table_ids) < 2:
         return [], [], 0
@@ -1692,7 +1198,7 @@ def find_kept_table_bridges(
     skipped = len(pairs) - checked
     if skipped:
         logger.info(
-            "find_kept_table_bridges: cap of %d bridge table(s) hit — "
+            "find_kept_table_bridges: cap of %d bridge table(s) hit; "
             "skipped %d/%d remaining pair(s)",
             max_bridge_tables,
             skipped,

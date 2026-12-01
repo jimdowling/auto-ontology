@@ -1,0 +1,904 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
+# All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# An Ossie semantic model as the ontology exports it: five tables of a retail
+# example, a key named otherwise than the foreign key that points at it
+# (customer_number, product_number), aggregate SQL attributes, a ratio and a
+# grouped custom analysis.
+version: 0.3.0.dev0
+name: retail
+datasets:
+- name: customer
+  source: retail.sales.customer
+  description: A person or company that buys from us
+  primary_key:
+  - customer_number
+  fields:
+  - name: customer_number
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: customer_id
+    datatype: Integer
+    description: Identifier of the customer
+  - name: customer_email
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: email
+    datatype: String
+    description: Email address used to contact the customer
+  - name: customer_name
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: full_name
+    datatype: String
+    description: Full legal name of the customer
+  - name: customer_country
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: country
+    datatype: String
+    description: Country the customer is billed in
+  - name: signup_date
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: signup_date
+    datatype: Date
+    description: Day the customer first registered
+  - name: customer_lifetime_value
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: SUM(order.total_amount)
+    nonportable_extensions:
+    - vendor_name: NVIDIA_AUTO_ONTOLOGY
+      data:
+        entity: sql_attribute
+        id: sa-customer-lifetime-value
+        ossie_expression: SUM(order.total_amount)
+        sql: SELECT SUM("Order".total_amount) FROM retail.sales.customer AS "Customer"
+          JOIN retail.sales.orders AS "Order" ON "Order".customer_id = "Customer".customer_id
+        sql_column_is:
+        - col-orders-total_amount
+        - col-orders-customer_id
+        - col-customer-customer_id
+        sql_source: bridge_table
+        term_id: term-customer
+    description: Total order value of a customer
+- name: order
+  source: retail.sales.orders
+  description: A confirmed purchase made by a customer
+  primary_key:
+  - order_id
+  fields:
+  - name: order_id
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: order_id
+    datatype: Integer
+    description: Identifier of the order
+  - name: order_date
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: order_date
+    datatype: DateTime
+    description: Timestamp the order was placed
+  - name: order_status
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: status
+    datatype: String
+    description: 'Lifecycle status: PLACED, COMPLETED, CANCELLED'
+  - name: order_total
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: total_amount
+    datatype: Decimal
+    description: Order value in EUR including tax
+  - name: completed_orders
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: status = 'COMPLETED'
+    datatype: Boolean
+    nonportable_extensions:
+    - vendor_name: NVIDIA_AUTO_ONTOLOGY
+      data:
+        entity: sql_attribute
+        id: sa-completed-orders
+        ossie_expression: status = 'COMPLETED'
+        sql: SELECT * FROM retail.sales.orders WHERE status = 'COMPLETED'
+        sql_column_is:
+        - col-orders-status
+        sql_source: manual
+        term_id: term-order
+    description: Orders whose status is COMPLETED
+  - name: total_revenue
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: SUM(order.total_amount)
+    nonportable_extensions:
+    - vendor_name: NVIDIA_AUTO_ONTOLOGY
+      data:
+        entity: sql_attribute
+        id: sa-total-revenue
+        ossie_expression: SUM(order.total_amount)
+        sql: SELECT SUM("Order".total_amount) FROM retail.sales.orders AS "Order"
+        sql_column_is:
+        - col-orders-total_amount
+        sql_source: sql
+        term_id: term-order
+    description: Sum of order totals
+  - name: order_count
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: COUNT(DISTINCT order.order_id)
+    nonportable_extensions:
+    - vendor_name: NVIDIA_AUTO_ONTOLOGY
+      data:
+        entity: sql_attribute
+        id: sa-order-count
+        ossie_expression: COUNT(DISTINCT order.order_id)
+        sql: SELECT COUNT(DISTINCT "Order".order_id) FROM retail.sales.orders AS "Order"
+        sql_column_is:
+        - col-orders-order_id
+        sql_source: sql
+        term_id: term-order
+    description: Number of distinct orders
+  - name: average_order_value
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: AVG(order.total_amount)
+    nonportable_extensions:
+    - vendor_name: NVIDIA_AUTO_ONTOLOGY
+      data:
+        entity: sql_attribute
+        id: sa-avg-order-value
+        ossie_expression: AVG(order.total_amount)
+        sql: SELECT AVG("Order".total_amount) FROM retail.sales.orders AS "Order"
+        sql_column_is:
+        - col-orders-total_amount
+        sql_source: sql
+        term_id: term-order
+    description: Mean order total
+  - name: customer_id
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: customer_id
+    datatype: Integer
+    nonportable_extensions:
+    - vendor_name: NVIDIA_AUTO_ONTOLOGY
+      data:
+        entity: key_column
+- name: order_item
+  source: retail.sales.order_item
+  description: One product line within an order
+  primary_key:
+  - order_item_id
+  fields:
+  - name: order_item_id
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: order_item_id
+    datatype: Integer
+    description: Identifier of the order line
+  - name: quantity
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: quantity
+    datatype: Integer
+    description: Number of units on the line
+  - name: unit_price
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: unit_price
+    datatype: Decimal
+    description: Price per unit charged on the line
+  - name: order_item_line_total
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: sales.order_item.quantity * sales.order_item.unit_price
+    nonportable_extensions:
+    - vendor_name: NVIDIA_AUTO_ONTOLOGY
+      data:
+        entity: sql_attribute
+        id: sa-line-total
+        ossie_expression: sales.order_item.quantity * sales.order_item.unit_price
+        sql: SELECT sales.order_item.quantity * sales.order_item.unit_price AS "Order
+          Item Line Total" FROM retail.sales.order_item
+        sql_column_is:
+        - col-order_item-quantity
+        - col-order_item-unit_price
+        sql_source: table
+        term_id: term-order-item
+    description: Quantity times unit price of the line
+  - name: units_sold
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: SUM(order_item.quantity)
+    nonportable_extensions:
+    - vendor_name: NVIDIA_AUTO_ONTOLOGY
+      data:
+        entity: sql_attribute
+        id: sa-units-sold
+        ossie_expression: SUM(order_item.quantity)
+        sql: SELECT SUM("Order Item".quantity) FROM retail.sales.order_item AS "Order
+          Item"
+        sql_column_is:
+        - col-order_item-quantity
+        sql_source: sql
+        term_id: term-order-item
+    description: Total units across order lines
+  - name: order_id
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: order_id
+    datatype: Integer
+    nonportable_extensions:
+    - vendor_name: NVIDIA_AUTO_ONTOLOGY
+      data:
+        entity: key_column
+  - name: product_id
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: product_id
+    datatype: Integer
+    nonportable_extensions:
+    - vendor_name: NVIDIA_AUTO_ONTOLOGY
+      data:
+        entity: key_column
+- name: product
+  source: retail.sales.product
+  description: An item offered for sale
+  primary_key:
+  - product_number
+  fields:
+  - name: product_number
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: product_id
+    datatype: Integer
+    description: Identifier of the product
+  - name: product_name
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: name
+    datatype: String
+    description: Display name of the product
+  - name: product_category
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: category
+    datatype: String
+    description: Merchandising category
+  - name: list_price
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: list_price
+    datatype: Decimal
+    description: Current catalogue price
+- name: payment
+  source: retail.sales.payment
+  description: Money received against an order
+  primary_key:
+  - payment_id
+  fields:
+  - name: payment_id
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: payment_id
+    datatype: Integer
+    description: Identifier of the payment
+  - name: payment_method
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: method
+    datatype: String
+    description: CARD, INVOICE or SWISH
+  - name: payment_amount
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: amount
+    datatype: Decimal
+    description: Amount received in EUR
+  - name: paid_at
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: paid_at
+    datatype: DateTime
+    description: Timestamp the payment cleared
+  - name: order_id
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: order_id
+    datatype: Integer
+    nonportable_extensions:
+    - vendor_name: NVIDIA_AUTO_ONTOLOGY
+      data:
+        entity: key_column
+nonportable_extensions:
+- vendor_name: NVIDIA_AUTO_ONTOLOGY
+  data:
+    model_name: retail
+    native_document:
+      data_layer:
+        databases:
+        - dialect: postgres
+          id: db-retail
+          schemas:
+          - database_name: retail
+            id: sch-sales
+            name: sales
+            tables:
+            - columns:
+              - description: Customer surrogate key
+                id: col-customer-customer_id
+                is_nullable: false
+                is_unique: true
+                name: customer_id
+                sample_values: []
+                type: BIGINT
+              - description: Contact email address
+                id: col-customer-email
+                is_nullable: false
+                is_unique: true
+                name: email
+                sample_values: []
+                type: VARCHAR(255)
+              - description: Customer full name
+                id: col-customer-full_name
+                is_nullable: false
+                is_unique: false
+                name: full_name
+                sample_values: []
+                type: VARCHAR(255)
+              - description: ISO country code
+                id: col-customer-country
+                is_nullable: true
+                is_unique: false
+                name: country
+                sample_values: []
+                type: VARCHAR(2)
+              - description: Date the customer registered
+                id: col-customer-signup_date
+                is_nullable: false
+                is_unique: false
+                name: signup_date
+                sample_values: []
+                type: DATE
+              description: One row per registered customer
+              id: tbl-customer
+              name: customer
+              pk:
+              - customer_id
+              type: table
+            - columns:
+              - description: Order surrogate key
+                id: col-orders-order_id
+                is_nullable: false
+                is_unique: true
+                name: order_id
+                sample_values: []
+                type: BIGINT
+              - description: Customer who placed the order
+                id: col-orders-customer_id
+                is_nullable: false
+                is_unique: false
+                name: customer_id
+                sample_values: []
+                type: BIGINT
+              - description: When the order was placed
+                id: col-orders-order_date
+                is_nullable: false
+                is_unique: false
+                name: order_date
+                sample_values: []
+                type: TIMESTAMP
+              - description: Order lifecycle status
+                id: col-orders-status
+                is_nullable: false
+                is_unique: false
+                name: status
+                sample_values: []
+                type: VARCHAR(16)
+              - description: Order total in EUR
+                id: col-orders-total_amount
+                is_nullable: false
+                is_unique: false
+                name: total_amount
+                sample_values: []
+                type: DECIMAL(12,2)
+              description: One row per order placed
+              id: tbl-orders
+              name: orders
+              pk:
+              - order_id
+              type: table
+            - columns:
+              - description: Order line surrogate key
+                id: col-order_item-order_item_id
+                is_nullable: false
+                is_unique: true
+                name: order_item_id
+                sample_values: []
+                type: BIGINT
+              - description: Order the line belongs to
+                id: col-order_item-order_id
+                is_nullable: false
+                is_unique: false
+                name: order_id
+                sample_values: []
+                type: BIGINT
+              - description: Product sold on the line
+                id: col-order_item-product_id
+                is_nullable: false
+                is_unique: false
+                name: product_id
+                sample_values: []
+                type: BIGINT
+              - description: Units sold
+                id: col-order_item-quantity
+                is_nullable: false
+                is_unique: false
+                name: quantity
+                sample_values: []
+                type: INTEGER
+              - description: Price per unit at sale time
+                id: col-order_item-unit_price
+                is_nullable: false
+                is_unique: false
+                name: unit_price
+                sample_values: []
+                type: DECIMAL(12,2)
+              description: One row per product line of an order
+              id: tbl-order_item
+              name: order_item
+              pk:
+              - order_item_id
+              type: table
+            - columns:
+              - description: Product surrogate key
+                id: col-product-product_id
+                is_nullable: false
+                is_unique: true
+                name: product_id
+                sample_values: []
+                type: BIGINT
+              - description: Product display name
+                id: col-product-name
+                is_nullable: false
+                is_unique: false
+                name: name
+                sample_values: []
+                type: VARCHAR(255)
+              - description: Product category
+                id: col-product-category
+                is_nullable: true
+                is_unique: false
+                name: category
+                sample_values: []
+                type: VARCHAR(64)
+              - description: Current list price
+                id: col-product-list_price
+                is_nullable: false
+                is_unique: false
+                name: list_price
+                sample_values: []
+                type: DECIMAL(12,2)
+              description: One row per product in the catalogue
+              id: tbl-product
+              name: product
+              pk:
+              - product_id
+              type: table
+            - columns:
+              - description: Payment surrogate key
+                id: col-payment-payment_id
+                is_nullable: false
+                is_unique: true
+                name: payment_id
+                sample_values: []
+                type: BIGINT
+              - description: Order the payment settles
+                id: col-payment-order_id
+                is_nullable: false
+                is_unique: false
+                name: order_id
+                sample_values: []
+                type: BIGINT
+              - description: Payment method
+                id: col-payment-method
+                is_nullable: false
+                is_unique: false
+                name: method
+                sample_values: []
+                type: VARCHAR(16)
+              - description: Amount paid in EUR
+                id: col-payment-amount
+                is_nullable: false
+                is_unique: false
+                name: amount
+                sample_values: []
+                type: DECIMAL(12,2)
+              - description: When the payment cleared
+                id: col-payment-paid_at
+                is_nullable: true
+                is_unique: false
+                name: paid_at
+                sample_values: []
+                type: TIMESTAMP
+              description: One row per payment received for an order
+              id: tbl-payment
+              name: payment
+              pk:
+              - payment_id
+              type: table
+        foreign_keys:
+        - source_column_id: col-orders-customer_id
+          target_column_id: col-customer-customer_id
+        - source_column_id: col-order_item-order_id
+          target_column_id: col-orders-order_id
+        - source_column_id: col-order_item-product_id
+          target_column_id: col-product-product_id
+        - source_column_id: col-payment-order_id
+          target_column_id: col-orders-order_id
+        joins:
+        - join_columns:
+          - source: customer_id
+            target: customer_id
+          source_table_id: tbl-orders
+          target_table_id: tbl-customer
+        - join_columns:
+          - source: order_id
+            target: order_id
+          source_table_id: tbl-order_item
+          target_table_id: tbl-orders
+        - join_columns:
+          - source: product_id
+            target: product_id
+          source_table_id: tbl-order_item
+          target_table_id: tbl-product
+        - join_columns:
+          - source: order_id
+            target: order_id
+          source_table_id: tbl-payment
+          target_table_id: tbl-orders
+      semantic_layer:
+        custom_analyses:
+        - description: Sum of payments received
+          id: ca-total-paid
+          name: Total Paid Amount
+          sql: SELECT SUM("Payment".amount) FROM retail.sales.payment AS "Payment"
+          sql_column_is:
+          - col-payment-amount
+        - description: Order revenue divided by the number of customers
+          id: ca-revenue-per-customer
+          name: Revenue per Customer
+          sql: SELECT SUM("Order".total_amount) / COUNT(DISTINCT "Customer".customer_id)
+            FROM retail.sales.orders AS "Order" JOIN retail.sales.customer AS "Customer"
+            ON "Order".customer_id = "Customer".customer_id
+          sql_column_is:
+          - col-orders-total_amount
+          - col-orders-customer_id
+          - col-customer-customer_id
+        - description: Order revenue grouped by the customer's country
+          id: ca-revenue-by-country
+          name: Revenue by Country
+          sql: SELECT "Customer".country, SUM("Order".total_amount) AS revenue FROM
+            retail.sales.orders AS "Order" JOIN retail.sales.customer AS "Customer"
+            ON "Order".customer_id = "Customer".customer_id GROUP BY "Customer".country
+            ORDER BY revenue DESC
+          sql_column_is:
+          - col-customer-country
+          - col-orders-total_amount
+          - col-orders-customer_id
+          - col-customer-customer_id
+        semantic_fks:
+        - column_attribute_id: attr-customer-customer_id
+          column_id: col-orders-customer_id
+          use_in_join_paths: true
+        - column_attribute_id: attr-orders-order_id
+          column_id: col-order_item-order_id
+          use_in_join_paths: true
+        - column_attribute_id: attr-product-product_id
+          column_id: col-order_item-product_id
+          use_in_join_paths: true
+        - column_attribute_id: attr-orders-order_id
+          column_id: col-payment-order_id
+          use_in_join_paths: true
+        sql_attributes:
+          bridge_table:
+          - description: Total order value of a customer
+            id: sa-customer-lifetime-value
+            name: Customer Lifetime Value
+            sql: SELECT SUM("Order".total_amount) FROM retail.sales.customer AS "Customer"
+              JOIN retail.sales.orders AS "Order" ON "Order".customer_id = "Customer".customer_id
+            sql_column_is:
+            - col-orders-total_amount
+            - col-orders-customer_id
+            - col-customer-customer_id
+            term_id: term-customer
+          manual:
+          - description: Orders whose status is COMPLETED
+            id: sa-completed-orders
+            name: Completed Orders
+            sql: SELECT * FROM retail.sales.orders WHERE status = 'COMPLETED'
+            sql_column_is:
+            - col-orders-status
+            term_id: term-order
+          sql:
+          - description: Sum of order totals
+            id: sa-total-revenue
+            name: Total Revenue
+            sql: SELECT SUM("Order".total_amount) FROM retail.sales.orders AS "Order"
+            sql_column_is:
+            - col-orders-total_amount
+            term_id: term-order
+          - description: Number of distinct orders
+            id: sa-order-count
+            name: Order Count
+            sql: SELECT COUNT(DISTINCT "Order".order_id) FROM retail.sales.orders
+              AS "Order"
+            sql_column_is:
+            - col-orders-order_id
+            term_id: term-order
+          - description: Mean order total
+            id: sa-avg-order-value
+            name: Average Order Value
+            sql: SELECT AVG("Order".total_amount) FROM retail.sales.orders AS "Order"
+            sql_column_is:
+            - col-orders-total_amount
+            term_id: term-order
+          - description: Total units across order lines
+            id: sa-units-sold
+            name: Units Sold
+            sql: SELECT SUM("Order Item".quantity) FROM retail.sales.order_item AS
+              "Order Item"
+            sql_column_is:
+            - col-order_item-quantity
+            term_id: term-order-item
+          table:
+          - description: Quantity times unit price of the line
+            id: sa-line-total
+            name: Order Item Line Total
+            sql: SELECT sales.order_item.quantity * sales.order_item.unit_price AS
+              "Order Item Line Total" FROM retail.sales.order_item
+            sql_column_is:
+            - col-order_item-quantity
+            - col-order_item-unit_price
+            term_id: term-order-item
+        terms:
+        - columns_attributes:
+          - column_id: col-customer-customer_id
+            description: Identifier of the customer
+            id: attr-customer-customer_id
+            name: Customer Number
+          - column_id: col-customer-email
+            description: Email address used to contact the customer
+            id: attr-customer-email
+            name: Customer Email
+          - column_id: col-customer-full_name
+            description: Full legal name of the customer
+            id: attr-customer-full_name
+            name: Customer Name
+          - column_id: col-customer-country
+            description: Country the customer is billed in
+            id: attr-customer-country
+            name: Customer Country
+          - column_id: col-customer-signup_date
+            description: Day the customer first registered
+            id: attr-customer-signup_date
+            name: Signup Date
+          description: A person or company that buys from us
+          generation_note: null
+          generation_status: generated
+          id: term-customer
+          name: Customer
+          represents:
+          - tbl-customer
+        - columns_attributes:
+          - column_id: col-orders-order_id
+            description: Identifier of the order
+            id: attr-orders-order_id
+            name: Order ID
+          - column_id: col-orders-order_date
+            description: Timestamp the order was placed
+            id: attr-orders-order_date
+            name: Order Date
+          - column_id: col-orders-status
+            description: 'Lifecycle status: PLACED, COMPLETED, CANCELLED'
+            id: attr-orders-status
+            name: Order Status
+          - column_id: col-orders-total_amount
+            description: Order value in EUR including tax
+            id: attr-orders-total_amount
+            name: Order Total
+          description: A confirmed purchase made by a customer
+          generation_note: null
+          generation_status: generated
+          id: term-order
+          name: Order
+          represents:
+          - tbl-orders
+        - columns_attributes:
+          - column_id: col-order_item-order_item_id
+            description: Identifier of the order line
+            id: attr-order_item-order_item_id
+            name: Order Item ID
+          - column_id: col-order_item-quantity
+            description: Number of units on the line
+            id: attr-order_item-quantity
+            name: Quantity
+          - column_id: col-order_item-unit_price
+            description: Price per unit charged on the line
+            id: attr-order_item-unit_price
+            name: Unit Price
+          description: One product line within an order
+          generation_note: null
+          generation_status: generated
+          id: term-order-item
+          name: Order Item
+          represents:
+          - tbl-order_item
+        - columns_attributes:
+          - column_id: col-product-product_id
+            description: Identifier of the product
+            id: attr-product-product_id
+            name: Product Number
+          - column_id: col-product-name
+            description: Display name of the product
+            id: attr-product-name
+            name: Product Name
+          - column_id: col-product-category
+            description: Merchandising category
+            id: attr-product-category
+            name: Product Category
+          - column_id: col-product-list_price
+            description: Current catalogue price
+            id: attr-product-list_price
+            name: List Price
+          description: An item offered for sale
+          generation_note: null
+          generation_status: generated
+          id: term-product
+          name: Product
+          represents:
+          - tbl-product
+        - columns_attributes:
+          - column_id: col-payment-payment_id
+            description: Identifier of the payment
+            id: attr-payment-payment_id
+            name: Payment ID
+          - column_id: col-payment-method
+            description: CARD, INVOICE or SWISH
+            id: attr-payment-method
+            name: Payment Method
+          - column_id: col-payment-amount
+            description: Amount received in EUR
+            id: attr-payment-amount
+            name: Payment Amount
+          - column_id: col-payment-paid_at
+            description: Timestamp the payment cleared
+            id: attr-payment-paid_at
+            name: Paid At
+          description: Money received against an order
+          generation_note: null
+          generation_status: generated
+          id: term-payment
+          name: Payment
+          represents:
+          - tbl-payment
+      zones: []
+relationships:
+- name: order_customer_id_to_customer
+  from: order
+  to: customer
+  from_columns:
+  - customer_id
+  to_columns:
+  - customer_number
+- name: order_item_order_id_to_order
+  from: order_item
+  to: order
+  from_columns:
+  - order_id
+  to_columns:
+  - order_id
+- name: order_item_product_id_to_product
+  from: order_item
+  to: product
+  from_columns:
+  - product_id
+  to_columns:
+  - product_number
+- name: payment_order_id_to_order
+  from: payment
+  to: order
+  from_columns:
+  - order_id
+  to_columns:
+  - order_id
+metrics:
+- name: total_paid_amount
+  expression:
+    dialects:
+    - dialect: ANSI_SQL
+      expression: SUM(payment.amount)
+  nonportable_extensions:
+  - vendor_name: NVIDIA_AUTO_ONTOLOGY
+    data:
+      entity: custom_analysis
+      id: ca-total-paid
+      ossie_expression: SUM(payment.amount)
+      sql: SELECT SUM("Payment".amount) FROM retail.sales.payment AS "Payment"
+      sql_column_is:
+      - col-payment-amount
+  description: Sum of payments received
+- name: revenue_per_customer
+  expression:
+    dialects:
+    - dialect: ANSI_SQL
+      expression: SUM(order.total_amount) / COUNT(DISTINCT customer.customer_id)
+  nonportable_extensions:
+  - vendor_name: NVIDIA_AUTO_ONTOLOGY
+    data:
+      entity: custom_analysis
+      id: ca-revenue-per-customer
+      ossie_expression: SUM(order.total_amount) / COUNT(DISTINCT customer.customer_id)
+      sql: SELECT SUM("Order".total_amount) / COUNT(DISTINCT "Customer".customer_id)
+        FROM retail.sales.orders AS "Order" JOIN retail.sales.customer AS "Customer"
+        ON "Order".customer_id = "Customer".customer_id
+      sql_column_is:
+      - col-orders-total_amount
+      - col-orders-customer_id
+      - col-customer-customer_id
+  description: Order revenue divided by the number of customers
+- name: revenue_by_country
+  expression:
+    dialects:
+    - dialect: ANSI_SQL
+      expression: customer.country
+  nonportable_extensions:
+  - vendor_name: NVIDIA_AUTO_ONTOLOGY
+    data:
+      entity: custom_analysis
+      id: ca-revenue-by-country
+      ossie_expression: customer.country
+      sql: SELECT "Customer".country, SUM("Order".total_amount) AS revenue FROM retail.sales.orders
+        AS "Order" JOIN retail.sales.customer AS "Customer" ON "Order".customer_id
+        = "Customer".customer_id GROUP BY "Customer".country ORDER BY revenue DESC
+      sql_column_is:
+      - col-customer-country
+      - col-orders-total_amount
+      - col-orders-customer_id
+      - col-customer-customer_id
+  description: Order revenue grouped by the customer's country

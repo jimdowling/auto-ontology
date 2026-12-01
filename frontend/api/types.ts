@@ -7,6 +7,10 @@ import type { Column, Schema } from '@/types/datasources';
 export type ApiError = {
 	message: string;
 	error: boolean;
+	/** The HTTP status, when the server answered. */
+	status?: number;
+	/** Seconds to wait before trying again, from the `Retry-After` header. */
+	retryAfter?: number;
 };
 
 export type ResponseWithError<T> = T & Partial<ApiError>;

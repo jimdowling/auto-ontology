@@ -21,79 +21,56 @@ metadata, where one bad row must not cost the whole retrieval.
 
 from __future__ import annotations
 
-import os
-import uuid
-
 import pytest
 
-pytest.importorskip("sqlalchemy")
-
-from auto_ontology.catalog.constants import Labels  # noqa: E402
-from auto_ontology.dal import candidates as c  # noqa: E402
-from auto_ontology.dal import schema as s  # noqa: E402
-from auto_ontology.dal.session import store  # noqa: E402
-
-
-@pytest.fixture(scope="module", autouse=True)
-def require_schema():
-    if not os.environ.get("POSTGRES_USER"):
-        pytest.skip("POSTGRES_* not set")
-    try:
-        store().query_read("SELECT 1 FROM sql_attribute LIMIT 1")
-    except Exception as exc:  # noqa: BLE001
-        pytest.skip(f"auto_ontology schema unavailable (alembic upgrade head): {exc}")
-
-
-def _add(table, **values) -> str:
-    return store().query_write(table.insert().values(**values).returning(table.c.id))[
-        0
-    ]["id"]
-
-
-def _link(table, **values) -> None:
-    store().query_write(table.insert().values(**values))
+from auto_ontology.catalog.constants import Labels
+from auto_ontology.dal import candidates as c
+from auto_ontology.dal import custom_analyses as ca
+from auto_ontology.dal import datasources as d
+from auto_ontology.dal import sql_attributes as sa
+from auto_ontology.dal.tests.builders import Ontology
 
 
 class World:
-    def __init__(self, prefix: str) -> None:
-        self.prefix = prefix
-        self.database = _add(s.catalog_database, name=prefix)
-        self.schema = _add(s.catalog_schema, database_id=self.database, name="public")
-        self.table = _add(s.catalog_table, schema_id=self.schema, name="orders")
+    def __init__(self, ontology: Ontology) -> None:
+        self.ontology = ontology
+        self.prefix = ontology.prefix
+        self.database = ontology.database(self.prefix)
+        self.schema = ontology.schema(self.database, "public")
+        self.table = ontology.table(self.schema, "orders")
         self.columns = {
-            name: _add(
-                s.catalog_column,
-                table_id=self.table,
-                name=name,
-                data_type=data_type,
-                ordinal_position=position,
+            name: ontology.column(
+                self.table, name, data_type=data_type, ordinal_position=position
             )
             for position, (name, data_type) in enumerate(
                 [("id", "integer"), ("total", None)], start=1
             )
         }
-        self.queries: list[str] = []
-        self.terms: list[str] = []
-        self.owners: list[tuple] = []
 
     def statement(self, label: str) -> str:
-        qid = _add(s.sql_query, sql_full_query=f"SELECT 1 -- {self.prefix}-{label}")
-        self.queries.append(qid)
-        _link(s.sql_query__table, sql_query_id=qid, table_id=self.table)
-        return qid
+        """The text of a statement that reads ``orders``."""
+        return f"SELECT 1 -- {self.prefix}-{label}"
+
+    def term(self, name: str) -> str:
+        return self.ontology.term(f"{self.prefix}-{name}", represents=[self.table])
+
+    def sql_attribute(self, name: str, term_id: str, label: str) -> str:
+        return self.ontology.sql_attribute(
+            f"{self.prefix}-{name}",
+            expression=self.statement(label),
+            term_id=term_id,
+            tables=[self.table],
+        )
+
+    def analysis(self, name: str, label: str) -> str:
+        return self.ontology.custom_analysis(
+            f"{self.prefix}-{name}", sql=self.statement(label), tables=[self.table]
+        )
 
 
 @pytest.fixture
-def world():
-    w = World(f"e-{uuid.uuid4().hex[:8]}")
-    yield w
-    store().query_write(
-        s.catalog_database.delete().where(s.catalog_database.c.id == w.database)
-    )
-    for table in (s.sql_attribute, s.custom_analysis, s.term):
-        store().query_write(table.delete().where(table.c.name.like(f"{w.prefix}%")))
-    for query_id in w.queries:
-        store().query_write(s.sql_query.delete().where(s.sql_query.c.id == query_id))
+def world(ontology: Ontology) -> World:
+    return World(ontology)
 
 
 # --------------------------------------------------------------------------
@@ -128,12 +105,24 @@ def test_an_unknown_label_is_skipped_with_a_warning(world, caplog) -> None:
     assert "Nonsense" in caplog.text
 
 
-def test_every_accepted_label_resolves_to_something() -> None:
+def test_every_accepted_label_resolves_to_something(world) -> None:
     """An accepted label with no table is logged as missing and dropped."""
+    nodes = {
+        Labels.DB: world.database,
+        Labels.CUSTOM_ANALYSIS: world.analysis("revenue", "analysis"),
+        Labels.SCHEMA: world.schema,
+        Labels.TABLE: world.table,
+        Labels.COLUMN: world.columns["id"],
+        Labels.SQL: world.ontology.statement(
+            world.statement("history"), tables=[world.table]
+        ),
+    }
+    assert set(nodes) == set(Labels.LIST_OF_ALL)
+
     unresolved = [
         label
-        for label in Labels.LIST_OF_ALL
-        if label not in c._NODE_TABLES and label not in c._EXPANDERS
+        for label, node_id in nodes.items()
+        if node_id not in c.expand_info([{"id": node_id, "label": label}])
     ]
     assert unresolved == []
 
@@ -173,11 +162,7 @@ def test_a_null_data_type_becomes_an_empty_string(world) -> None:
 
 def test_sample_values_are_omitted_when_absent(world) -> None:
     """None, not an empty list — the two make different claims in a prompt."""
-    store().query_write(
-        s.catalog_column.update()
-        .where(s.catalog_column.c.id == world.columns["id"])
-        .values(sample_values='["1", "2"]')
-    )
+    d.store_column_sample_values(world.table, {"id": ["1", "2"]})
     result = c.expand_info([{"id": world.columns["id"], "label": Labels.COLUMN}])
     columns = {
         col["name"]: col
@@ -193,11 +178,7 @@ def test_typed_sample_values_are_rendered_as_text(world) -> None:
     Both copies are rendered: the one on the column item itself and the one
     inside the parent table's ``columns``.
     """
-    store().query_write(
-        s.catalog_column.update()
-        .where(s.catalog_column.c.id == world.columns["id"])
-        .values(sample_values="[10, 1.5, true]")
-    )
+    d.store_column_sample_values(world.table, {"id": [10, 1.5, True]})
     entry = c.expand_info([{"id": world.columns["id"], "label": Labels.COLUMN}])[
         world.columns["id"]
     ]
@@ -223,11 +204,8 @@ def test_two_columns_of_one_table_are_both_expanded(world) -> None:
 
 
 def test_a_sql_attribute_carries_its_sql_term_and_tables(world) -> None:
-    attribute = _add(s.sql_attribute, name=f"{world.prefix}-revenue")
-    term = _add(s.term, name=f"{world.prefix}-Revenue")
-    _link(s.sql_attribute__term, attribute_id=attribute, term_id=term)
-    query = world.statement("revenue")
-    _link(s.sql_attribute__sql, attribute_id=attribute, sql_query_id=query)
+    term = world.term("Revenue")
+    attribute = world.sql_attribute("revenue", term, "revenue")
 
     entry = c.expand_info([{"id": attribute, "label": "SqlAttribute"}])[attribute]
 
@@ -243,9 +221,8 @@ def test_a_sql_attribute_without_a_statement_does_not_appear(world) -> None:
     Such an attribute has nothing to contribute to a prompt, and the caller
     reads a missing id as "no context available".
     """
-    attribute = _add(s.sql_attribute, name=f"{world.prefix}-orphan")
-    term = _add(s.term, name=f"{world.prefix}-Revenue")
-    _link(s.sql_attribute__term, attribute_id=attribute, term_id=term)
+    attribute = world.sql_attribute("orphan", world.term("Revenue"), "orphan")
+    sa.detach_existing_sql_edges(attribute)
 
     assert c.expand_info([{"id": attribute, "label": "SqlAttribute"}]) == {}
 
@@ -256,9 +233,7 @@ def test_a_sql_attribute_without_a_statement_does_not_appear(world) -> None:
 
 
 def test_an_analysis_carries_its_sql_and_tables(world) -> None:
-    analysis = _add(s.custom_analysis, name=f"{world.prefix}-revenue")
-    query = world.statement("analysis")
-    _link(s.custom_analysis__sql, analysis_id=analysis, sql_query_id=query)
+    analysis = world.analysis("revenue", "analysis")
 
     entry = c.expand_info([{"id": analysis, "label": Labels.CUSTOM_ANALYSIS}])[analysis]
 
@@ -268,7 +243,8 @@ def test_an_analysis_carries_its_sql_and_tables(world) -> None:
 
 def test_an_analysis_without_a_statement_still_appears(world) -> None:
     """Optional here, unlike the SqlAttribute branch."""
-    analysis = _add(s.custom_analysis, name=f"{world.prefix}-orphan")
+    analysis = world.analysis("orphan", "orphan")
+    ca.detach_existing_sql_edges(analysis)
 
     entry = c.expand_info([{"id": analysis, "label": Labels.CUSTOM_ANALYSIS}])[analysis]
 

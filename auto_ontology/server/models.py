@@ -27,21 +27,34 @@ from __future__ import annotations
 
 from datetime import datetime
 from enum import StrEnum
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
 __all__ = [
+    "AnswerSources",
     "ApiModel",
     "ColumnAttribute",
     "ColumnRef",
     "ColumnSummary",
     "CustomAnalysis",
+    "SavedQueryRows",
+    "SourceAnalysis",
+    "SourceEntityResolution",
+    "SourceEntitySpelling",
+    "SourceFeatureGroup",
+    "SourceModels",
+    "SourceSemanticQuery",
+    "SourceStatement",
+    "SourceTable",
+    "SuggestionDecision",
     "DataExplorationGraph",
     "DataGraphNode",
     "DatabaseSummary",
+    "EntityColumn",
     "EntityCoverageCandidate",
     "EntityCoverageResult",
+    "EntitySpelling",
     "ExplorationEdge",
     "ExplorationRelatedNode",
     "ExplorationRelatedNodes",
@@ -53,9 +66,11 @@ __all__ = [
     "NodeUpdateResult",
     "PqlAnalysis",
     "PublicConnection",
+    "ResolvedEntity",
     "Rule",
     "RuleFilters",
     "SchemaSummary",
+    "SemanticCompilationRun",
     "SemanticExplorationGraph",
     "SemanticGraphNode",
     "SqlAttribute",
@@ -680,12 +695,261 @@ class SqlExpressionValidationResult(ApiModel):
 
 
 class CustomAnalysis(ApiModel):
-    """A verified SQL example, joined with the text of its ``Sql`` node."""
+    """A verified SQL example, joined with the text of its ``Sql`` node, or a
+    question the ontology suggested, which has a semantic-layer query and no
+    SQL."""
 
     id: str
     name: str | None = None
     description: str | None = None
     sql: str | None = None
+    #: ``person`` or ``suggested``.
+    origin: str | None = None
+    #: ``suggested``, ``certified`` or ``rejected``; a person's is certified.
+    state: str | None = None
+    #: A suggestion's query: ``database``, ``name`` (its saved query),
+    #: ``question``, ``metrics``, ``group_by``, ``where``, ``order_by``,
+    #: ``limit``, ``why``, ``source`` and ``model``.
+    structured_query: dict[str, Any] | None = None
+
+
+class SuggestionDecision(ApiModel):
+    """A suggestion after a certify or a reject, and whether the compile job
+    that publishes it to the semantic layer started: ``started``,
+    ``job_active`` (a run already queued or running publishes it only if it
+    has not reached its database yet) or ``not_started``."""
+
+    analysis: CustomAnalysis
+    publication: str
+
+
+# ---------------------------------------------------------------------------
+# Where an answer came from
+# ---------------------------------------------------------------------------
+
+
+class SourceFeatureGroup(ApiModel):
+    """The feature group a source table is mounted as."""
+
+    name: str
+    version: int
+
+
+class SourceTable(ApiModel):
+    """A table a statement read.
+
+    ``read`` is ``live``: the rows are the source's as they were at
+    ``read_at``, a time no commit names, whether or not the table is mounted
+    as a feature group. ``mount`` is ``mounted`` with ``feature_group`` set,
+    ``not_mounted``, or ``unknown`` when it could not be looked up.
+    """
+
+    database: str | None = None
+    schema_name: str | None = None
+    name: str
+    read: Literal["live"] = "live"
+    read_at: datetime
+    mount: Literal["mounted", "not_mounted", "unknown"] = "unknown"
+    feature_group: SourceFeatureGroup | None = None
+
+
+class SourceStatement(ApiModel):
+    """One SQL statement the answer sent to a database, as it ran.
+
+    ``role`` is ``answer`` for the query whose rows are the answer and
+    ``exploration`` for any other: a draft, a look at stored values, a row
+    count, a check of an empty result's filters. ``connection`` is the
+    Hopsworks data source ``database`` is read through, and ``engine`` its SQL
+    dialect. ``rows`` is null and ``error`` set when the statement failed.
+    """
+
+    sql: str
+    role: Literal["answer", "exploration"]
+    database: str | None = None
+    connection: str | None = None
+    engine: str | None = None
+    started_at: datetime
+    finished_at: datetime | None = None
+    rows: int | None = None
+    error: str | None = None
+    tables: list[SourceTable] = Field(default_factory=list)
+
+
+class SourceSemanticQuery(ApiModel):
+    """A saved query the semantic layer ran; ``build`` is the build that was
+    serving the project, null when it could not be read."""
+
+    project: str
+    saved_query: str
+    build: int | None = None
+
+
+class SourceAnalysis(ApiModel):
+    """A saved custom analysis the answer was shown, with how far it can be
+    shown to have been used: ``retrieved``, ``reference`` or ``executed``
+    (``auto_ontology.retrieval.text_to_sql.react.provenance``)."""
+
+    id: str
+    name: str = ""
+    fingerprint: str
+    stage: str
+
+
+class SourceModels(ApiModel):
+    """The models of the runtime configuration, by role; null when unset."""
+
+    reasoning_llm: str | None = None
+    non_reasoning_llm: str | None = None
+    embedding: str | None = None
+
+
+class SourceEntitySpelling(ApiModel):
+    """The spellings of an entity one column stores, as the agent was given
+    them."""
+
+    database: str
+    schema_name: str | None = None
+    table: str
+    column: str
+    values: list[str]
+
+
+class SourceEntityResolution(ApiModel):
+    """A name in the question resolved to an entity before the agent ran.
+
+    ``method`` is ``normalised`` when a stored spelling has the mention's
+    normalised form and ``embedding`` when the nearest stored name was close
+    enough, ``score`` its cosine similarity. ``canonical_name`` is null for
+    an entity with a spelling of personal data. ``spellings`` are those given
+    to the agent as value anchors: only those of the database the question
+    was asked of, when it names one, and those the asking member may read;
+    ``omitted`` counts the ones left out over the limit.
+    """
+
+    mention: str
+    term_id: str
+    term: str
+    entity_id: str
+    canonical_name: str | None = None
+    method: str
+    score: float
+    spellings: list[SourceEntitySpelling] = Field(default_factory=list)
+    omitted: int = 0
+
+
+class AnswerSources(ApiModel):
+    """Where one answer came from and when.
+
+    ``ontology_generation`` names the ontology the answer was read from: with
+    the ontology in the graph store, the checkpoint id of the accepted
+    generation the answering chat worker read; otherwise the graph checkpoint
+    published when the question was asked; null when none is published.
+    ``entity_resolutions`` are the names in the question resolved to entities
+    before the agent ran; ``entity_resolution_skipped`` says why that lookup,
+    or its part by embedding, did not run, null when it ran or had nothing to
+    look up.
+    """
+
+    question: str
+    ontology_generation: str | None = None
+    statements: list[SourceStatement] = Field(default_factory=list)
+    semantic_query: SourceSemanticQuery | None = None
+    analyses_used: list[SourceAnalysis] = Field(default_factory=list)
+    models: SourceModels = Field(default_factory=SourceModels)
+    entity_resolutions: list[SourceEntityResolution] = Field(default_factory=list)
+    entity_resolution_skipped: str | None = None
+    started_at: datetime
+    finished_at: datetime
+
+
+# ---------------------------------------------------------------------------
+# Entity resolution
+# ---------------------------------------------------------------------------
+
+
+class EntityColumn(ApiModel):
+    """A catalog column whose values name entities of a Term.
+
+    ``state`` is ``proposed``, ``certified`` or ``rejected``. ``proposed_by``
+    is ``model`` or ``person``, and ``proposer`` the model's name or the
+    member's username. ``decided_by`` and ``decided_at`` name the member who
+    certified or rejected the link and when; for a link a person proposed
+    they stay null until it is decided. ``pii`` is whether the column is
+    tagged ``PII``: its values are resolved only while entity resolution of
+    personal data is switched on.
+    """
+
+    column_id: str
+    column_name: str
+    data_type: str | None = None
+    table_id: str
+    table_name: str
+    schema_name: str | None = None
+    database_name: str
+    term_id: str
+    term_name: str
+    state: Literal["proposed", "certified", "rejected"]
+    proposed_by: Literal["model", "person"]
+    proposer: str | None = None
+    reason: str | None = None
+    proposed_at: datetime | None = None
+    decided_by: str | None = None
+    decided_at: datetime | None = None
+    pii: bool = False
+
+
+class EntitySpelling(ApiModel):
+    """One spelling of an entity in one column.
+
+    ``source`` and ``source_version`` name where it is stored (the feature
+    group the table is mounted as, or ``database.schema.table`` at version
+    0) and, with ``column_name`` and ``raw_value``, are the key a split
+    names. ``method`` is how it was matched: ``normalised``, ``rule``,
+    ``embedding``, ``model`` or ``person``. ``decided_by`` is the member, or
+    the resolve job's run, that decided it at ``decided_at``.
+    """
+
+    source: str
+    source_version: int
+    database_name: str
+    schema_name: str | None = None
+    table_name: str
+    column_name: str
+    raw_value: str
+    method: str
+    score: float
+    pii: bool
+    decided_by: str
+    decided_at: datetime
+
+
+class ResolvedEntity(ApiModel):
+    """An entity of a Term with the spellings the caller may read.
+
+    ``spellings`` leave out what the caller may not read: a spelling from a
+    column tagged ``PII``, and every spelling for a reader. ``withheld``
+    counts those left out, ``spelling_count`` all of them. ``name`` is null
+    unless the caller may read every spelling: the name is one of them, or
+    was given by a person.
+    """
+
+    id: str
+    name: str | None = None
+    spellings: list[EntitySpelling] = Field(default_factory=list)
+    spelling_count: int
+    withheld: int
+
+
+class SavedQueryRows(ApiModel):
+    """The rows a suggestion's saved query returned, and where they came from."""
+
+    semantic_project: str
+    saved_query: str
+    columns: list[str]
+    rows: list[dict[str, Any]]
+    #: More rows came back than the response carries.
+    truncated: bool
+    sources: AnswerSources
 
 
 class SqlValidationResult(ApiModel):
@@ -1178,3 +1442,25 @@ class EntityCoverageResult(ApiModel):
     coverage: float
     candidates: list[EntityCoverageCandidate] = Field(default_factory=list)
     uncovered_entities: list[str] | None = None
+
+
+# ---------------------------------------------------------------------------
+# Semantic compilation
+# ---------------------------------------------------------------------------
+
+
+class SemanticCompilationRun(ApiModel):
+    """A semantic compilation pass as the compile job records it.
+
+    ``tables_done`` and ``tables_total`` count the tables of the database
+    named in ``stage`` while it compiles, and are ``null`` in the stages that
+    are not per table. ``outcome`` and ``finished_at`` are ``null`` until the
+    pass ends, and stay so for a pass that was stopped or killed.
+    """
+
+    started_at: str
+    stage: str | None = None
+    tables_done: int | None = None
+    tables_total: int | None = None
+    outcome: Literal["succeeded", "failed"] | None = None
+    finished_at: str | None = None

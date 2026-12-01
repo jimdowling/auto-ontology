@@ -9,6 +9,7 @@ from __future__ import annotations
 import pytest
 
 from auto_ontology.utils.column_types import (
+    is_text_type,
     sample_values_edit_error,
     sample_values_editable,
 )
@@ -58,6 +59,8 @@ def test_semi_structured_columns_are_editable(data_type: str) -> None:
         "timestamp without time zone",
         "uuid",
         "bytea",
+        "bit varying",
+        "bit varying(8)",
         "object",
         "array",
     ],
@@ -77,7 +80,19 @@ def test_type_names_are_matched_whole(data_type: str) -> None:
     assert sample_values_editable(data_type) is False
 
 
-@pytest.mark.parametrize("data_type", ["text[]", "varchar[]", "_text"])
+@pytest.mark.parametrize(
+    "data_type",
+    [
+        "text[]",
+        "varchar[]",
+        "_text",
+        "ARRAY<STRING>",
+        "array<string>",
+        "STRUCT<name STRING>",
+        "struct<a:string>",
+        "map<string,string>",
+    ],
+)
 def test_array_columns_are_not_editable(data_type: str) -> None:
     """An array holds no single string a text box could stand for."""
     assert sample_values_editable(data_type) is False
@@ -114,3 +129,22 @@ def test_edit_error_covers_a_column_with_no_declared_type() -> None:
     error = sample_values_edit_error(None)
     assert error is not None
     assert "no declared type" in error
+
+
+@pytest.mark.parametrize(
+    ("data_type", "text"),
+    [
+        ("varchar(255)", True),
+        ("character varying", True),
+        ("NVARCHAR(80)", True),
+        ("jsonb", False),
+        ("xml", False),
+        ("text[]", False),
+        ("integer", False),
+        (None, False),
+    ],
+)
+def test_plain_text_leaves_out_semi_structured_types(
+    data_type: str | None, text: bool
+) -> None:
+    assert is_text_type(data_type) is text

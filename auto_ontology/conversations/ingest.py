@@ -33,6 +33,7 @@ import time
 
 import pandas as pd
 
+from auto_ontology import conversations
 from auto_ontology.catalog.constants import Labels
 from auto_ontology.catalog.store.rows import upsert_row
 from auto_ontology.conversations.embedding_rows import ConversationEmbeddingRowsOp
@@ -80,7 +81,11 @@ def ingest_conversation(
     The whole transcript is written in one transaction. A half-written
     conversation is worse than none: the gap is invisible to retrieval, which
     returns the turns that made it and nothing to say others are missing.
+
+    Raises :class:`~auto_ontology.conversations.ConversationsNotOffered` in
+    this fork, before anything is written.
     """
+    conversations.refuse()
     if not conversation.turns:
         return pd.DataFrame(columns=TURN_COLUMNS)
 
@@ -132,21 +137,19 @@ def _delete_turns_not_in(
     *, database_id: str, conversation_id: str, keep: list[int]
 ) -> list[str]:
     """Delete the conversation's turns outside *keep*, returning their ids."""
-    from sqlalchemy import and_, delete
+    from sqlalchemy import and_
 
     from auto_ontology.dal import schema as s
-    from auto_ontology.dal.session import store
+    from auto_ontology.dal.ops import delete_returning
 
-    rows = store().query_write(
-        delete(s.conversation)
-        .where(
-            and_(
-                s.conversation.c.database_id == database_id,
-                s.conversation.c.conversation_id == conversation_id,
-                s.conversation.c.turn_index.notin_(keep),
-            )
-        )
-        .returning(s.conversation.c.id)
+    rows = delete_returning(
+        s.conversation,
+        and_(
+            s.conversation.c.database_id == database_id,
+            s.conversation.c.conversation_id == conversation_id,
+            s.conversation.c.turn_index.notin_(keep),
+        ),
+        [s.conversation.c.id],
     )
     return [str(row["id"]) for row in rows]
 
@@ -164,7 +167,7 @@ def _forget_turn_vectors(*, database_name: str, turn_ids: list[str]) -> None:
     except Exception:
         logger.exception(
             "Could not drop the vectors of %d removed turn(s) -- search may "
-            "spend slots on them, but their text is read from Postgres by id "
+            "spend slots on them, but their text is read from the store by id "
             "and those rows are gone, so it cannot return them.",
             len(turn_ids),
         )
@@ -184,7 +187,11 @@ def run_conversation_ingest(
     rather than adding a copy. *reset* also clears this conversation's other
     vectors before the first write; the other conversations sharing the
     ``database_name`` keep theirs either way.
+
+    Raises :class:`~auto_ontology.conversations.ConversationsNotOffered` in
+    this fork, before anything is written.
     """
+    conversations.refuse()
     database_name = database_name.strip()
     if not database_name:
         raise ValueError("database_name is required: it is what scopes the memory")

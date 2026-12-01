@@ -1,0 +1,434 @@
+{
+  "semantic_models": [
+    {
+      "name": "customer",
+      "description": "A person or company that buys from us",
+      "node_relation": {
+        "alias": "customer",
+        "schema_name": "sales",
+        "database": "retail",
+        "relation_name": "retail.sales.customer"
+      },
+      "entities": [
+        {
+          "name": "customer_number",
+          "description": "Identifier of the customer",
+          "type": "primary",
+          "expr": "customer_id"
+        }
+      ],
+      "measures": [],
+      "dimensions": [
+        {
+          "name": "customer_email",
+          "description": "Email address used to contact the customer",
+          "type": "categorical",
+          "is_partition": false,
+          "expr": "email"
+        },
+        {
+          "name": "customer_name",
+          "description": "Full legal name of the customer",
+          "type": "categorical",
+          "is_partition": false,
+          "expr": "full_name"
+        },
+        {
+          "name": "customer_country",
+          "description": "Country the customer is billed in",
+          "type": "categorical",
+          "is_partition": false,
+          "expr": "country"
+        },
+        {
+          "name": "signup_date",
+          "description": "Day the customer first registered",
+          "type": "time",
+          "is_partition": false,
+          "type_params": {
+            "time_granularity": "day"
+          }
+        }
+      ]
+    },
+    {
+      "name": "order",
+      "description": "A confirmed purchase made by a customer",
+      "node_relation": {
+        "alias": "orders",
+        "schema_name": "sales",
+        "database": "retail",
+        "relation_name": "retail.sales.orders"
+      },
+      "entities": [
+        {
+          "name": "order_id",
+          "description": "Identifier of the order",
+          "type": "primary"
+        },
+        {
+          "name": "customer_id",
+          "type": "foreign"
+        }
+      ],
+      "measures": [],
+      "dimensions": [
+        {
+          "name": "order_date",
+          "description": "Timestamp the order was placed",
+          "type": "time",
+          "is_partition": false,
+          "type_params": {
+            "time_granularity": "day"
+          }
+        },
+        {
+          "name": "order_status",
+          "description": "Lifecycle status: PLACED, COMPLETED, CANCELLED",
+          "type": "categorical",
+          "is_partition": false,
+          "expr": "status"
+        },
+        {
+          "name": "order_total",
+          "description": "Order value in EUR including tax",
+          "type": "categorical",
+          "is_partition": false,
+          "expr": "total_amount"
+        },
+        {
+          "name": "completed_orders",
+          "description": "Orders whose status is COMPLETED",
+          "type": "categorical",
+          "is_partition": false,
+          "expr": "status = 'COMPLETED'"
+        }
+      ]
+    },
+    {
+      "name": "order_item",
+      "description": "One product line within an order",
+      "node_relation": {
+        "alias": "order_item",
+        "schema_name": "sales",
+        "database": "retail",
+        "relation_name": "retail.sales.order_item"
+      },
+      "entities": [
+        {
+          "name": "order_item_id",
+          "description": "Identifier of the order line",
+          "type": "primary"
+        },
+        {
+          "name": "order_id",
+          "type": "foreign"
+        },
+        {
+          "name": "product_id",
+          "type": "foreign"
+        }
+      ],
+      "measures": [],
+      "dimensions": [
+        {
+          "name": "quantity",
+          "description": "Number of units on the line",
+          "type": "categorical",
+          "is_partition": false
+        },
+        {
+          "name": "unit_price",
+          "description": "Price per unit charged on the line",
+          "type": "categorical",
+          "is_partition": false
+        },
+        {
+          "name": "order_item_line_total",
+          "description": "Quantity times unit price of the line",
+          "type": "categorical",
+          "is_partition": false,
+          "expr": "quantity * unit_price"
+        }
+      ]
+    },
+    {
+      "name": "product",
+      "description": "An item offered for sale",
+      "node_relation": {
+        "alias": "product",
+        "schema_name": "sales",
+        "database": "retail",
+        "relation_name": "retail.sales.product"
+      },
+      "entities": [
+        {
+          "name": "product_number",
+          "description": "Identifier of the product",
+          "type": "primary",
+          "expr": "product_id"
+        }
+      ],
+      "measures": [],
+      "dimensions": [
+        {
+          "name": "product_name",
+          "description": "Display name of the product",
+          "type": "categorical",
+          "is_partition": false,
+          "expr": "name"
+        },
+        {
+          "name": "product_category",
+          "description": "Merchandising category",
+          "type": "categorical",
+          "is_partition": false,
+          "expr": "category"
+        },
+        {
+          "name": "list_price",
+          "description": "Current catalogue price",
+          "type": "categorical",
+          "is_partition": false
+        }
+      ]
+    },
+    {
+      "name": "payment",
+      "description": "Money received against an order",
+      "node_relation": {
+        "alias": "payment",
+        "schema_name": "sales",
+        "database": "retail",
+        "relation_name": "retail.sales.payment"
+      },
+      "entities": [
+        {
+          "name": "payment_id",
+          "description": "Identifier of the payment",
+          "type": "primary"
+        },
+        {
+          "name": "order_id",
+          "type": "foreign"
+        }
+      ],
+      "measures": [],
+      "dimensions": [
+        {
+          "name": "payment_method",
+          "description": "CARD, INVOICE or SWISH",
+          "type": "categorical",
+          "is_partition": false,
+          "expr": "method"
+        },
+        {
+          "name": "payment_amount",
+          "description": "Amount received in EUR",
+          "type": "categorical",
+          "is_partition": false,
+          "expr": "amount"
+        },
+        {
+          "name": "paid_at",
+          "description": "Timestamp the payment cleared",
+          "type": "time",
+          "is_partition": false,
+          "type_params": {
+            "time_granularity": "day"
+          }
+        }
+      ]
+    }
+  ],
+  "metrics": [
+    {
+      "name": "total_paid_amount",
+      "description": "Sum of payments received",
+      "type": "simple",
+      "type_params": {
+        "expr": "amount",
+        "input_measures": [],
+        "metric_aggregation_params": {
+          "semantic_model": "payment",
+          "agg": "sum"
+        },
+        "join_to_timespine": false,
+        "is_private": false
+      }
+    },
+    {
+      "name": "revenue_per_customer_numerator",
+      "type": "simple",
+      "type_params": {
+        "expr": "total_amount",
+        "input_measures": [],
+        "metric_aggregation_params": {
+          "semantic_model": "order",
+          "agg": "sum"
+        },
+        "join_to_timespine": false,
+        "is_private": false
+      }
+    },
+    {
+      "name": "revenue_per_customer_denominator",
+      "type": "simple",
+      "type_params": {
+        "expr": "customer_id",
+        "input_measures": [],
+        "metric_aggregation_params": {
+          "semantic_model": "customer",
+          "agg": "count_distinct"
+        },
+        "join_to_timespine": false,
+        "is_private": false
+      }
+    },
+    {
+      "name": "revenue_per_customer",
+      "description": "Order revenue divided by the number of customers",
+      "type": "ratio",
+      "type_params": {
+        "numerator": {
+          "name": "revenue_per_customer_numerator"
+        },
+        "denominator": {
+          "name": "revenue_per_customer_denominator"
+        },
+        "input_measures": [],
+        "join_to_timespine": false,
+        "is_private": false
+      },
+      "config": {
+        "meta": {
+          "ossie": {
+            "generated_ratio_helpers": {
+              "version": 2,
+              "names": [
+                "revenue_per_customer_numerator",
+                "revenue_per_customer_denominator"
+              ],
+              "signature": "cd0bdf35c0e45e70078e3dd0035959b18054611f09c4b60bbbbb8c83d344702d"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "customer_lifetime_value",
+      "description": "Total order value of a customer",
+      "type": "simple",
+      "type_params": {
+        "expr": "total_amount",
+        "input_measures": [],
+        "metric_aggregation_params": {
+          "semantic_model": "order",
+          "agg": "sum"
+        },
+        "join_to_timespine": false,
+        "is_private": false
+      }
+    },
+    {
+      "name": "customer_count",
+      "description": "Number of customer rows, counted by customer_number",
+      "type": "simple",
+      "type_params": {
+        "expr": "customer_id",
+        "input_measures": [],
+        "metric_aggregation_params": {
+          "semantic_model": "customer",
+          "agg": "count_distinct"
+        },
+        "join_to_timespine": false,
+        "is_private": false
+      }
+    },
+    {
+      "name": "total_revenue",
+      "description": "Sum of order totals",
+      "type": "simple",
+      "type_params": {
+        "expr": "total_amount",
+        "input_measures": [],
+        "metric_aggregation_params": {
+          "semantic_model": "order",
+          "agg": "sum"
+        },
+        "join_to_timespine": false,
+        "is_private": false
+      }
+    },
+    {
+      "name": "order_count",
+      "description": "Number of distinct orders",
+      "type": "simple",
+      "type_params": {
+        "expr": "order_id",
+        "input_measures": [],
+        "metric_aggregation_params": {
+          "semantic_model": "order",
+          "agg": "count_distinct"
+        },
+        "join_to_timespine": false,
+        "is_private": false
+      }
+    },
+    {
+      "name": "average_order_value",
+      "description": "Mean order total",
+      "type": "simple",
+      "type_params": {
+        "expr": "total_amount",
+        "input_measures": [],
+        "metric_aggregation_params": {
+          "semantic_model": "order",
+          "agg": "average"
+        },
+        "join_to_timespine": false,
+        "is_private": false
+      }
+    },
+    {
+      "name": "units_sold",
+      "description": "Total units across order lines",
+      "type": "simple",
+      "type_params": {
+        "expr": "quantity",
+        "input_measures": [],
+        "metric_aggregation_params": {
+          "semantic_model": "order_item",
+          "agg": "sum"
+        },
+        "join_to_timespine": false,
+        "is_private": false
+      }
+    },
+    {
+      "name": "payment_count",
+      "description": "Number of payment rows, counted by payment_id",
+      "type": "simple",
+      "type_params": {
+        "expr": "payment_id",
+        "input_measures": [],
+        "metric_aggregation_params": {
+          "semantic_model": "payment",
+          "agg": "count_distinct"
+        },
+        "join_to_timespine": false,
+        "is_private": false
+      }
+    }
+  ],
+  "project_configuration": {
+    "time_spine_table_configurations": [],
+    "dsi_package_version": {
+      "major_version": "0",
+      "minor_version": "214",
+      "patch_version": "0"
+    },
+    "time_spines": []
+  },
+  "saved_queries": []
+}

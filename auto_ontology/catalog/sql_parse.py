@@ -33,6 +33,7 @@ from auto_ontology.catalog.parsers.query_comparator import (
     compare_queries,
     normalize_sql,
 )
+from auto_ontology.store.context import carry
 
 logger = logging.getLogger(__name__)
 
@@ -452,7 +453,7 @@ def populate_queries(schemas, queries_df, num_workers, dialects):
             ) as pbar:
                 with ThreadPoolExecutor(num_workers) as executor:
                     futures = (
-                        executor.submit(add_query, q.get_edges())
+                        executor.submit(carry(add_query), q.get_edges())
                         for q in parsed_queries.values()
                     )
                     for future in as_completed(futures):

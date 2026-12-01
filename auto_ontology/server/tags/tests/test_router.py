@@ -11,7 +11,6 @@ every caller -- the settings page and a direct API call alike -- goes through.
 
 from __future__ import annotations
 
-from contextlib import nullcontext
 from typing import Any
 
 import pytest
@@ -49,7 +48,7 @@ def writes(monkeypatch: pytest.MonkeyPatch) -> list[str]:
 @pytest.fixture
 def unchecked_target(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep cascade tests focused on tag cleanup, not entity authorization."""
-    monkeypatch.setattr(router, "edit_subject", lambda _item_id: None)
+    monkeypatch.setattr(router, "enforce_edit_of", lambda *_args: None)
 
 
 @pytest.mark.parametrize("name", ["PII", "pii", " Pii "])
@@ -106,7 +105,6 @@ def test_detaching_pii_from_a_column_untags_its_attributes(
     monkeypatch.setattr(router.dal, "detach_tag", lambda **_k: [])
     monkeypatch.setattr(router.dal, "get_tag", lambda _tag_id: _tag("PII"))
     monkeypatch.setattr(router.dal, "is_protected_tag", lambda tag: True)
-    monkeypatch.setattr(router, "write_transaction", nullcontext)
     monkeypatch.setattr(
         router,
         "untag_attributes_of_column",

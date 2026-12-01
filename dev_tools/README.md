@@ -13,7 +13,6 @@ Local development helpers: environment setup, database seeding, and ingest.
 | Path | What it is |
 |---|---|
 | `setup_env.sh` | Brings the docker-compose stack up. Human-invoked. |
-| `local_ingest.py` | Ingests the local Postgres source into the pgvector store. |
 | `generate_backend_openapi.py` | Dumps the FastAPI OpenAPI specs to `docs/openapi/`. Run by `ci-openapi.yml`. |
 | `release_helm_chart.py` | Packages the chart and publishes it to the NGC Helm registry. Run by `release-helm.yml`. |
 | `_add_spdx_headers.py` | One-off OSRB helper; kept so the header insertion is reproducible. |
@@ -29,7 +28,6 @@ database covers and why.
 docker compose up -d postgres
 uv run --no-sync python -m dev_tools.fixtures.seed_fixtures          # pagila + chinook
 uv run --no-sync alembic upgrade head
-uv run --no-sync python -m dev_tools.fixtures.seed_graph_fixture --reset
 uv run --no-sync pytest auto_ontology dev_tools -q
 ```
 

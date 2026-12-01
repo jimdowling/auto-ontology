@@ -16,10 +16,13 @@ from __future__ import annotations
 import io
 import zipfile
 from contextlib import contextmanager
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
 import yaml
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 from ossie_nvidia_auto_ontology import (
     AutoOntologyConversionError,
     convert_auto_ontology_to_ossie,
@@ -37,18 +40,16 @@ from auto_ontology.semantic.constants import (
     SQL_ATTR_SOURCE_TABLE,
 )
 from auto_ontology.server.model_interchange import service
-from auto_ontology.server.model_interchange.embed import (
-    ImportEmbedBuffer,
-    build_column_data_row,
-    build_table_data_row,
-    flush_import_embeddings,
-)
+from auto_ontology.server.model_interchange.router import router
 from auto_ontology.server.model_interchange.schemas import (
     ExportRequest,
     AutoOntologyModelDocument,
     ModelFormat,
     ModelSemanticFk,
 )
+
+
+_FIXTURES = Path(__file__).with_name("fixtures")
 
 
 @contextmanager
@@ -59,30 +60,12 @@ def _null_transaction():
 
 @pytest.fixture(autouse=True)
 def _no_live_connection_lookup():
-    """Sever the two connection lookups ``export_model`` reaches through.
-
-    ``service.export_model`` calls ``_dialect_by_database_name()``, which reads
-    ``get_connectors()`` and ``list_connections()`` — and the latter queries
-    Postgres. Patching only the ``dal`` calls each test names leaves that path
-    live, so these mock-backed tests quietly opened a connection and failed with
-    ``OperationalError`` on any machine without the local stack up. CI never
-    caught it: the workflow provides a Postgres service, so the call succeeded
-    there and returned nothing.
-
-    Autouse rather than per-test decorators so a test added later cannot
-    reopen the hole. Both boundaries are stubbed instead of
-    ``_dialect_by_database_name`` itself, which keeps its merge logic under
-    test; a test that wants real dialects can patch these with its own values.
-    """
-    with (
-        patch(
-            "auto_ontology.server.model_interchange.service.get_connectors",
-            return_value=[],
-        ),
-        patch(
-            "auto_ontology.server.model_interchange.service.list_connections",
-            return_value=[],
-        ),
+    """Sever the connector lookup ``export_model`` reaches through, which
+    otherwise reads the store and connects to every source. Autouse so a test
+    added later cannot reopen it."""
+    with patch(
+        "auto_ontology.server.model_interchange.service.get_connectors",
+        return_value=[],
     ):
         yield
 
@@ -249,36 +232,51 @@ def test_assemble_export_document_keeps_sample_value_types() -> None:
         ([], None),
     ],
 )
-@patch("auto_ontology.dal.model_interchange._resolve_entities_batch")
 def test_import_catalog_encodes_supplied_sample_values(
-    mock_resolve: MagicMock,
     supplied: list,
     expected: str | None,
 ) -> None:
-    """Types survive the round trip, so a re-import restores what was exported."""
-    from collections import defaultdict
+    """Types survive the round trip, so a re-import restores what was exported.
 
-    from auto_ontology.dal import schema as s
-    from auto_ontology.dal.model_interchange import _import_catalog
+    Imported into the test's graph, and read back through the catalog's own
+    read of the column."""
+    import uuid
 
-    mock_resolve.side_effect = lambda _table, items, **_kw: {
-        imported_id: (f"live-{imported_id}", True) for imported_id, _ in items
+    from auto_ontology.dal.datasources import (
+        fetch_node_properties_by_id,
+        find_column_id_by_table_and_name,
+    )
+    from auto_ontology.dal.model_interchange import apply_import_model
+    from auto_ontology.infra.mysql import store_configured
+
+    if not store_configured():
+        pytest.skip("MYSQL_* not set: the test's graph has its history in RonDB")
+    name = f"retail-{uuid.uuid4().hex[:8]}"
+    rows = {
+        key: []
+        for key in (
+            "foreign_keys",
+            "joins",
+            "terms",
+            "semantic_fks",
+            "sql_attributes",
+            "custom_analyses",
+        )
     }
-    rows = _export_rows()
-    rows["catalog"] = [{**_catalog_rows()[0], "sample_values": supplied}]
+    rows["catalog"] = [{**_catalog_rows(db_name=name)[0], "sample_values": supplied}]
     document = assemble_export_document(
         rows,
-        dialect_by_db_name={"retail": "sqlite"},
+        dialect_by_db_name={name: "sqlite"},
         sql_column_resolver=lambda _sql, _db: [],
     )
 
-    _import_catalog(document, {}, defaultdict(int), defaultdict(int), None, {})
+    apply_import_model(document, replace=False)
 
-    column_calls = [
-        call for call in mock_resolve.call_args_list if call[0][0] is s.catalog_column
-    ]
-    props = column_calls[0][0][1][0][1]
-    assert props["sample_values"] == expected
+    column_id = find_column_id_by_table_and_name("orders", "id", name)
+    assert column_id is not None
+    stored = fetch_node_properties_by_id(column_id, "Column")
+    assert stored is not None
+    assert stored.get("sample_values") == expected
 
 
 def _in_scope_export_rows() -> dict:
@@ -487,6 +485,7 @@ def test_export_model_ossie_format_emits_ossie_document(
 
     assert "data_layer" not in payload
     model = payload
+    assert model["version"] == "0.3.0.dev0"
     assert [dataset["name"] for dataset in model["datasets"]] == ["order"]
     assert model["datasets"][0]["source"] == "retail.main.orders"
 
@@ -514,9 +513,12 @@ def test_export_ossie_documents_zips_the_model_its_ontology_and_mapping(
     assert set(files) == {semantic_model, ontology, mapping}
     # The zip carries the same semantic model the single-file export returns.
     assert files[semantic_model] == service.export_model(request)
-    concepts = [item["concept"] for item in yaml.safe_load(files[ontology])["ontology"]]
+    ontology_document = yaml.safe_load(files[ontology])
+    assert ontology_document["version"] == "0.3.0.dev0"
+    concepts = [item["concept"] for item in ontology_document["ontology"]]
     assert concepts == ["Order"]
     references = yaml.safe_load(files[mapping])
+    assert references["version"] == "0.3.0.dev0"
     assert references["ontology_ref"]["iri"] == f"./{ontology}"
     assert references["semantic_model_ref"]["iri"] == f"./{semantic_model}"
 
@@ -684,29 +686,6 @@ def test_export_model_auto_ontology_keeps_every_represented_table(
     assert len(term["columns_attributes"]) == 3
 
 
-def test_dialects_fall_back_to_saved_settings_when_a_database_is_unreachable(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """One unreachable database must not fail the whole export."""
-    with (
-        patch(
-            "auto_ontology.server.model_interchange.service.get_connectors",
-            side_effect=ConnectionError("Can't connect to MySQL server"),
-        ),
-        patch(
-            "auto_ontology.server.model_interchange.service.list_connections",
-            return_value=[
-                {"name": "dw", "type": "mysql"},
-                {"name": "wwi", "type": "postgresql"},
-            ],
-        ),
-    ):
-        dialects = service._dialect_by_database_name()
-
-    assert dialects == {"dw": "mysql", "wwi": "postgresql"}
-    assert "Can't connect to MySQL server" in caplog.text
-
-
 @patch(
     "auto_ontology.server.model_interchange.service.dal.make_cached_sql_column_resolver",
     return_value=lambda *args, **kwargs: [],
@@ -777,16 +756,80 @@ def test_import_model_converts_ossie_document_back_to_auto_ontology(
         document.model_dump(mode="python"), sort_keys=False
     )
     ossie_yaml = convert_auto_ontology_to_ossie(auto_ontology_yaml)
+    ossie = yaml.safe_load(ossie_yaml)
+    assert ossie["version"] == "0.3.0.dev0"
+    assert ossie["nonportable_extensions"][0]["vendor_name"] == "NVIDIA_AUTO_ONTOLOGY"
 
     summary = service.import_model(ossie_yaml, replace=True, embed=False)
 
     assert summary["format"] == ModelFormat.OSSIE.value
     imported = mock_apply.call_args[0][0]
     assert isinstance(imported, AutoOntologyModelDocument)
-    assert [term.name for term in imported.semantic_layer.terms] == ["Order"]
+    (term,) = imported.semantic_layer.terms
+    assert (term.id, term.name) == ("term-1", "Order")
+    attributes = {attribute.id: attribute for attribute in term.columns_attributes}
+    assert attributes["attr-1"].column_id == "col-1"
     table = imported.data_layer.databases[0].schemas[0].tables[0]
     assert table.name == "orders"
     assert [column.name for column in table.columns] == ["id"]
+
+
+@patch("auto_ontology.server.model_interchange.service.dal.apply_import_model")
+def test_import_dbt_ossie_0_3_resolves_physical_field_references(
+    mock_apply: MagicMock,
+) -> None:
+    mock_apply.return_value = {}
+    ossie_yaml = (_FIXTURES / "ossie_0_3_dbt.yaml").read_text(encoding="utf-8")
+
+    summary = service.import_model(ossie_yaml, replace=False, embed=False)
+
+    assert summary["format"] == ModelFormat.OSSIE.value
+    imported = mock_apply.call_args.args[0]
+    (database,) = imported.data_layer.databases
+    (schema,) = database.schemas
+    tables = {table.name: table for table in schema.tables}
+    orders, customers = tables["orders"], tables["customers"]
+    order_columns = {column.name: column.id for column in orders.columns}
+    customer_columns = {column.name: column.id for column in customers.columns}
+    assert orders.pk == ["order_id"]
+    terms = {term.name: term for term in imported.semantic_layer.terms}
+    assert {a.name: a.column_id for a in terms["orders"].columns_attributes} == {
+        "order_key": order_columns["order_id"],
+        "customer_key": order_columns["buyer_id"],
+        "status": order_columns["order_status"],
+        "amount": order_columns["order_amount"],
+    }
+    (join,) = imported.data_layer.joins
+    assert (join.source_table_id, join.target_table_id) == (orders.id, customers.id)
+    assert join.join_columns == [{"source": "buyer_id", "target": "customer_id"}]
+    (fk,) = imported.data_layer.foreign_keys
+    assert fk.source_column_id == order_columns["buyer_id"]
+    assert fk.target_column_id == customer_columns["customer_id"]
+    (analysis,) = imported.semantic_layer.custom_analyses
+    assert analysis.name == "total_revenue"
+    assert analysis.sql_column_is == [order_columns["order_amount"]]
+
+
+@patch("auto_ontology.server.model_interchange.service.dal.apply_import_model")
+def test_import_legacy_ossie_export_returns_migration_help_without_writes(
+    mock_apply: MagicMock,
+) -> None:
+    app = FastAPI()
+    app.include_router(router)
+    legacy = (_FIXTURES / "ossie_0_2_export.yaml").read_bytes()
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/model/import?replace=true&embed=false",
+            files={"file": ("legacy.ossie.yaml", legacy, "application/x-yaml")},
+        )
+
+    assert response.status_code == 422
+    detail = response.json()["detail"]
+    assert "0.2.0.dev0" in detail
+    assert "native Auto Ontology YAML" in detail
+    assert "docs/ossie-interchange.md" in detail
+    mock_apply.assert_not_called()
 
 
 @patch("auto_ontology.server.model_interchange.service.dal.apply_import_model")
@@ -804,14 +847,16 @@ def test_import_model_reports_auto_ontology_format(mock_apply: MagicMock) -> Non
     assert summary["format"] == ModelFormat.AUTO_ONTOLOGY.value
 
 
-@patch("auto_ontology.server.model_interchange.service.flush_import_embeddings")
+@patch("auto_ontology.server.model_interchange.service.bound_vectors.reconcile")
 @patch("auto_ontology.server.model_interchange.service.dal.apply_import_model")
-def test_import_model_flushes_embeddings_when_embed_true(
+def test_import_model_reconciles_the_vectors_when_embed_true(
     mock_apply: MagicMock,
-    mock_flush: MagicMock,
+    mock_reconcile: MagicMock,
 ) -> None:
+    from auto_ontology.vectors.reconcile import Reconciled
+
     mock_apply.return_value = {"terms": 1}
-    mock_flush.return_value = {"skipped": False, "data_rows": 2, "semantic_rows": 3}
+    mock_reconcile.return_value = Reconciled(5, 2, 3, 0, 1)
     document = assemble_export_document(
         _export_rows(),
         dialect_by_db_name={"retail": "sqlite"},
@@ -821,15 +866,15 @@ def test_import_model_flushes_embeddings_when_embed_true(
 
     summary = service.import_model(yaml_text, replace=True, embed=True)
 
-    mock_flush.assert_called_once()
-    assert summary["embeddings"]["semantic_rows"] == 3
+    mock_reconcile.assert_called_once_with()
+    assert summary["embeddings"] == {"embedded": 3, "failed": 0, "deleted": 1}
 
 
-@patch("auto_ontology.server.model_interchange.service.flush_import_embeddings")
+@patch("auto_ontology.server.model_interchange.service.bound_vectors.reconcile")
 @patch("auto_ontology.server.model_interchange.service.dal.apply_import_model")
-def test_import_model_skips_flush_when_embed_false(
+def test_import_model_leaves_the_vectors_when_embed_false(
     mock_apply: MagicMock,
-    mock_flush: MagicMock,
+    mock_reconcile: MagicMock,
 ) -> None:
     mock_apply.return_value = {"terms": 1}
     document = assemble_export_document(
@@ -839,47 +884,15 @@ def test_import_model_skips_flush_when_embed_false(
     )
     yaml_text = yaml.safe_dump(document.model_dump(mode="python"))
 
-    service.import_model(yaml_text, replace=True, embed=False)
+    summary = service.import_model(yaml_text, replace=True, embed=False)
 
-    mock_flush.assert_not_called()
+    mock_reconcile.assert_not_called()
     mock_apply.assert_called_once()
-    assert mock_apply.call_args.kwargs["embed_buffer"] is None
+    assert "embeddings" not in summary
 
 
-@patch("auto_ontology.server.model_interchange.embed.resolve", return_value="")
-def test_flush_import_embeddings_skips_without_api_key(
-    _mock_resolve: MagicMock,
-) -> None:
-    buffer = ImportEmbedBuffer(data_rows=[{"text": "x"}])
-    result = flush_import_embeddings(buffer)
-    assert result["skipped"] is True
-    assert result["data_rows"] == 0
-
-
-def test_build_catalog_embed_rows_match_tabular_shape() -> None:
-    column_row = build_column_data_row(
-        live_id="col-live",
-        column_name="id",
-        column_description="pk",
-        data_type="INTEGER",
-        sample_values=["1", "2"],
-        table_name="orders",
-        schema_name="main",
-        database_name="retail",
-    )
-    table_row = build_table_data_row(
-        live_id="tbl-live",
-        table_name="orders",
-        table_description="Orders",
-        schema_name="main",
-        database_name="retail",
-        columns=[{"column_name": "id", "data_type": "INTEGER", "description": "pk"}],
-    )
-    assert column_row["metadata"]["label"] == "Column"
-    assert column_row["metadata"]["id"] == "col-live"
-    assert "column_name: id" in column_row["text"]
-    assert table_row["metadata"]["label"] == "Table"
-    assert "columns:" in table_row["text"]
+def test_without_vectors_bound_an_import_reports_them_pending() -> None:
+    assert service.embed_imported() == {"pending": True}
 
 
 @patch("auto_ontology.dal.model_interchange.get_schemas")

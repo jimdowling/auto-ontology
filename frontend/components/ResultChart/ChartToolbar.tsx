@@ -1,12 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-'use client';
-
 import type { FC } from 'react';
 import { ChevronDown, ChevronUp, Download } from '@/adapters/ui/icons';
-import { Button } from '@/common/Button';
-import { ButtonTheme, Size } from '@/enums/button';
 import { downloadCsv } from './export-csv';
 import type { ChartSpec } from './types';
 
@@ -18,10 +14,9 @@ export const ChartToolbar: FC<{
 	onToggleData: () => void;
 }> = ({ spec, dataOpen, dataId, onToggleData }) => (
 	<div className="result-chart-toolbar">
-		<Button
-			theme={ButtonTheme.Secondary}
-			size={Size.SMALL}
-			iconPosition="left"
+		<button
+			type="button"
+			className="result-chart-tool"
 			aria-expanded={dataOpen}
 			aria-controls={dataOpen ? dataId : undefined}
 			onClick={onToggleData}
@@ -32,18 +27,15 @@ export const ChartToolbar: FC<{
 				<ChevronDown className="h-3.5 w-3.5" />
 			)}
 			{dataOpen ? 'Hide data' : 'Show data'}
-		</Button>
-		<div className="ml-auto">
-			<Button
-				theme={ButtonTheme.Secondary}
-				size={Size.SMALL}
-				iconPosition="left"
-				title="Download the Chart Data as CSV"
-				onClick={() => downloadCsv(spec)}
-			>
-				<Download className="h-3.5 w-3.5" />
-				CSV
-			</Button>
-		</div>
+		</button>
+		<button
+			type="button"
+			className="result-chart-tool"
+			title="Download the Chart Data as CSV"
+			onClick={() => downloadCsv(spec)}
+		>
+			<Download className="h-3.5 w-3.5" />
+			CSV
+		</button>
 	</div>
 );

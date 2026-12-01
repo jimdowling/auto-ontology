@@ -13,46 +13,24 @@ Pagila is not enough on its own for the case that matters most.
 tables (``film_actor``, ``film_category``) each carry a ``last_update`` column,
 so no table has an FK on every column -- the query returns nothing, which tells
 you nothing about whether it works. Hence the hand-built bridge fixture below.
+
+The fixture is built through the public writers
+(:mod:`auto_ontology.dal.tests.builders`), so it runs on both stores.
 """
 
 from __future__ import annotations
 
-import os
-import uuid
-
 import pytest
 
-pytest.importorskip("sqlalchemy")
-
-from sqlalchemy import select, update  # noqa: E402
-
-from auto_ontology.dal import datasources as d  # noqa: E402
-from auto_ontology.dal import schema as s  # noqa: E402
-from auto_ontology.dal.session import store  # noqa: E402
-from auto_ontology.semantic.constants import (  # noqa: E402
+from auto_ontology.catalog.store.db import delete_columns_batch
+from auto_ontology.dal import attributes as a
+from auto_ontology.dal import datasources as d
+from auto_ontology.dal.tags import TARGET_COLUMN, TARGET_TABLE
+from auto_ontology.dal.tests.builders import Ontology
+from auto_ontology.semantic.constants import (
     SQL_ATTR_SOURCE_BRIDGE,
     SQL_ATTR_SOURCE_MANUAL,
 )
-
-
-@pytest.fixture(scope="module", autouse=True)
-def require_schema():
-    if not os.environ.get("POSTGRES_USER"):
-        pytest.skip("POSTGRES_* not set")
-    try:
-        store().query_read("SELECT 1 FROM column_attribute LIMIT 1")
-    except Exception as exc:  # noqa: BLE001
-        pytest.skip(f"auto_ontology schema unavailable (alembic upgrade head): {exc}")
-
-
-def _add(table, **values) -> str:
-    return store().query_write(table.insert().values(**values).returning(table.c.id))[
-        0
-    ]["id"]
-
-
-def _link(table, **values) -> None:
-    store().query_write(table.insert().values(**values))
 
 
 class World:
@@ -63,46 +41,60 @@ class World:
     ``fetch_bridge_table_candidates`` is looking for.
     """
 
-    def __init__(self, prefix: str) -> None:
-        self.prefix = prefix
-        self.db = _add(s.catalog_database, name=prefix)
-        self.schema = _add(s.catalog_schema, database_id=self.db, name="shop")
+    def __init__(self, ontology: Ontology) -> None:
+        self.ontology = ontology
+        self.prefix = ontology.prefix
+        self.db = ontology.database(self.prefix)
+        self.schema = ontology.schema(self.db, "shop")
         self.tables: dict[str, str] = {}
         self.columns: dict[str, str] = {}
 
-    def table(self, name: str, **kwargs) -> str:
-        tid = _add(s.catalog_table, schema_id=self.schema, name=name, **kwargs)
+    def table(self, name: str, **properties) -> str:
+        tid = self.ontology.table(self.schema, name, **properties)
         self.tables[name] = tid
         return tid
 
-    def column(self, table: str, name: str, position: int = 1, **kwargs) -> str:
-        cid = _add(
-            s.catalog_column,
-            table_id=self.tables[table],
-            name=name,
-            ordinal_position=position,
-            **kwargs,
+    def column(self, table: str, name: str, position: int = 1, **properties) -> str:
+        cid = self.ontology.column(
+            self.tables[table], name, ordinal_position=position, **properties
         )
         self.columns[f"{table}.{name}"] = cid
         return cid
 
-    def term(self, name: str, description: str | None = None) -> str:
-        return _add(s.term, name=f"{self.prefix}-{name}", description=description)
+    def foreign_key(self, source: str, target: str) -> None:
+        self.ontology.foreign_key(self.columns[source], self.columns[target])
 
-    def attribute(self, name: str, description: str | None = None) -> str:
-        return _add(
-            s.column_attribute,
-            name=f"{self.prefix}-{name}",
+    def term(
+        self,
+        name: str,
+        description: str | None = None,
+        *,
+        represents: tuple[str, ...] = (),
+    ) -> str:
+        return self.ontology.term(
+            f"{self.prefix}-{name}",
+            represents=[self.tables[table] for table in represents],
             description=description,
-            source_column=name,
-            term_name=name,
-            table_id="",
         )
+
+    def attribute(
+        self, name: str, term: str, *, column: str, description: str | None = None
+    ) -> str:
+        """An attribute of *term* that the column *column* has."""
+        return self.ontology.attribute(
+            f"{self.prefix}-{name}",
+            term_id=term,
+            column_id=self.columns[column],
+            description=description,
+        )
+
+    def tag(self, name: str) -> str:
+        return self.ontology.tag(f"{self.prefix}-{name}")
 
 
 @pytest.fixture
-def world():
-    w = World(f"t-{uuid.uuid4().hex[:8]}")
+def world(ontology: Ontology) -> World:
+    w = World(ontology)
 
     w.table("customers", table_type="base table", description="People who buy")
     w.column("customers", "customer_id", 1)
@@ -121,29 +113,10 @@ def world():
     w.table("tags", table_type="base table")
     w.column("tags", "tag_id", 1)
 
-    _link(
-        s.column__foreign_key,
-        source_column_id=w.columns["orders.customer_id"],
-        target_column_id=w.columns["customers.customer_id"],
-    )
-    _link(
-        s.column__foreign_key,
-        source_column_id=w.columns["order_tag.order_id"],
-        target_column_id=w.columns["orders.order_id"],
-    )
-    _link(
-        s.column__foreign_key,
-        source_column_id=w.columns["order_tag.tag_id"],
-        target_column_id=w.columns["tags.tag_id"],
-    )
-
-    yield w
-
-    store().query_write(
-        s.catalog_database.delete().where(s.catalog_database.c.name == w.prefix)
-    )
-    for table in (s.term, s.column_attribute, s.sql_attribute, s.tag):
-        store().query_write(table.delete().where(table.c.name.like(f"{w.prefix}%")))
+    w.foreign_key("orders.customer_id", "customers.customer_id")
+    w.foreign_key("order_tag.order_id", "orders.order_id")
+    w.foreign_key("order_tag.tag_id", "tags.tag_id")
+    return w
 
 
 def _by_name(rows: list[dict]) -> dict[str, dict]:
@@ -163,26 +136,14 @@ def test_tables_for_schema_counts_columns_and_terms(world) -> None:
     both produce a plausible-looking number — so the fixture makes one Term
     reachable *both* ways and asserts it is counted once.
     """
-    shared = world.term("Customer", "a buyer")
-    other = world.term("Contact")
-    _link(s.table__term, table_id=world.tables["customers"], term_id=shared)
+    shared = world.term("Customer", "a buyer", represents=("customers",))
+    other = world.term("Contact", represents=("tags",))
 
-    attribute = world.attribute("customer-name")
-    _link(
-        s.column__has_attribute,
-        column_id=world.columns["customers.name"],
-        attribute_id=attribute,
-    )
     # Same Term as the direct link -> must not count twice.
-    _link(s.column_attribute__term, attribute_id=attribute, term_id=shared)
+    world.attribute("customer-name", shared, column="customers.name")
     # A second, distinct Term via the SEMANTIC_FK route.
-    fk_attribute = world.attribute("customer-ref")
-    _link(
-        s.column__semantic_fk,
-        column_id=world.columns["customers.customer_id"],
-        attribute_id=fk_attribute,
-    )
-    _link(s.column_attribute__term, attribute_id=fk_attribute, term_id=other)
+    fk_attribute = world.attribute("customer-ref", other, column="tags.tag_id")
+    world.ontology.semantic_fk(world.columns["customers.customer_id"], fk_attribute)
 
     rows = _by_name(d.fetch_tables_for_schema(world.schema))
     assert rows["customers"]["terms_count"] == 2
@@ -192,20 +153,18 @@ def test_tables_for_schema_counts_columns_and_terms(world) -> None:
 
 
 def test_tables_for_schema_counts_sql(world) -> None:
-    query = _add(s.sql_query, sql_full_query=f"SELECT 1 -- {world.prefix}")
-    _link(s.sql_query__table, sql_query_id=query, table_id=world.tables["orders"])
+    world.ontology.statement(
+        f"SELECT 1 -- {world.prefix}", tables=[world.tables["orders"]]
+    )
 
     rows = _by_name(d.fetch_tables_for_schema(world.schema))
     assert rows["orders"]["sql_count"] == 1
     assert rows["customers"]["sql_count"] == 0
 
-    store().query_write(s.sql_query.delete().where(s.sql_query.c.id == query))
-
 
 def test_tables_for_schema_uses_the_description_fallback(world) -> None:
     """`orders` has no description of its own; its Term supplies one."""
-    term = world.term("Order", "a purchase")
-    _link(s.table__term, table_id=world.tables["orders"], term_id=term)
+    world.term("Order", "a purchase", represents=("orders",))
 
     rows = _by_name(d.fetch_tables_for_schema(world.schema))
     assert rows["orders"]["description"] == "a purchase"
@@ -214,23 +173,14 @@ def test_tables_for_schema_uses_the_description_fallback(world) -> None:
 
 
 def test_tables_for_schema_is_ordered_by_name(world) -> None:
-    """Compared against the *database's* sort, not Python's.
+    """By code point, which is how the catalog's binary collation orders names.
 
-    They disagree: `order_tag` sorts before `orders` by codepoint and after it
-    under a locale collation that ignores punctuation at the first level. The
-    contract is "ordered by name", and the database is what defines that order.
+    A locale collation would disagree: it ignores punctuation at the first
+    level, so it puts `order_tag` after `orders`, where code points put it
+    before.
     """
     names = [r["name"] for r in d.fetch_tables_for_schema(world.schema)]
-    expected = [
-        r["name"]
-        for r in store().query_read(
-            select(s.catalog_table.c.name)
-            .where(s.catalog_table.c.schema_id == world.schema)
-            .order_by(s.catalog_table.c.name)
-        )
-    ]
-    assert names == expected
-    assert len(names) > 1
+    assert names == ["customers", "order_tag", "orders", "tags"]
 
 
 def test_tables_for_schema_ignores_database_name(world) -> None:
@@ -246,8 +196,8 @@ def test_tables_for_schema_ignores_database_name(world) -> None:
 
 def test_tables_for_schema_carries_each_tables_tags(world) -> None:
     """Where a table's chips come from, there being no table detail read."""
-    tag = _add(s.tag, name=f"{world.prefix}-pii")
-    _link(s.tag_target, tag_id=tag, table_id=world.tables["orders"])
+    tag = world.tag("pii")
+    world.ontology.label(tag, TARGET_TABLE, world.tables["orders"])
 
     rows = _by_name(d.fetch_tables_for_schema(world.schema))
     assert [t["name"] for t in rows["orders"]["tags"]] == [f"{world.prefix}-pii"]
@@ -263,8 +213,7 @@ def test_tables_without_term_excludes_termed_tables(world) -> None:
     before = {r["name"] for r in d.fetch_all_tables_without_term(world.prefix)}
     assert before == {"customers", "orders", "order_tag", "tags"}
 
-    term = world.term("Order")
-    _link(s.table__term, table_id=world.tables["orders"], term_id=term)
+    world.term("Order", represents=("orders",))
 
     after = {r["name"] for r in d.fetch_all_tables_without_term(world.prefix)}
     assert after == before - {"orders"}
@@ -280,23 +229,19 @@ def test_tables_without_term_scopes_to_one_database(world) -> None:
     # The second database is created here rather than assumed. The fixture
     # builds exactly one, so comparing against whatever else happens to be in
     # the store passes only on a dirty database and fails on a clean one.
-    other_db = _add(s.catalog_database, name=f"{world.prefix}-other")
-    other_schema = _add(s.catalog_schema, database_id=other_db, name="shop")
-    _add(s.catalog_table, schema_id=other_schema, name="elsewhere")
-    try:
-        scoped = d.fetch_all_tables_without_term(world.prefix)
-        everything = d.fetch_all_tables_without_term()
+    other_db = world.ontology.database(f"{world.prefix}-other")
+    other_schema = world.ontology.schema(other_db, "shop")
+    world.ontology.table(other_schema, "elsewhere")
 
-        scoped_names = {r["name"] for r in scoped}
-        all_names = {r["name"] for r in everything}
-        assert scoped_names <= all_names
-        assert "elsewhere" in all_names, "unscoped must reach the other database"
-        assert "elsewhere" not in scoped_names, "scoped must not leak across databases"
-        assert len(everything) > len(scoped)
-    finally:
-        store().query_write(
-            s.catalog_database.delete().where(s.catalog_database.c.id == other_db)
-        )
+    scoped = d.fetch_all_tables_without_term(world.prefix)
+    everything = d.fetch_all_tables_without_term()
+
+    scoped_names = {r["name"] for r in scoped}
+    all_names = {r["name"] for r in everything}
+    assert scoped_names <= all_names
+    assert "elsewhere" in all_names, "unscoped must reach the other database"
+    assert "elsewhere" not in scoped_names, "scoped must not leak across databases"
+    assert len(everything) > len(scoped)
 
 
 def test_tables_without_term_reads_the_tables_own_description(world) -> None:
@@ -347,11 +292,9 @@ def test_columns_for_table_returns_none_for_a_missing_table() -> None:
 
 
 def test_columns_for_table_uses_the_description_fallback(world) -> None:
-    attribute = world.attribute("order-total", "money, in cents")
-    _link(
-        s.column__has_attribute,
-        column_id=world.columns["orders.total"],
-        attribute_id=attribute,
+    term = world.term("Order", represents=("orders",))
+    world.attribute(
+        "order-total", term, column="orders.total", description="money, in cents"
     )
     columns = {
         c["column_name"]: c
@@ -363,11 +306,7 @@ def test_columns_for_table_uses_the_description_fallback(world) -> None:
 
 def test_columns_for_table_parses_sample_values(world) -> None:
     """Stored as a JSON string; callers expect a list."""
-    store().query_write(
-        s.catalog_column.update()
-        .where(s.catalog_column.c.id == world.columns["orders.total"])
-        .values(sample_values='["1", "2"]')
-    )
+    d.store_column_sample_values(world.tables["orders"], {"total": ["1", "2"]})
     columns = {
         c["column_name"]: c
         for c in d.fetch_columns_for_table(world.tables["orders"])["columns"]
@@ -377,8 +316,8 @@ def test_columns_for_table_parses_sample_values(world) -> None:
 
 def test_columns_for_table_carries_each_columns_tags(world) -> None:
     """Read for the whole page at once, so an untagged column is an empty list."""
-    tag = _add(s.tag, name=f"{world.prefix}-pii")
-    _link(s.tag_target, tag_id=tag, column_id=world.columns["orders.total"])
+    tag = world.tag("pii")
+    world.ontology.label(tag, TARGET_COLUMN, world.columns["orders.total"])
 
     columns = {
         c["column_name"]: c
@@ -394,27 +333,13 @@ def test_columns_for_table_carries_each_columns_tags(world) -> None:
 
 
 def test_tables_by_ids_nests_column_summaries(world) -> None:
-    store().query_write(
-        s.catalog_column.update()
-        .where(s.catalog_column.c.id == world.columns["orders.order_id"])
-        .values(is_nullable=False)
+    d.patch_catalog_node(world.columns["orders.order_id"], {"is_nullable": False})
+    d.patch_catalog_node(world.columns["orders.customer_id"], {"is_nullable": True})
+    customer = world.term("Customer", represents=("customers",))
+    customer_ref = world.attribute(
+        "customer-ref", customer, column="customers.customer_id"
     )
-    store().query_write(
-        s.catalog_column.update()
-        .where(s.catalog_column.c.id == world.columns["orders.customer_id"])
-        .values(is_nullable=True)
-    )
-    customer_ref = world.attribute("customer-ref")
-    _link(
-        s.column__semantic_fk,
-        column_id=world.columns["orders.customer_id"],
-        attribute_id=customer_ref,
-    )
-    _link(
-        s.column__has_attribute,
-        column_id=world.columns["customers.customer_id"],
-        attribute_id=customer_ref,
-    )
+    world.ontology.semantic_fk(world.columns["orders.customer_id"], customer_ref)
     rows = {
         r["name"]: r
         for r in d.fetch_tables_by_ids(
@@ -495,12 +420,8 @@ def test_table_context_of_a_missing_table_is_empty_not_an_error() -> None:
 def test_table_context_keeps_the_columns_own_description_apart(world) -> None:
     world.table("notes")
     world.column("notes", "body")
-    attr = world.attribute("body", description="Borrowed")
-    _link(
-        s.column__has_attribute,
-        column_id=world.columns["notes.body"],
-        attribute_id=attr,
-    )
+    note = world.term("Note", represents=("notes",))
+    world.attribute("body", note, column="notes.body", description="Borrowed")
 
     (column,) = d.fetch_table_context(world.tables["notes"])["columns"]
 
@@ -527,12 +448,8 @@ def test_column_descriptions_fill_only_missing_or_name_only_ones(world) -> None:
     assert sorted(written) == sorted(
         [world.columns["ledger.blank"], world.columns["ledger.echo"]]
     )
-    rows = store().query_read(
-        select(s.catalog_column.c.name, s.catalog_column.c.description).where(
-            s.catalog_column.c.table_id == world.tables["ledger"]
-        )
-    )
-    assert {r["name"]: r["description"] for r in rows} == {
+    rows = d.fetch_columns_for_table(world.tables["ledger"])["columns"]
+    assert {r["column_name"]: r["description"] for r in rows} == {
         "blank": "Filled",
         "echo": "Replaced",
         "real": "Curated",
@@ -543,81 +460,18 @@ def test_column_descriptions_never_replace_a_certified_one(world: World) -> None
     world.table("ledger")
     world.column("ledger", "blank", 1)
     world.column("ledger", "echo", 2, description="ECHO")
-    store().query_write(
-        update(s.catalog_column)
-        .where(s.catalog_column.c.table_id == world.tables["ledger"])
-        .values(description_certified=True)
-    )
+    for column in ("ledger.blank", "ledger.echo"):
+        d.patch_catalog_node(world.columns[column], {"description_certified": True})
 
     written = d.store_column_descriptions(
         world.tables["ledger"], {"blank": "Filled", "echo": "Replaced"}
     )
 
     assert written == []
-    rows = store().query_read(
-        select(
-            s.catalog_column.c.name,
-            s.catalog_column.c.description,
-            s.catalog_column.c.description_certified,
-        ).where(s.catalog_column.c.table_id == world.tables["ledger"])
-    )
+    rows = d.fetch_columns_for_table(world.tables["ledger"])["columns"]
     assert {
-        r["name"]: (r["description"], r["description_certified"]) for r in rows
+        r["column_name"]: (r["description"], r["description_certified"]) for r in rows
     } == {"blank": (None, True), "echo": ("ECHO", True)}
-
-
-# --------------------------------------------------------------------------
-# fetch_tables_and_columns_by_node_ids
-# --------------------------------------------------------------------------
-
-
-def test_a_table_id_pulls_in_all_of_its_columns(world) -> None:
-    tables, columns, database = d.fetch_tables_and_columns_by_node_ids(
-        [world.tables["orders"]]
-    )
-    assert list(tables["table_name"]) == ["orders"]
-    assert sorted(columns["column_name"]) == ["customer_id", "order_id", "total"]
-    assert database == world.prefix
-
-
-def test_a_column_id_pulls_in_only_itself(world) -> None:
-    tables, columns, database = d.fetch_tables_and_columns_by_node_ids(
-        [world.columns["orders.total"]]
-    )
-    assert tables.empty
-    assert list(columns["column_name"]) == ["total"]
-    # The database name still resolves, from the column frame.
-    assert database == world.prefix
-
-
-def test_no_ids_yields_empty_frames_and_no_database() -> None:
-    tables, columns, database = d.fetch_tables_and_columns_by_node_ids([])
-    assert tables.empty and columns.empty
-    assert database == ""
-
-
-def test_node_ids_uses_the_fallback_for_columns_but_not_tables(world) -> None:
-    """Asymmetric, deliberately.
-
-    These frames feed embeddings. Widening what gets embedded — by applying the
-    table fallback here too — would shift retrieval results with no test
-    anywhere failing.
-    """
-    table__term = world.term("Order", "a purchase")
-    _link(s.table__term, table_id=world.tables["orders"], term_id=table__term)
-    attribute = world.attribute("order-total", "money, in cents")
-    _link(
-        s.column__has_attribute,
-        column_id=world.columns["orders.total"],
-        attribute_id=attribute,
-    )
-
-    tables, columns, _ = d.fetch_tables_and_columns_by_node_ids(
-        [world.tables["orders"]]
-    )
-    assert tables.iloc[0]["description"] is None
-    by_name = columns.set_index("column_name")["description"].to_dict()
-    assert by_name["total"] == "money, in cents"
 
 
 # --------------------------------------------------------------------------
@@ -626,23 +480,17 @@ def test_node_ids_uses_the_fallback_for_columns_but_not_tables(world) -> None:
 
 
 def test_mark_table_as_junction_is_idempotent_and_promote_only(world) -> None:
+    """Read back as the join-path expansion reads it: a table it connects
+    through is a junction only once marked."""
     table_id = world.tables["order_tag"]
-    before = store().query_read(
-        select(s.catalog_table.c.is_junction_table).where(
-            s.catalog_table.c.id == table_id
-        )
-    )
-    assert before[0]["is_junction_table"] is False
+    ends = [world.tables["orders"], world.tables["tags"]]
+    assert a.find_connected_junction_tables(ends)[0] == []
 
     d.mark_table_as_junction(table_id)
     d.mark_table_as_junction(table_id)
 
-    after = store().query_read(
-        select(s.catalog_table.c.is_junction_table).where(
-            s.catalog_table.c.id == table_id
-        )
-    )
-    assert after[0]["is_junction_table"] is True
+    junctions, _ = a.find_connected_junction_tables(ends)
+    assert junctions == [{"id": table_id, "name": "order_tag"}]
 
 
 def test_a_pure_junction_table_is_a_candidate(world) -> None:
@@ -676,45 +524,33 @@ def test_one_non_fk_column_disqualifies_the_table(world) -> None:
 
 def test_an_existing_attribute_disqualifies_the_table(world) -> None:
     """A column already carrying meaning is not raw join plumbing."""
-    attribute = world.attribute("tag-ref")
-    _link(
-        s.column__has_attribute,
-        column_id=world.columns["order_tag.tag_id"],
-        attribute_id=attribute,
-    )
+    tag = world.term("Tag", represents=("tags",))
+    world.attribute("tag-ref", tag, column="order_tag.tag_id")
     assert d.fetch_bridge_table_candidates(world.prefix) == []
 
 
 def test_an_existing_bridge_disqualifies_the_table(world) -> None:
     """Without this the suggester re-proposes a bridge it already created."""
-    query = _add(s.sql_query, sql_full_query=f"SELECT 2 -- {world.prefix}")
-    _link(s.sql_query__table, sql_query_id=query, table_id=world.tables["order_tag"])
-    attribute = _add(
-        s.sql_attribute,
-        name=f"{world.prefix}-bridge",
+    world.ontology.sql_attribute(
+        f"{world.prefix}-bridge",
+        tables=[world.tables["order_tag"]],
         source=SQL_ATTR_SOURCE_BRIDGE,
     )
-    _link(s.sql_attribute__sql, attribute_id=attribute, sql_query_id=query)
 
     assert d.fetch_bridge_table_candidates(world.prefix) == []
-
-    store().query_write(s.sql_query.delete().where(s.sql_query.c.id == query))
 
 
 def test_a_bridge_from_some_other_source_does_not_disqualify(world) -> None:
     """The source filter is load-bearing; any SqlAttribute would over-exclude."""
-    query = _add(s.sql_query, sql_full_query=f"SELECT 3 -- {world.prefix}")
-    _link(s.sql_query__table, sql_query_id=query, table_id=world.tables["order_tag"])
-    attribute = _add(
-        s.sql_attribute, name=f"{world.prefix}-manual", source=SQL_ATTR_SOURCE_MANUAL
+    world.ontology.sql_attribute(
+        f"{world.prefix}-manual",
+        tables=[world.tables["order_tag"]],
+        source=SQL_ATTR_SOURCE_MANUAL,
     )
-    _link(s.sql_attribute__sql, attribute_id=attribute, sql_query_id=query)
 
     assert [r["table_name"] for r in d.fetch_bridge_table_candidates(world.prefix)] == [
         "order_tag"
     ]
-
-    store().query_write(s.sql_query.delete().where(s.sql_query.c.id == query))
 
 
 def test_a_semantic_fk_counts_as_a_foreign_key(world) -> None:
@@ -729,23 +565,11 @@ def test_a_semantic_fk_counts_as_a_foreign_key(world) -> None:
     world.column("order_note", "order_ref", 1)
     world.column("order_note", "tag_ref", 2)
 
-    _link(
-        s.column__foreign_key,
-        source_column_id=world.columns["order_note.order_ref"],
-        target_column_id=world.columns["orders.order_id"],
-    )
+    world.foreign_key("order_note.order_ref", "orders.order_id")
     # No real constraint for tag_ref -- only a semantic one, owned by tags.tag_id.
-    attribute = world.attribute("tag-identity")
-    _link(
-        s.column__has_attribute,
-        column_id=world.columns["tags.tag_id"],
-        attribute_id=attribute,
-    )
-    _link(
-        s.column__semantic_fk,
-        column_id=world.columns["order_note.tag_ref"],
-        attribute_id=attribute,
-    )
+    tag = world.term("Tag", represents=("tags",))
+    attribute = world.attribute("tag-identity", tag, column="tags.tag_id")
+    world.ontology.semantic_fk(world.columns["order_note.tag_ref"], attribute)
 
     rows = {r["table_name"]: r for r in d.fetch_bridge_table_candidates(world.prefix)}
     assert "order_note" in rows
@@ -762,11 +586,7 @@ def test_a_self_referential_bridge_is_allowed(world) -> None:
     world.column("also_order", "order_id", 1)
     world.column("also_order", "also_order_id", 2)
     for column in ("order_id", "also_order_id"):
-        _link(
-            s.column__foreign_key,
-            source_column_id=world.columns[f"also_order.{column}"],
-            target_column_id=world.columns["orders.order_id"],
-        )
+        world.foreign_key(f"also_order.{column}", "orders.order_id")
 
     rows = {r["table_name"]: r for r in d.fetch_bridge_table_candidates(world.prefix)}
     assert "also_order" in rows
@@ -778,11 +598,7 @@ def test_a_single_column_table_is_not_a_bridge(world) -> None:
     """`tags` is all-FK-free but more to the point has one column."""
     world.table("solo", table_type="base table")
     world.column("solo", "order_id", 1)
-    _link(
-        s.column__foreign_key,
-        source_column_id=world.columns["solo.order_id"],
-        target_column_id=world.columns["orders.order_id"],
-    )
+    world.foreign_key("solo.order_id", "orders.order_id")
     names = [r["table_name"] for r in d.fetch_bridge_table_candidates(world.prefix)]
     assert "solo" not in names
 
@@ -790,7 +606,7 @@ def test_a_single_column_table_is_not_a_bridge(world) -> None:
 def test_an_fk_pointing_outside_the_catalog_disqualifies(world) -> None:
     """The second of the two size checks, and the reason both exist.
 
-    A column with a `column__foreign_key` row whose target column is gone passes
+    A column with a foreign key whose target column is gone passes
     "every column has an outgoing edge" and fails "every edge lands somewhere".
     Here the target column is deleted after the fact, which is what a partial
     ingest leaves behind.
@@ -799,24 +615,14 @@ def test_an_fk_pointing_outside_the_catalog_disqualifies(world) -> None:
     world.table("tag_link", table_type="base table")
     world.column("tag_link", "tag_id", 1)
     world.column("tag_link", "other_id", 2)
-    _link(
-        s.column__foreign_key,
-        source_column_id=world.columns["tag_link.tag_id"],
-        target_column_id=world.columns["tags.tag_id"],
-    )
-    _link(
-        s.column__foreign_key,
-        source_column_id=world.columns["tag_link.other_id"],
-        target_column_id=orphan,
-    )
+    world.foreign_key("tag_link.tag_id", "tags.tag_id")
+    world.foreign_key("tag_link.other_id", "tags.external_id")
     assert "tag_link" in [
         r["table_name"] for r in d.fetch_bridge_table_candidates(world.prefix)
     ]
 
-    # The FK row cascades away with its target, leaving other_id unresolvable.
-    store().query_write(
-        s.catalog_column.delete().where(s.catalog_column.c.id == orphan)
-    )
+    # The FK goes with its target, leaving other_id unresolvable.
+    delete_columns_batch([orphan])
     assert "tag_link" not in [
         r["table_name"] for r in d.fetch_bridge_table_candidates(world.prefix)
     ]

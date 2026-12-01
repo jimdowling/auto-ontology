@@ -12,8 +12,7 @@ none of which a compiled statement shows.
 Two properties get the most attention because they are the ones a reasonable
 change quietly breaks:
 
-* **Substring, not prefix.** ``ental`` has to find ``rental_count``. This is the
-  reason the indexes are ``pg_trgm`` rather than ``tsvector``, and a port to
+* **Substring, not prefix.** ``ental`` has to find ``rental_count``. A port to
   full-text search would pass every other test in this file.
 * **Name and description are matched whole.** Two tokens split across the two
   fields is not a hit, or every column named after a word in its table's
@@ -22,177 +21,93 @@ change quietly breaks:
 
 from __future__ import annotations
 
-import os
 import uuid
-from collections.abc import Iterator
 
 import pytest
 
-pytest.importorskip("sqlalchemy")
-
-from auto_ontology.catalog.constants import Labels, TableTypes  # noqa: E402
-from auto_ontology.dal import schema as s  # noqa: E402
-from auto_ontology.dal import search  # noqa: E402
-from auto_ontology.dal.session import store, write_transaction  # noqa: E402
-from auto_ontology.semantic.constants import (  # noqa: E402
-    LABEL_COLUMN_ATTRIBUTE,
-    LABEL_TERM,
-    SEMANTIC_SOURCE,
-)
+from auto_ontology.catalog.constants import Labels, TableTypes
+from auto_ontology.dal import search
+from auto_ontology.dal.tags import TARGET_COLUMN, TARGET_TABLE, TARGET_TERM
+from auto_ontology.dal.tests.builders import Ontology
+from auto_ontology.semantic.constants import LABEL_COLUMN_ATTRIBUTE, LABEL_TERM
 
 ALL_TYPES = set(search.SEARCH_OBJECT_TYPES)
 
 
-@pytest.fixture(scope="module", autouse=True)
-def require_schema():
-    if not os.environ.get("POSTGRES_USER"):
-        pytest.skip("POSTGRES_* not set")
-    try:
-        store().query_read("SELECT 1 FROM term LIMIT 1")
-    except Exception as exc:  # noqa: BLE001
-        pytest.skip(f"auto_ontology schema unavailable (alembic upgrade head): {exc}")
+@pytest.fixture(autouse=True)
+def require_store() -> None:
+    from auto_ontology.infra.mysql import store_configured
 
-
-def _add(table, **values) -> str:
-    return store().query_write(table.insert().values(**values).returning(table.c.id))[
-        0
-    ]["id"]
+    if not store_configured():
+        pytest.skip("MYSQL_* not set")
 
 
 class World:
-    """A catalog and semantic layer whose names exist only for this test run.
+    """A catalog and semantic layer whose names exist only for this test.
 
-    Every name carries the run's unique prefix, so a search for it cannot reach
-    the seeded Pagila rows the developer database also holds, and two runs
-    against the same database cannot see each other.
+    Every name carries the test's unique prefix, so a search for it cannot
+    reach the seeded Pagila rows the developer database also holds, and two
+    tests against the same database cannot see each other.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, ontology: Ontology) -> None:
+        self.ontology = ontology
         self.prefix = f"gz{uuid.uuid4().hex[:8]}"
         p = self.prefix
 
-        self.database = _add(s.catalog_database, name=f"{p}_warehouse")
-        self.schema = _add(
-            s.catalog_schema, database_id=self.database, name=f"{p}_public"
+        self.database = ontology.database(f"{p}_warehouse")
+        self.schema = ontology.schema(self.database, f"{p}_public")
+        self.table = ontology.table(
+            self.schema, f"{p}_rental", table_type=TableTypes.BASE_TABLE
         )
-        self.table = _add(
-            s.catalog_table,
-            schema_id=self.schema,
-            name=f"{p}_rental",
-            table_type=TableTypes.BASE_TABLE,
+        self.view = ontology.table(
+            self.schema, f"{p}_rental_summary", table_type=TableTypes.VIEW
         )
-        self.view = _add(
-            s.catalog_table,
-            schema_id=self.schema,
-            name=f"{p}_rental_summary",
-            table_type=TableTypes.VIEW,
-        )
-        self.column = _add(
-            s.catalog_column,
-            table_id=self.table,
-            name=f"{p}_total_amount",
+        self.column = ontology.column(
+            self.table,
+            f"{p}_total_amount",
             description=f"{p} how much the customer paid",
         )
-        self.term = _add(
-            s.term,
-            name=f"{p}_Revenue",
-            source=SEMANTIC_SOURCE,
-            synonyms=[f"{p} Business Unit", f"{p} Takings"],
-            name_certified=True,
-            description_certified=True,
-        )
         # Visibility is a represented Term; an unrepresented one must not show.
-        store().query_write(
-            s.table__term.insert().values(table_id=self.table, term_id=self.term)
+        self.term = ontology.term(
+            f"{p}_Revenue",
+            represents=[self.table],
+            synonyms=[f"{p} Business Unit", f"{p} Takings"],
         )
-        self.orphan_term = _add(
-            s.term, name=f"{p}_Orphan", source=SEMANTIC_SOURCE, synonyms=[]
+        ontology.certify_term(self.term)
+        self.orphan_term = ontology.term(f"{p}_Orphan")
+        self.attribute = ontology.attribute(
+            f"{p}_net_total", term_id=self.term, column_id=self.column
         )
-        self.attribute = _add(
-            s.column_attribute,
-            name=f"{p}_net_total",
-            source_column=f"{p}_total_amount",
-            term_name=f"{p}_Revenue",
-            table_id=self.table,
-            certified=True,
-        )
-        store().query_write(
-            s.column_attribute__term.insert().values(
-                attribute_id=self.attribute, term_id=self.term
-            )
-        )
+        ontology.certify_attribute(self.attribute, self.term)
         # An attribute has no page of its own, so these two are as unreachable
         # as an unrepresented Term: one has no Term at all, the other's Term is
         # itself hidden.
-        self.unlinked_attribute = _add(
-            s.column_attribute,
-            name=f"{p}_net_unlinked",
-            source_column=f"{p}_total_amount",
-            term_name=f"{p}_Nothing",
-            table_id=self.table,
+        self.unlinked_attribute = ontology.termless_attribute(
+            f"{p}_net_unlinked", column_id=self.column
         )
-        self.hidden_term_attribute = _add(
-            s.column_attribute,
-            name=f"{p}_net_hidden",
-            source_column=f"{p}_total_amount",
-            term_name=f"{p}_Orphan",
-            table_id=self.table,
-        )
-        store().query_write(
-            s.column_attribute__term.insert().values(
-                attribute_id=self.hidden_term_attribute, term_id=self.orphan_term
-            )
+        self.hidden_term_attribute = ontology.attribute(
+            f"{p}_net_hidden", term_id=self.orphan_term, column_id=self.column
         )
         # Two tags over two kinds, and deliberately not over everything: the
         # view, the column, the attribute and the containers above them stay
         # unlabelled, which is what the ``(blanks)`` half of the filter has to
         # find.
-        self.tag = _add(s.tag, name=f"{p}_pii")
-        self.other_tag = _add(s.tag, name=f"{p}_curated")
-        store().query_write(
-            s.tag_target.insert().values(tag_id=self.tag, table_id=self.table)
-        )
-        store().query_write(
-            s.tag_target.insert().values(tag_id=self.tag, term_id=self.term)
-        )
-        store().query_write(
-            s.tag_target.insert().values(tag_id=self.other_tag, column_id=self.column)
-        )
+        self.tag = ontology.tag(f"{p}_pii")
+        self.other_tag = ontology.tag(f"{p}_curated")
+        ontology.label(self.tag, TARGET_TABLE, self.table)
+        ontology.label(self.tag, TARGET_TERM, self.term)
+        ontology.label(self.other_tag, TARGET_COLUMN, self.column)
+
+    def aliased_term(self, name: str, alias: str) -> str:
+        """A visible Term called *name* whose only alias is *alias*, no
+        description."""
+        return self.ontology.term(name, represents=[self.table], synonyms=[alias])
 
 
-@pytest.fixture(scope="module")
-def world() -> Iterator[World]:
-    """Build the fixture once, and take it back out again.
-
-    Deleting the database cascades to its schema, table, columns and the
-    ``table__term`` link; the semantic rows hang off nothing and go by hand.
-    The tags go the same way, and take their ``tag_target`` rows with them --
-    every one of those columns is ``ondelete="CASCADE"`` from both ends.
-    """
-    with write_transaction():
-        built = World()
-    yield built
-    with write_transaction():
-        store().query_write(
-            s.tag.delete().where(s.tag.c.id.in_([built.tag, built.other_tag]))
-        )
-        store().query_write(
-            s.catalog_database.delete().where(s.catalog_database.c.id == built.database)
-        )
-        store().query_write(
-            s.column_attribute.delete().where(
-                s.column_attribute.c.id.in_(
-                    [
-                        built.attribute,
-                        built.unlinked_attribute,
-                        built.hidden_term_attribute,
-                    ]
-                )
-            )
-        )
-        store().query_write(
-            s.term.delete().where(s.term.c.id.in_([built.term, built.orphan_term]))
-        )
+@pytest.fixture
+def world(ontology: Ontology) -> World:
+    return World(ontology)
 
 
 def _find(world: World, term: str, types: set[str] | None = None, **kwargs) -> list:
@@ -220,7 +135,7 @@ def _names(rows: list) -> set[str]:
 
 
 def test_matches_the_middle_of_a_word(world: World) -> None:
-    """The property `tsvector` cannot provide, and the reason for `pg_trgm`."""
+    """The property a full-text index cannot provide."""
     hits = _find(world, "otal_amou", include_description=False)
     assert f"{world.prefix}_total_amount" in _names(hits)
 
@@ -254,7 +169,7 @@ def test_description_is_searched_only_when_asked(world: World) -> None:
 
 
 def test_like_wildcards_in_the_query_are_literal(world: World) -> None:
-    """``_`` is legal in an identifier and a wildcard to Postgres.
+    """``_`` is legal in an identifier and a wildcard to ``LIKE``.
 
     Unescaped, this query would also match ``total_amount`` — the search would
     quietly answer a question the user did not ask.
@@ -504,71 +419,40 @@ class DataWorld:
     place a Column, and one that forgets a View is a table.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, ontology: Ontology) -> None:
         self.prefix = f"dz{uuid.uuid4().hex[:8]}"
         p = self.prefix
 
-        self.left = _add(s.catalog_database, name=f"{p}_left")
-        self.sales = _add(s.catalog_schema, database_id=self.left, name=f"{p}_sales")
-        self.finance = _add(
-            s.catalog_schema, database_id=self.left, name=f"{p}_finance"
+        self.left = ontology.database(f"{p}_left")
+        self.sales = ontology.schema(self.left, f"{p}_sales")
+        self.finance = ontology.schema(self.left, f"{p}_finance")
+        self.orders = ontology.table(
+            self.sales, f"{p}_orders", table_type=TableTypes.BASE_TABLE
         )
-        self.orders = _add(
-            s.catalog_table,
-            schema_id=self.sales,
-            name=f"{p}_orders",
-            table_type=TableTypes.BASE_TABLE,
+        self.ledger = ontology.table(
+            self.finance, f"{p}_ledger", table_type=TableTypes.BASE_TABLE
         )
-        self.ledger = _add(
-            s.catalog_table,
-            schema_id=self.finance,
-            name=f"{p}_ledger",
-            table_type=TableTypes.BASE_TABLE,
-        )
-        self.amount = _add(s.catalog_column, table_id=self.orders, name=f"{p}_amount")
+        self.amount = ontology.column(self.orders, f"{p}_amount")
 
-        self.right = _add(s.catalog_database, name=f"{p}_right")
-        self.archive = _add(
-            s.catalog_schema, database_id=self.right, name=f"{p}_archive"
+        self.right = ontology.database(f"{p}_right")
+        self.archive = ontology.schema(self.right, f"{p}_archive")
+        self.old_orders = ontology.table(
+            self.archive, f"{p}_orders_old", table_type=TableTypes.BASE_TABLE
         )
-        self.old_orders = _add(
-            s.catalog_table,
-            schema_id=self.archive,
-            name=f"{p}_orders_old",
-            table_type=TableTypes.BASE_TABLE,
-        )
-        self.old_view = _add(
-            s.catalog_table,
-            schema_id=self.archive,
-            name=f"{p}_orders_view",
-            table_type=TableTypes.VIEW,
+        self.old_view = ontology.table(
+            self.archive, f"{p}_orders_view", table_type=TableTypes.VIEW
         )
 
         # A Term matching the same prefix, and reachable by an alias as well as
         # by its name -- the two routes the filter has to close separately.
-        self.term = _add(
-            s.term,
-            name=f"{p}_Orders",
-            source=SEMANTIC_SOURCE,
-            synonyms=[f"{p} Purchases"],
-        )
-        store().query_write(
-            s.table__term.insert().values(table_id=self.orders, term_id=self.term)
+        self.term = ontology.term(
+            f"{p}_Orders", represents=[self.orders], synonyms=[f"{p} Purchases"]
         )
 
 
-@pytest.fixture(scope="module")
-def data_world() -> Iterator[DataWorld]:
-    with write_transaction():
-        built = DataWorld()
-    yield built
-    with write_transaction():
-        store().query_write(
-            s.catalog_database.delete().where(
-                s.catalog_database.c.id.in_([built.left, built.right])
-            )
-        )
-        store().query_write(s.term.delete().where(s.term.c.id == built.term))
+@pytest.fixture
+def data_world(ontology: Ontology) -> DataWorld:
+    return DataWorld(ontology)
 
 
 def _under(data: DataWorld, *ids: str, types: set[str] | None = None) -> set[str]:
@@ -717,16 +601,12 @@ def test_the_matching_statements_narrow_by_data_too(data_world: DataWorld) -> No
     rule would quietly label every table in the catalog rather than the ones
     on screen.
     """
-    selects = search.matching_id_selects(
+    found = search.matching_ids(
         search.search_tokens(data_world.prefix),
         ALL_TYPES,
         include_description=False,
         data_ids=[data_world.sales],
     )
-    found = {
-        label: {row["id"] for row in store().query_read(q)}
-        for label, q in selects.items()
-    }
     assert found == {
         Labels.TABLE: {data_world.orders},
         Labels.COLUMN: {data_world.amount},
@@ -855,17 +735,6 @@ def test_a_term_matching_name_and_synonym_is_one_hit(world: World) -> None:
     assert ids.count(world.term) == 1
 
 
-def _aliased_term(world: World, name: str, alias: str) -> str:
-    """A visible Term called *name* whose only alias is *alias*, no description."""
-    term_id = _add(
-        s.term, name=name, source=SEMANTIC_SOURCE, synonyms=[alias], description=None
-    )
-    store().query_write(
-        s.table__term.insert().values(table_id=world.table, term_id=term_id)
-    )
-    return term_id
-
-
 def test_the_alias_cap_is_spent_on_terms_the_text_match_missed(world: World) -> None:
     """*synonym_limit* has to buy rescues, not duplicates of the page.
 
@@ -877,27 +746,20 @@ def test_the_alias_cap_is_spent_on_terms_the_text_match_missed(world: World) -> 
     """
     needle = f"{world.prefix}kw"
     alias = f"{needle} alias"
-    created: list[str] = []
-    try:
-        with write_transaction():
-            created.append(_aliased_term(world, f"{needle}_named_term", alias))
-            created.append(
-                _aliased_term(world, f"{world.prefix}_zzz_alias_only", alias)
-            )
-        hits = search.fetch_global_search(
-            search.search_tokens(needle),
-            {LABEL_TERM},
-            include_description=False,
-            synonym_tokens=search.synonym_word_tokens(needle),
-            synonym_limit=1,
-        )
-        assert _names(hits) == {
-            f"{needle}_named_term",
-            f"{world.prefix}_zzz_alias_only",
-        }
-    finally:
-        with write_transaction():
-            store().query_write(s.term.delete().where(s.term.c.id.in_(created)))
+    world.aliased_term(f"{needle}_named_term", alias)
+    world.aliased_term(f"{world.prefix}_zzz_alias_only", alias)
+
+    hits = search.fetch_global_search(
+        search.search_tokens(needle),
+        {LABEL_TERM},
+        include_description=False,
+        synonym_tokens=search.synonym_word_tokens(needle),
+        synonym_limit=1,
+    )
+    assert _names(hits) == {
+        f"{needle}_named_term",
+        f"{world.prefix}_zzz_alias_only",
+    }
 
 
 def test_an_alias_only_term_with_no_description_still_comes_back(
@@ -911,22 +773,15 @@ def test_an_alias_only_term_with_no_description_still_comes_back(
     caller asked for descriptions — which is the default in the UI's All tab.
     """
     needle = f"{world.prefix}nd"
-    created: list[str] = []
-    try:
-        with write_transaction():
-            created.append(
-                _aliased_term(world, f"{world.prefix}_zzz_nulldesc", f"{needle} alias")
-            )
-        hits = search.fetch_global_search(
-            search.search_tokens(needle),
-            {LABEL_TERM},
-            include_description=True,
-            synonym_tokens=search.synonym_word_tokens(needle),
-        )
-        assert f"{world.prefix}_zzz_nulldesc" in _names(hits)
-    finally:
-        with write_transaction():
-            store().query_write(s.term.delete().where(s.term.c.id.in_(created)))
+    world.aliased_term(f"{world.prefix}_zzz_nulldesc", f"{needle} alias")
+
+    hits = search.fetch_global_search(
+        search.search_tokens(needle),
+        {LABEL_TERM},
+        include_description=True,
+        synonym_tokens=search.synonym_word_tokens(needle),
+    )
+    assert f"{world.prefix}_zzz_nulldesc" in _names(hits)
 
 
 # --------------------------------------------------------------------------
@@ -1026,37 +881,24 @@ def test_list_limit_keeps_name_hits_ahead_of_earlier_description_matches(
     world: World,
 ) -> None:
     """A Column branch full of description hits must not crowd Table/View out of All."""
-    extra_ids: list[str] = []
     term = f"{world.prefix}_rental"
-    try:
-        with write_transaction():
-            for i in range(5):
-                extra_ids.append(
-                    _add(
-                        s.catalog_column,
-                        table_id=world.table,
-                        name=f"{world.prefix}_zzzz_col_{i}",
-                        description=f"mentions {term} in passing",
-                    )
-                )
-        hits = search.fetch_global_search(
-            search.search_tokens(term),
-            ALL_TYPES,
-            include_description=True,
-            limit=2,
+    for i in range(5):
+        world.ontology.column(
+            world.table,
+            f"{world.prefix}_zzzz_col_{i}",
+            description=f"mentions {term} in passing",
         )
-        assert [row["name"] for row in hits] == [
-            f"{world.prefix}_rental",
-            f"{world.prefix}_rental_summary",
-        ]
-    finally:
-        if extra_ids:
-            with write_transaction():
-                store().query_write(
-                    s.catalog_column.delete().where(
-                        s.catalog_column.c.id.in_(extra_ids)
-                    )
-                )
+
+    hits = search.fetch_global_search(
+        search.search_tokens(term),
+        ALL_TYPES,
+        include_description=True,
+        limit=2,
+    )
+    assert [row["name"] for row in hits] == [
+        f"{world.prefix}_rental",
+        f"{world.prefix}_rental_summary",
+    ]
 
 
 def test_an_unrelated_alias_does_not_outrank_a_description_hit(world: World) -> None:
@@ -1068,38 +910,18 @@ def test_an_unrelated_alias_does_not_outrank_a_description_hit(world: World) -> 
     here match on description alone, so the shorter name has to win.
     """
     needle = f"{world.prefix}zneedle"
-    extra_term: str | None = None
-    extra_column: str | None = None
-    try:
-        with write_transaction():
-            extra_term = _add(
-                s.term,
-                name=f"{world.prefix}_zzz_aliased_term",
-                source=SEMANTIC_SOURCE,
-                synonyms=[f"{world.prefix} Unrelated Alias"],
-                description=f"mentions {needle} in passing",
-            )
-            store().query_write(
-                s.table__term.insert().values(table_id=world.table, term_id=extra_term)
-            )
-            extra_column = _add(
-                s.catalog_column,
-                table_id=world.table,
-                name=f"{world.prefix}_c",
-                description=f"mentions {needle} in passing",
-            )
-        hits = _find(world, needle, include_description=True, limit=1)
-        assert [row["name"] for row in hits] == [f"{world.prefix}_c"]
-    finally:
-        with write_transaction():
-            if extra_column is not None:
-                store().query_write(
-                    s.catalog_column.delete().where(
-                        s.catalog_column.c.id == extra_column
-                    )
-                )
-            if extra_term is not None:
-                store().query_write(s.term.delete().where(s.term.c.id == extra_term))
+    world.ontology.term(
+        f"{world.prefix}_zzz_aliased_term",
+        represents=[world.table],
+        synonyms=[f"{world.prefix} Unrelated Alias"],
+        description=f"mentions {needle} in passing",
+    )
+    world.ontology.column(
+        world.table, f"{world.prefix}_c", description=f"mentions {needle} in passing"
+    )
+
+    hits = _find(world, needle, include_description=True, limit=1)
+    assert [row["name"] for row in hits] == [f"{world.prefix}_c"]
 
 
 def test_counts_are_not_capped_by_the_list_limit(world: World) -> None:
@@ -1124,7 +946,7 @@ def test_counts_respect_the_object_filter(world: World) -> None:
 
 
 # --------------------------------------------------------------------------
-# matching_id_selects — the match a rule replays
+# matching_ids — the match a rule replays
 # --------------------------------------------------------------------------
 #
 # The third path, and the one with no page to fill: a rule labels everything
@@ -1139,17 +961,13 @@ def _matching_ids(
     types: set[str] | None = None,
     **kwargs,
 ) -> dict[str, set[str]]:
-    """Run every statement :func:`matching_id_selects` built, as a rule would."""
-    selects = search.matching_id_selects(
+    """What a rule replaying *term* matches."""
+    return search.matching_ids(
         search.search_tokens(term),
         types or ALL_TYPES,
         synonym_tokens=search.synonym_word_tokens(term),
         **kwargs,
     )
-    return {
-        label: {row["id"] for row in store().query_read(statement)}
-        for label, statement in selects.items()
-    }
 
 
 def test_the_match_is_not_capped_at_the_list_limit(world: World) -> None:
@@ -1160,33 +978,18 @@ def test_the_match_is_not_capped_at_the_list_limit(world: World) -> None:
     unlabelled however many times ingest re-ran it.
     """
     needle = f"{world.prefix}zbulk"
-    extra: list[str] = []
-    try:
-        with write_transaction():
-            for i in range(search.LIST_LIMIT + 50):
-                extra.append(
-                    _add(
-                        s.catalog_column,
-                        table_id=world.table,
-                        name=f"{needle}_{i:04d}",
-                    )
-                )
+    extra = {
+        world.ontology.column(world.table, f"{needle}_{i:04d}")
+        for i in range(search.LIST_LIMIT + 50)
+    }
 
-        listed = search.fetch_global_search(
-            search.search_tokens(needle), {Labels.COLUMN}, include_description=False
-        )
-        matched = _matching_ids(
-            world, needle, {Labels.COLUMN}, include_description=False
-        )
+    listed = search.fetch_global_search(
+        search.search_tokens(needle), {Labels.COLUMN}, include_description=False
+    )
+    matched = _matching_ids(world, needle, {Labels.COLUMN}, include_description=False)
 
-        assert len(listed) == search.LIST_LIMIT
-        assert matched[Labels.COLUMN] == set(extra)
-    finally:
-        if extra:
-            with write_transaction():
-                store().query_write(
-                    s.catalog_column.delete().where(s.catalog_column.c.id.in_(extra))
-                )
+    assert len(listed) == search.LIST_LIMIT
+    assert matched[Labels.COLUMN] == extra
 
 
 def test_the_match_agrees_with_the_count(world: World) -> None:
@@ -1194,7 +997,7 @@ def test_the_match_agrees_with_the_count(world: World) -> None:
 
     ``View`` is folded into ``Table`` here and counted apart there, so the
     comparison is over the total rather than per key -- see
-    :func:`matching_id_selects` on why a view is labelled as the table it is.
+    :func:`search.matching_ids` on why a view is labelled as the table it is.
     """
     counts = search.count_global_search(
         search.search_tokens(world.prefix), ALL_TYPES, include_description=False
@@ -1242,14 +1045,14 @@ def test_a_term_reached_only_by_an_alias_is_matched(world: World) -> None:
 
 def test_aliases_are_ignored_when_the_rule_says_so(world: World) -> None:
     """``synonyms: false`` in a rule's filters reaches here as no tokens."""
-    selects = search.matching_id_selects(
+    matched = search.matching_ids(
         search.search_tokens(f"{world.prefix} Takings"),
         {LABEL_TERM},
         include_description=False,
         synonym_tokens=[],
     )
 
-    assert store().query_read(selects[LABEL_TERM]) == []
+    assert matched == {LABEL_TERM: set()}
 
 
 def test_an_unrepresented_term_is_not_matched(world: World) -> None:
@@ -1307,8 +1110,8 @@ def test_the_matching_statements_respect_the_tag_filter(world: World) -> None:
     assert Labels.DB not in ids
 
 
-def test_a_query_that_matches_nothing_builds_no_statements() -> None:
+def test_a_query_that_matches_nothing_matches_no_kind() -> None:
     """Read by a caller syncing labels as "this rule matches nothing", which is
     a legitimate state for a standing rule."""
-    assert search.matching_id_selects([], ALL_TYPES, include_description=False) == {}
-    assert search.matching_id_selects(["x"], set(), include_description=False) == {}
+    assert search.matching_ids([], ALL_TYPES, include_description=False) == {}
+    assert search.matching_ids(["x"], set(), include_description=False) == {}

@@ -35,6 +35,7 @@ from auto_ontology.server.sql_attributes.service import (
     SqlAttributeSqlError,
     create_sql_attribute,
 )
+from auto_ontology.store.context import carry
 from auto_ontology.utils.llm_invoke import (
     get_llm_client,
     invoke_with_structured_output,
@@ -748,7 +749,7 @@ def suggest_sql_attributes(database_name: str) -> int:
         return created
 
     with ThreadPoolExecutor(max_workers=_TERM_WORKERS) as pool:
-        futures = {pool.submit(_process_term, row): row for row in term_rows}
+        futures = {pool.submit(carry(_process_term), row): row for row in term_rows}
         for future in as_completed(futures):
             try:
                 new_attr_ids.extend(future.result())

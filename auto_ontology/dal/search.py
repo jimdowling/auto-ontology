@@ -2,63 +2,47 @@
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Global search across the catalog and semantic tables.
+"""Global search across the catalog and semantic labels, on relate.
 
-One query term, ten tables, one ranked list. Three decisions shape the rest:
+One query, ten labels, one ranked list; the RonDB module this replaced, in the
+history at the parent of the move, is the specification and its docstrings
+give the reasons. In short:
 
-* **It is a substring match, and only that.** ``contains`` is the sole
-  ``text_match_option`` the API offers, so typing ``mount`` must find
-  ``total_amount``. That is why the indexes behind this are ``pg_trgm`` GIN
-  rather than ``tsvector``: full-text search reaches the front of a token and no
-  further, so it would silently stop finding the word it sits inside of.
-* **Each field is matched separately, not together.** A hit needs *every*
-  token in its name, or *every* token in its description; never some of each.
-  Splitting a search across two fields is how "revenue report" starts matching
-  a column named ``revenue`` on a table described as a report.
-* **Synonyms match whole words instead.** ``unit`` finds the Term whose synonym
-  is ``Business Unit``; ``uni`` does not. Substring-matching an alias list
-  produces noise the user cannot see the cause of, because the alias that
-  matched is not the text on screen.
+* **A substring match.** A hit has every token in its lowered name, or, when
+  descriptions are searched, every token in its lowered description; never
+  some of each. Nothing indexes a substring, so a search reads every node of
+  the labels it asks for.
+* **Synonyms match whole words.** A Term is also a hit when one of its
+  synonyms holds every synonym token as a whole word.
+* **What is shown is what has a page.** A Term is a hit only when it is
+  ``semantic`` and a Table represents it; an attribute only when it is a
+  property of such a Term.
+* **The filters.** Object types (``View`` is a Table whose ``table_type`` is a
+  view's), tags (any of the tag ids, or, with *include_untagged*, no tag at
+  all; a label that cannot carry a tag is untagged), and data (database and
+  schema ids: Tables and Columns under them, nothing else).
 
-The label vocabulary is deliberate, not a leftover from the graph. ``label`` is
-the API's ``type`` field and the key the frontend tabs results by, so ``Term``
-and ``ColumnAttribute`` are part of the response contract -- renaming them here
-renames them in the UI.
+Three reads run the same match: the list (:func:`fetch_global_search`, capped
+and ranked), the count (:func:`count_global_search`) and the match a rule
+replays (:func:`matching_ids`, uncapped and unranked). Nothing here filters by
+zone, as on RonDB.
 
-**Nothing here filters by zone.** Every other read path in ``auto_ontology.dal`` takes a
-``zone_ids`` argument -- :func:`auto_ontology.dal.terms.fetch_all_terms` calls it "a hard
-authorization boundary" -- and these functions have no such parameter. That is
-not a leak today, because every router passes ``zone_ids=None`` and the
-filtering is switched off application-wide; the point is that when it is
-switched on, this is the module with nowhere to pass it.
+:func:`matching_ids` is the contract that replaced the RonDB module's
+``matching_id_selects``, which returned unexecuted SQL statements (plan D18).
+
+Where it differs from RonDB: lowering and ``CONTAINS`` are relate's Unicode
+rules, where MySQL's ``LOWER`` and ``LIKE`` under ``utf8mb4_bin`` differed for
+a few characters (``test_search_named_cases`` pins the ones that agree and the
+one that does not).
 """
 
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 from typing import Any
 
-from sqlalchemy import (
-    ARRAY,
-    Boolean,
-    Select,
-    Text,
-    and_,
-    case,
-    cast,
-    func,
-    literal,
-    not_,
-    null,
-    or_,
-    select,
-    union,
-    union_all,
-)
-
 from auto_ontology.catalog.constants import Labels, TableTypes
-from auto_ontology.dal import schema as s
-from auto_ontology.dal.session import store
 from auto_ontology.semantic.constants import (
     LABEL_COLUMN_ATTRIBUTE,
     LABEL_PQL_ANALYSIS,
@@ -66,28 +50,19 @@ from auto_ontology.semantic.constants import (
     LABEL_TERM,
     SEMANTIC_SOURCE,
 )
+from auto_ontology.store import cypher
 
-#: The most hits one list call returns. The count path is deliberately uncapped:
-#: the tab badges have to report the real total, not the size of the page.
+#: The most hits one list call returns. The count is uncapped.
 LIST_LIMIT = 200
 
-#: Not a label of its own -- a view is a ``catalog_table`` row whose
-#: ``table_type`` says so. It is a filter key and a count bucket, which is what
-#: lets the UI tab tables and views apart while both come from one table.
+#: A Table whose ``table_type`` is a view's: a filter key and a count bucket,
+#: not a label.
 SEARCH_TYPE_VIEW = "View"
 
-#: A tag as a hit in its own right, tabbed beside the objects it labels.
-#:
-#: Declared here rather than in ``catalog`` or ``semantic`` constants because a
-#: tag belongs to neither: it is an application object somebody created on the
-#: settings page, and search is the only thing that needs a label for it.
-#:
-#: Do not read this as the tag *filter*, which is about the objects a tag is
-#: on; this one is the tag itself, matched on its own name and opening onto
-#: its own page.
+#: A tag as a hit in its own right.
 LABEL_TAG = "Tag"
 
-#: Every label that maps to a table of its own, in the order the UI tabs them.
+#: Every label searched, in the order the UI tabs them.
 _SEARCH_LABELS = (
     Labels.DB,
     Labels.SCHEMA,
@@ -103,90 +78,28 @@ _SEARCH_LABELS = (
 
 SEARCH_OBJECT_TYPES = (*_SEARCH_LABELS, SEARCH_TYPE_VIEW)
 
-#: Which table each label reads from. ``View`` is absent for the reason given on
-#: :data:`SEARCH_TYPE_VIEW`; it shares ``catalog_table`` with ``Table``.
-SEARCH_TABLES = {
-    Labels.DB: s.catalog_database,
-    Labels.SCHEMA: s.catalog_schema,
-    Labels.TABLE: s.catalog_table,
-    Labels.COLUMN: s.catalog_column,
-    Labels.CUSTOM_ANALYSIS: s.custom_analysis,
-    LABEL_TERM: s.term,
-    LABEL_COLUMN_ATTRIBUTE: s.column_attribute,
-    LABEL_SQL_ATTRIBUTE: s.sql_attribute,
-    LABEL_PQL_ANALYSIS: s.pql_analysis,
-    LABEL_TAG: s.tag,
-}
-
-#: Labels whose table has no ``description`` column, so there is nothing for
-#: ``include_description`` to widen into and nothing for a hit to carry.
-#:
-#: Only ``tag``, which is a name and its authorship and no prose at all. Held
-#: as a set rather than as a branch because two places have to agree about it
-#: -- what is matched and what is selected -- and they are in different
-#: functions.
+#: Labels with no description: a search of descriptions reads only the name.
 _LABELS_WITHOUT_DESCRIPTION = frozenset({LABEL_TAG})
 
 _VIEW_TYPES = (TableTypes.VIEW, TableTypes.MATERIALIZED_VIEW)
 
-#: The one ``tag_target`` column each label's labels live in.
-#:
-#: Absent for Database, Schema, the two analysis kinds and Tag itself, which is
-#: not an omission: ``tag_target`` has a column per taggable kind and those
-#: five have none, so nothing can carry a tag. :func:`_tag_where` reads the
-#: absence as "always untagged" rather than as a missing case -- see the note
-#: there.
-#:
-#: ``View`` is absent for the reason given on :data:`SEARCH_TYPE_VIEW`: it is a
-#: ``catalog_table`` row, so a tag on one is a tag on a Table and it shares
-#: ``Labels.TABLE``'s column.
-_TAG_TARGET_COLUMNS = {
-    LABEL_TERM: s.tag_target.c.term_id,
-    Labels.TABLE: s.tag_target.c.table_id,
-    Labels.COLUMN: s.tag_target.c.column_id,
-    LABEL_COLUMN_ATTRIBUTE: s.tag_target.c.column_attribute_id,
-    LABEL_SQL_ATTRIBUTE: s.tag_target.c.sql_attribute_id,
-}
+#: Labels that can carry a ``TAGGED`` relationship.
+_TAGGABLE = frozenset(
+    {
+        LABEL_TERM,
+        Labels.TABLE,
+        Labels.COLUMN,
+        LABEL_COLUMN_ATTRIBUTE,
+        LABEL_SQL_ATTRIBUTE,
+    }
+)
 
-#: The labels the data filter can reach, and how each one gets to its schema.
-#:
-#: ``None`` for Table, which holds ``schema_id`` itself; Column has to go
-#: through its table to find one. Everything else is absent, which is what
-#: :func:`_data_filter_rules_out` reads as "this kind does not live under a
-#: schema": a Term or an analysis is not part of any database, so a search
-#: narrowed to one has no business returning it.
-#:
-#: Database and Schema are absent too, and that is the less obvious call. A
-#: schema *is* the thing being filtered on rather than something sitting under
-#: it, so returning the very schema somebody just ticked tells them nothing
-#: they did not already know. The reference implementation takes the same
-#: line: its condition admits the ``schema`` label, and then the object-type
-#: narrowing beside it drops Schema and Database from the results anyway.
-#:
-#: ``View`` is absent for the reason given on :data:`SEARCH_TYPE_VIEW`: it is
-#: a ``catalog_table`` row and shares ``Labels.TABLE``'s route.
-_DATA_SCHEMA_ROUTES = {
-    Labels.TABLE: None,
-    Labels.COLUMN: s.catalog_table,
-}
+#: Labels that live under a schema, which the data filter keeps.
+_UNDER_A_SCHEMA = frozenset({Labels.TABLE, Labels.COLUMN})
 
-#: The ``PROPERTY_OF`` link each attribute reaches its Term through.
-#:
-#: Read twice -- once to keep unreachable attributes out of the hits, once to
-#: build the breadcrumb -- and the two have to agree on which Terms count, or an
-#: attribute passes the filter and then renders a crumb pointing elsewhere.
-_ATTRIBUTE_TERM_LINKS = {
-    LABEL_COLUMN_ATTRIBUTE: s.column_attribute__term,
-    LABEL_SQL_ATTRIBUTE: s.sql_attribute__term,
-}
+_ATTRIBUTES = frozenset({LABEL_COLUMN_ATTRIBUTE, LABEL_SQL_ATTRIBUTE})
 
-# Punctuation that separates tokens rather than belonging to one. Identifiers
-# are the thing being searched, so the set is "everything an identifier does not
-# contain" -- note `_` is absent, because splitting `total_amount` in two would
-# make it match every table with a total and every table with an amount.
-#
-# `-` is here so `created-at` finds `created_at`, which only works if the two
-# halves are matched independently.
+# Punctuation that separates tokens. `_` is absent: it belongs to identifiers.
 _SEPARATORS = (
     "-",
     "\\",
@@ -217,22 +130,7 @@ _SEPARATORS = (
     "]",
 )
 
-#: Escape character for the patterns built in :func:`_like_pattern`.
-#:
-#: ``LIKE`` has wildcards of its own that a search term must not smuggle in, and
-#: ``_`` is the one that matters: it is legal in an identifier *and* a
-#: single-character wildcard to Postgres, so an unescaped search for ``order_id``
-#: would also match ``orderXid``.
-_LIKE_ESCAPE = "\\"
-
 _WORD_RE = re.compile(r"[a-z0-9]+")
-
-# Typed NULLs, so every arm of the UNION agrees on a column's type. Postgres
-# rejects a bare NULL in a union branch it cannot infer a type for, and these
-# are immutable expressions, so one instance each is enough.
-_NULL_TEXT = cast(null(), Text)
-_NULL_BOOL = cast(null(), Boolean)
-_NULL_TEXT_ARRAY = cast(null(), ARRAY(Text))
 
 
 def is_view_table_type(table_type: str | None) -> bool:
@@ -241,11 +139,8 @@ def is_view_table_type(table_type: str | None) -> bool:
 
 
 def search_object_type(label: str | None, table_type: str | None = None) -> str | None:
-    """Map a label (plus optional ``table_type``) to a search type key.
-
-    Matches the frontend's ``searchObjectTypeFromHit``: every key is a label
-    except ``View``, which is a ``Table`` carrying a view ``table_type``.
-    """
+    """Map a label (plus optional ``table_type``) to a search type key: the
+    label, except ``View`` for a ``Table`` carrying a view ``table_type``."""
     if not label:
         return None
     if label == Labels.TABLE and is_view_table_type(table_type):
@@ -263,34 +158,22 @@ def filter_special_characters(input_string: str) -> str:
 
 
 def search_tokens(search_term: str) -> list[str]:
-    """The tokens a hit must contain, all of them, lowercased.
-
-    ``created-at`` becomes ``["created", "at"]``. Returns ``[]`` when nothing
-    searchable survives, which callers read as "match nothing" rather than
-    "match everything" -- an empty token list ANDs to true.
-    """
+    """The tokens a hit must contain, all of them, lowercased; ``[]`` when
+    nothing searchable survives, which every read takes as "match nothing"."""
     cleaned = filter_special_characters(search_term).lower()
     return cleaned.split()
 
 
 def synonym_word_tokens(search_term: str) -> list[str]:
-    """Alphanumeric tokens for whole-word ``Term.synonyms`` matching.
-
-    ``unit`` matches the synonym ``Business Unit``; ``uni`` does not. Unlike the
-    name and description match, synonyms are never matched on a substring.
-    """
+    """Alphanumeric tokens for whole-word ``Term.synonyms`` matching."""
     cleaned = filter_special_characters(search_term).lower()
     return _WORD_RE.findall(cleaned)
 
 
 def synonym_matches_tokens(synonym: str, tokens: list[str]) -> bool:
-    """True when every token appears as a whole word in *synonym*.
-
-    The Python twin of the regex :func:`_synonym_exists` sends to Postgres. Both
-    exist because the database decides which Terms come back and the service
-    decides which of their synonyms to show, and a disagreement between the two
-    surfaces as a hit with no visible reason for being there.
-    """
+    """True when every token appears as a whole word in *synonym*: the Python
+    twin of the match the store runs, for the service to choose which synonyms
+    to show."""
     if not tokens:
         return False
     text = synonym.lower()
@@ -300,669 +183,363 @@ def synonym_matches_tokens(synonym: str, tokens: list[str]) -> bool:
     )
 
 
-def _like_pattern(token: str) -> str:
-    """``%token%``, with LIKE's wildcards escaped out of *token*."""
-    escaped = token
-    for char in (_LIKE_ESCAPE, "%", "_"):
-        escaped = escaped.replace(char, _LIKE_ESCAPE + char)
-    return f"%{escaped}%"
-
-
-def _contains_all(column, tokens: list[str]):
-    """*column* contains every token, case-insensitively."""
-    return and_(
-        *(column.ilike(_like_pattern(token), escape=_LIKE_ESCAPE) for token in tokens)
-    )
-
-
-def _text_match(table, tokens: list[str], include_description: bool):
-    """The whole term in the name, or -- when asked -- the whole term in the
-    description.
-
-    ``or_`` of two complete matches, never one match over both columns, for the
-    reason in the module docstring.
-    """
-    match = _contains_all(table.c.name, tokens)
-    if not include_description:
-        return match
-    return or_(match, _contains_all(table.c.description, tokens))
-
-
-def _match_where(label: str, tokens: list[str], *, include_description: bool):
-    """Everything the query text is matched against, for one label.
-
-    The single definition of "this row matched", which is what the three read
-    paths and the alias branch's negation all have to agree on -- a match
-    applied to the list but not to the count puts a number on a tab that the
-    page beneath it cannot produce.
-
-    Takes a label rather than a table because every caller has the label in
-    hand, and because the one thing this decides -- whether there is a
-    description to search -- is a property of the label rather than of the
-    text.
-
-    ``include_description`` is dropped for a label with no description column
-    rather than raising: a caller asking to search descriptions is asking of
-    the whole search, and the one kind that has none is not a reason to refuse
-    it -- see :data:`_LABELS_WITHOUT_DESCRIPTION`.
-    """
-    described = include_description and label not in _LABELS_WITHOUT_DESCRIPTION
-    return _text_match(SEARCH_TABLES[label], tokens, described)
-
-
-def _certified_text():
-    """A Term's three-state certification, as the UI badges it."""
-    both = and_(s.term.c.name_certified, s.term.c.description_certified)
-    either = or_(s.term.c.name_certified, s.term.c.description_certified)
-    return case(
-        (both, cast(literal("certified"), Text)),
-        (either, cast(literal("partial"), Text)),
-        else_=cast(literal("pending"), Text),
-    )
-
-
-def _is_view():
-    """``catalog_table`` rows the UI shows under the View tab."""
-    return func.lower(func.coalesce(s.catalog_table.c.table_type, "")).in_(
-        [item.lower() for item in _VIEW_TYPES]
-    )
-
-
-def _all_of(*clauses):
-    """``and_`` of the clauses that are not ``None``.
-
-    The tag filter is absent from most searches, and every branch below has to
-    combine it with its own text match. Spelling that as a conditional append
-    at each call site is what this replaces.
-
-    At least one clause has to be real: ``and_()`` over nothing is deprecated
-    in SQLAlchemy and every caller here leads with a text match, so the
-    optional clauses are the ones that follow.
-    """
-    return and_(*(clause for clause in clauses if clause is not None))
-
-
-def _tagged_exists(label: str, tag_ids: list[str] | None):
-    """EXISTS a label on this entity -- any label, or one of *tag_ids*.
-
-    ``None`` for *tag_ids* asks whether the entity carries any tag at all,
-    which negated is what "untagged" means. One function for both so the
-    correlation and the column lookup have a single definition.
-
-    Labels applied by hand and labels applied by a rule are the same rows here:
-    a rule's labels are materialised into ``tag_target`` with ``rule_id`` set
-    (see :func:`auto_ontology.dal.tags.apply_labels_now_matched`), so nothing
-    has to consult the rules to know what an object carries.
-    """
-    table = SEARCH_TABLES[label]
-    column = _TAG_TARGET_COLUMNS[label]
-    narrow = () if tag_ids is None else (s.tag_target.c.tag_id.in_(tag_ids),)
-    return (
-        select(literal(1))
-        .select_from(s.tag_target)
-        .where(column == table.c.id, *narrow)
-        .correlate(table)
-        .exists()
-    )
-
-
-def _tag_where(label: str, tag_ids: list[str], *, include_untagged: bool):
-    """This label's rows that pass the tag filter, or ``None`` for no filter.
-
-    *tag_ids* is satisfied by **any** one of them rather than all: a person
-    ticking two tags is widening the search, which is also how the count has to
-    read it for the tabs to add up.
-
-    *include_untagged* is the ``(blanks)`` option beside the tags, and it is
-    unioned onto them rather than replacing them -- "tagged PII, or tagged
-    nothing at all" is one selection in the panel and has to be one condition
-    here.
-
-    An untaggable label needs no condition when untagged objects are wanted and
-    cannot satisfy one otherwise, which is :func:`_tag_filter_rules_out` rather
-    than a ``false`` returned from here: a branch that can produce nothing is
-    better left out of the union than joined to it and filtered away.
-    """
-    if not tag_ids and not include_untagged:
-        return None
-    if label not in _TAG_TARGET_COLUMNS:
-        return None
-    clauses = []
-    if tag_ids:
-        clauses.append(_tagged_exists(label, tag_ids))
-    if include_untagged:
-        clauses.append(not_(_tagged_exists(label, None)))
-    return or_(*clauses) if len(clauses) > 1 else clauses[0]
-
-
-def _tag_filter_rules_out(
-    label: str, tag_ids: list[str], *, include_untagged: bool
-) -> bool:
-    """Whether the tag filter leaves this label nothing to match.
-
-    True only for a label with no ``tag_target`` column when the filter asks
-    for tagged objects: Database, Schema, the two analysis kinds and Tag carry
-    no labels at all, so a search narrowed to a tag has no business scanning
-    them.
-    They come back as soon as ``(blanks)`` is asked for, since an object that
-    cannot be tagged is untagged -- which is the same answer the reference
-    implementation gives, where the tags come from an ``optional match`` that
-    leaves those kinds with an empty list.
-    """
-    if not tag_ids and not include_untagged:
-        return False
-    return label not in _TAG_TARGET_COLUMNS and not include_untagged
-
-
-def _data_where(label: str, data_ids: list[str]):
-    """This label's rows living under one of *data_ids*, or ``None``.
-
-    *data_ids* mixes database ids and schema ids in one list, because the tree
-    they are ticked in mixes the two: somebody selects a whole database, or
-    picks schemas out of it, and both are the same question -- "is this row
-    somewhere below what I chose". Keeping them in one list is also what lets a
-    ticked database stay one id rather than being expanded client-side into
-    however many schemas it has today, which would go stale the moment one was
-    added.
-
-    The two are told apart here rather than by the caller: an id matches if it
-    is the row's own schema, or that schema's database. Nothing distinguishes a
-    database id from a schema id in the request, and nothing needs to -- the ids
-    are unique across both tables, so an id that is neither simply matches
-    nothing.
-
-    A Column reaches its schema through its table (see
-    :data:`_DATA_SCHEMA_ROUTES`), which is why this is an ``EXISTS`` over a join
-    rather than a column test: the filter is about where a row *lives*, and only
-    Table knows that about itself.
-    """
-    if not data_ids or label not in _DATA_SCHEMA_ROUTES:
-        return None
-    table = SEARCH_TABLES[label]
-    through = _DATA_SCHEMA_ROUTES[label]
-
-    source = s.catalog_schema
-    if through is None:
-        anchor = s.catalog_schema.c.id == table.c.schema_id
-    else:
-        source = through.join(
-            s.catalog_schema, s.catalog_schema.c.id == through.c.schema_id
-        )
-        anchor = through.c.id == table.c.table_id
-
-    return (
-        select(literal(1))
-        .select_from(source)
-        .where(
-            anchor,
-            or_(
-                s.catalog_schema.c.id.in_(data_ids),
-                s.catalog_schema.c.database_id.in_(data_ids),
-            ),
-        )
-        .correlate(table)
-        .exists()
-    )
-
-
-def _data_filter_rules_out(label: str, data_ids: list[str]) -> bool:
-    """Whether the data filter leaves this label nothing to match.
-
-    True for every kind that does not live under a schema, which is every kind
-    but Table, View and Column. The reference implementation spells this as a
-    separate narrowing of the requested object types; here it is the same
-    ``continue`` the tag filter uses, for the same reason given on
-    :func:`_tag_filter_rules_out` -- a branch that can produce nothing is better
-    left out of the union than joined to it and filtered away.
-
-    Note what this does *not* do: it never widens. A caller that asked only for
-    Terms and also picked a database gets nothing, rather than silently being
-    given the tables under it.
-    """
-    return bool(data_ids) and label not in _DATA_SCHEMA_ROUTES
-
-
-def _hit_select(
-    table,
-    label: str,
-    *,
-    table_type=None,
-    certified=None,
-    certified_flag=None,
-    synonyms=None,
-    synonym_hit=None,
-):
-    """One branch of the union: id, name, description and six common columns.
-
-    Every entity supplies an id and a name; the rest differ by label and
-    default to a typed NULL, so the branches stay union-compatible without each
-    one restating the columns it has nothing to say about.
-
-    ``description`` is nearly in the first group and not quite: a tag has no
-    such column, so it takes the same typed NULL as the rest rather than being
-    read off the table. See :data:`_LABELS_WITHOUT_DESCRIPTION`.
-    """
-    described = label not in _LABELS_WITHOUT_DESCRIPTION
-    return select(
-        table.c.id.label("id"),
-        table.c.name.label("name"),
-        (table.c.description if described else _NULL_TEXT).label("description"),
-        cast(literal(label), Text).label("label"),
-        (_NULL_TEXT if table_type is None else table_type).label("table_type"),
-        (_NULL_TEXT if certified is None else certified).label("certified"),
-        (_NULL_BOOL if certified_flag is None else certified_flag).label(
-            "certified_flag"
-        ),
-        (_NULL_TEXT_ARRAY if synonyms is None else synonyms).label("synonyms"),
-        (_NULL_BOOL if synonym_hit is None else synonym_hit).label("synonym_hit"),
-    )
-
-
-def _term_is_visible():
-    """A semantic Term with at least one table representing it.
-
-    Terms from other sources, and terms nothing points at, are real rows that
-    the catalog UI has no page for -- returning them yields a result that opens
-    onto nothing.
-    """
-    represented = (
-        select(literal(1))
-        .select_from(s.table__term)
-        .where(s.table__term.c.term_id == s.term.c.id)
-        .correlate(s.term)
-        .exists()
-    )
-    return and_(s.term.c.source == SEMANTIC_SOURCE, represented)
-
-
-def _attribute_is_visible(label: str):
-    """An attribute a Term page can actually focus.
-
-    :func:`_term_is_visible` argument, applied where it holds just as well: an
-    attribute has no page of its own, so its only route in the UI is its Term's
-    (``/terms?focus=<term>&colAttr=<attr>``). With no visible Term behind it
-    there is no ``parent_id`` to build that link from, and the frontend falls
-    back to a bare ``/terms`` -- a result that opens onto a list which cannot
-    focus the thing the user clicked.
-
-    A Term that is itself hidden is no better than a missing one, so this asks
-    for the same Terms :func:`_term_is_visible` does rather than merely for a
-    link.
-    """
-    attribute = SEARCH_TABLES[label]
-    link = _ATTRIBUTE_TERM_LINKS[label]
-    return (
-        select(literal(1))
-        .select_from(link.join(s.term, s.term.c.id == link.c.term_id))
-        .where(link.c.attribute_id == attribute.c.id, _term_is_visible())
-        .correlate(attribute)
-        .exists()
-    )
-
-
-def _term_select(synonym_tokens: list[str]):
-    """The Term branch, before its WHERE clause.
-
-    ``synonym_hit`` is the rank's middle bucket, and it asks the same question
-    the service asks when it decides which synonyms to *show*: does one alias
-    contain every token as a whole word. Carrying it as a column rather than
-    recomputing it over the union keeps the two answers identical -- a Term
-    whose aliases have nothing to do with the query must not outrank a
-    description hit, or the cap starts dropping the rows the tab still counts.
-    """
-    return _hit_select(
-        s.term,
-        LABEL_TERM,
-        certified=_certified_text(),
-        synonyms=s.term.c.synonyms,
-        synonym_hit=_synonym_exists(synonym_tokens) if synonym_tokens else None,
-    )
-
-
-def _synonym_exists(synonym_tokens: list[str]):
-    """Whole-word match of every token against one of the Term's synonyms.
-
-    All tokens must land in the *same* synonym, which is what makes searching
-    "business unit" find the alias ``Business Unit`` rather than any Term with
-    one alias mentioning business and another mentioning units.
-
-    Tokens are ``[a-z0-9]+`` by construction, so they are safe to concatenate
-    into a pattern -- there is no regex metacharacter left to escape.
-    """
-    # ``render_derived`` and not ``alias``: the alias alone emits
-    # ``AS syn``, which names the table but leaves its one column called ``syn``
-    # too, so ``syn.synonym`` is then an undefined column at runtime. This emits
-    # ``AS syn(synonym)``, naming both.
-    synonym = (
-        func.unnest(s.term.c.synonyms).table_valued("synonym").render_derived("syn")
-    )
-    return (
-        select(literal(1))
-        .select_from(synonym)
-        .where(
-            and_(
-                *(
-                    func.lower(synonym.c.synonym).op("~")(
-                        f"(^|[^a-z0-9]){token}([^a-z0-9]|$)"
-                    )
-                    for token in synonym_tokens
-                )
-            )
-        )
-        .correlate(s.term)
-        .exists()
-    )
-
-
-def _synonym_term_select(
-    synonym_tokens: list[str],
-    object_types: set[str],
-    *,
-    tokens: list[str],
-    include_description: bool,
-    tag_ids: list[str],
-    include_untagged: bool,
-    data_ids: list[str],
-):
-    """Visible Terms reached *only* by their synonyms, or ``None``.
-
-    Kept out of the main union so it is not competing for the list cap: a Term
-    whose *name* looks nothing like the query is exactly the hit a user typing
-    an alias is looking for, and it must not be sliced away by 200 name matches.
-
-    "Only" is the negated :func:`_match_where` -- the *same* match the main
-    branch was given, or the two stop being disjoint the moment one of them
-    is widened. That disjointness is what makes this branch, rather than an
-    overlapping copy of the Term branch of :func:`_hit_selects`. Two things
-    follow. The count's ``UNION`` stops depending on both branches building a
-    byte-identical row for the ``DISTINCT`` to collapse, and the list's cap in
-    :func:`fetch_global_search` gets spent on Terms that are not already in the
-    page rather than on duplicates of it.
-
-    ``coalesce`` is load-bearing, not defensive. ``description`` is nullable, so
-    an unmatched name over a NULL description leaves :func:`_text_match` NULL
-    rather than false -- and ``NOT NULL`` is NULL, which a WHERE clause drops.
-    Without it, every alias-only Term that has no description disappears.
-
-    The tag filter applies here too, and has to: this branch is a second route
-    to a Term, not an exemption from the narrowing -- a search for the tag PII
-    that returned untagged Terms because an alias matched would be reporting
-    hits its own count does not include.
-
-    The data filter ends the branch outright rather than narrowing it, for the
-    same reason it ends the Term branch of :func:`_hit_selects`: a Term does
-    not live under a schema, so a search confined to one cannot return Terms
-    however they were reached.
-    """
-    if LABEL_TERM not in object_types or not synonym_tokens:
-        return None
-    if _data_filter_rules_out(LABEL_TERM, data_ids):
-        return None
-    aliased = _term_select(synonym_tokens).where(
-        _term_is_visible(),
-        _synonym_exists(synonym_tokens),
-        not_(
-            func.coalesce(
-                _match_where(
-                    LABEL_TERM, tokens, include_description=include_description
-                ),
-                False,
-            )
-        ),
-    )
-    tagged = _tag_where(LABEL_TERM, tag_ids, include_untagged=include_untagged)
-    return aliased if tagged is None else aliased.where(tagged)
-
-
-def _table_where(
-    tokens: list[str], object_types: set[str], *, include_description: bool
-):
-    """The ``catalog_table`` filter, which serves two tabs from one table."""
-    wants_table = Labels.TABLE in object_types
-    wants_view = SEARCH_TYPE_VIEW in object_types
-    match = _match_where(Labels.TABLE, tokens, include_description=include_description)
-    if wants_table and wants_view:
-        return match
-    return and_(match, _is_view() if wants_view else ~_is_view())
-
-
-def _hit_selects(
+@dataclass(frozen=True)
+class _Search:
+    """One query, as every read takes it."""
+
+    tokens: list[str]
+    object_types: set[str]
+    include_description: bool
+    synonym_tokens: list[str]
+    tag_ids: list[str]
+    include_untagged: bool
+    data_ids: list[str]
+
+    def rules_out(self, label: str) -> bool:
+        """Whether a filter leaves *label* nothing to match: a tag filter
+        without ``(blanks)`` for a label that cannot carry a tag, or a data
+        filter for one that does not live under a schema."""
+        if self.tag_ids and not self.include_untagged and label not in _TAGGABLE:
+            return True
+        return bool(self.data_ids) and label not in _UNDER_A_SCHEMA
+
+    def parameters(self) -> dict[str, Any]:
+        return {
+            "tokens": self.tokens,
+            # Tokens are [a-z0-9]+, so a pattern needs no escaping. A full
+            # match: the token at the start or after a non-alphanumeric, and
+            # at the end or before one.
+            "synonym_patterns": [
+                f"(?s)(.*[^a-z0-9])?{token}([^a-z0-9].*)?"
+                for token in self.synonym_tokens
+            ],
+            "tag_ids": self.tag_ids,
+            "view_types": [item.lower() for item in _VIEW_TYPES],
+            "schema_ids": _schemas_under(self.data_ids) if self.data_ids else [],
+        }
+
+
+def _search(
     tokens: list[str],
     object_types: set[str],
-    *,
     include_description: bool,
-    synonym_tokens: list[str],
-    tag_ids: list[str],
+    synonym_tokens: list[str] | None,
+    tag_ids: list[str] | None,
     include_untagged: bool,
-    data_ids: list[str],
-) -> list[Any]:
-    """One select per requested entity, ready to be unioned."""
-    selects: list[Any] = []
+    data_ids: list[str] | None,
+) -> _Search:
+    return _Search(
+        list(tokens),
+        set(object_types),
+        include_description,
+        list(synonym_tokens or []),
+        list(tag_ids or []),
+        include_untagged,
+        list(data_ids or []),
+    )
 
-    for label in _SEARCH_LABELS:
-        table = SEARCH_TABLES[label]
 
+def _schemas_under(data_ids: list[str]) -> list[str]:
+    """The ids of the schemas among *data_ids* and of the schemas of the
+    databases among them."""
+    rows = cypher.read(
+        "UNWIND $data AS id MATCH (s:Schema {id: id}) RETURN s.id AS id", data=data_ids
+    )
+    rows += cypher.read(
+        "UNWIND $data AS id MATCH (d:Database {id: id})\n"
+        "MATCH (d)-[:CONTAINS]->(s:Schema) RETURN s.id AS id",
+        data=data_ids,
+    )
+    return sorted({row["id"] for row in rows})
+
+
+def _contains_all(expression: str) -> str:
+    return f"all(token IN $tokens WHERE toLower({expression}) CONTAINS token)"
+
+
+# The far end of a relationship is left without its label where the type
+# implies it: relate 1.4.0 plans a labelled end inside EXISTS as a scan of the
+# label for every row. On 50,000 columns a tag filter took 680 ms so, 360 ms
+# without the label, and 0.6 ms read from the tags (:func:`_branch`).
+
+#: A Term with a synonym holding every synonym token as a whole word.
+_SYNONYM_MATCH = (
+    "any(synonym IN coalesce(n.synonyms, []) WHERE "
+    "all(pattern IN $synonym_patterns WHERE toLower(synonym) =~ pattern))"
+)
+_TERM_VISIBLE = (
+    f"n.source = '{SEMANTIC_SOURCE}' AND EXISTS {{ MATCH ()-[:REPRESENTS]->(n) }}"
+)
+_ATTRIBUTE_VISIBLE = (
+    "EXISTS { MATCH (n)-[:PROPERTY_OF]->(m)\n"
+    f"  WHERE m.source = '{SEMANTIC_SOURCE}'\n"
+    "  AND EXISTS { MATCH ()-[:REPRESENTS]->(m) } }"
+)
+_TAGGED = "any(tag_id IN [(n)-[:TAGGED]->(g) | g.id] WHERE tag_id IN $tag_ids)"
+_UNTAGGED = "NOT EXISTS { MATCH (n)-[:TAGGED]->() }"
+_IS_VIEW = "toLower(coalesce(n.table_type, '')) IN $view_types"
+_TERM_CERTIFIED = (
+    "CASE WHEN coalesce(n.name_certified, false)"
+    " AND coalesce(n.description_certified, false) THEN 'certified'"
+    " WHEN coalesce(n.name_certified, false)"
+    " OR coalesce(n.description_certified, false) THEN 'partial'"
+    " ELSE 'pending' END"
+)
+
+
+def _text_match(label: str, search: _Search) -> str:
+    """Every token in the name, or, when asked, every token in the
+    description; null, as SQL's ``LIKE`` was, where a missing description
+    decides it."""
+    match = _contains_all("n.name")
+    if not search.include_description or label in _LABELS_WITHOUT_DESCRIPTION:
+        return match
+    return f"({match} OR {_contains_all('n.description')})"
+
+
+@dataclass(frozen=True)
+class _Branch:
+    """One label's part of a search: where the statement starts reading, the
+    conditions on its nodes ``n``, and a clause after them."""
+
+    label: str
+    start: str
+    conditions: list[str]
+    after: str = ""
+
+    def matching(self) -> str:
+        return f"{self.start}WHERE {' AND '.join(self.conditions)}\n{self.after}"
+
+
+def _branch(label: str, conditions: list[str], search: _Search) -> _Branch:
+    """*label*'s branch with the tag and data filters, read from the fewest
+    nodes: the tags' labels when only tags filter, the schemas' tables and
+    columns under a data filter, else every node of the label."""
+    tags_only = bool(search.tag_ids) and not search.include_untagged
+    taggable = label in _TAGGABLE
+    if taggable and search.tag_ids and search.include_untagged:
+        conditions = [*conditions, f"({_TAGGED} OR {_UNTAGGED})"]
+    elif taggable and search.include_untagged:
+        conditions = [*conditions, _UNTAGGED]
+    if taggable and tags_only:
+        start = (
+            "UNWIND $tag_ids AS tag_id\n"
+            "MATCH (g:Tag {id: tag_id})\n"
+            f"MATCH (n:{label})-[:TAGGED]->(g)\n"
+            "WITH DISTINCT n\n"
+        )
+        if not search.data_ids:
+            return _Branch(label, start, conditions)
         if label == Labels.TABLE:
-            # Handled below with View, which shares this table.
-            continue
-
-        if label not in object_types:
-            continue
-
-        if _tag_filter_rules_out(label, tag_ids, include_untagged=include_untagged):
-            continue
-
-        if _data_filter_rules_out(label, data_ids):
-            continue
-
-        tagged = _tag_where(label, tag_ids, include_untagged=include_untagged)
-        located = _data_where(label, data_ids)
-        match = _match_where(label, tokens, include_description=include_description)
-
-        if label == LABEL_TERM:
-            selects.append(
-                _term_select(synonym_tokens).where(
-                    _term_is_visible(),
-                    _all_of(match, tagged, located),
-                )
-            )
-            continue
-
-        if label in _ATTRIBUTE_TERM_LINKS:
-            selects.append(
-                _hit_select(table, label, certified_flag=table.c.certified).where(
-                    _attribute_is_visible(label),
-                    _all_of(match, tagged, located),
-                )
-            )
-            continue
-
-        selects.append(_hit_select(table, label).where(_all_of(match, tagged, located)))
-
-    if Labels.TABLE in object_types or SEARCH_TYPE_VIEW in object_types:
-        selects.append(
-            _hit_select(
-                s.catalog_table,
-                Labels.TABLE,
-                table_type=s.catalog_table.c.table_type,
-            ).where(
-                _all_of(
-                    _table_where(
-                        tokens, object_types, include_description=include_description
-                    ),
-                    _tag_where(
-                        Labels.TABLE, tag_ids, include_untagged=include_untagged
-                    ),
-                    _data_where(Labels.TABLE, data_ids),
-                )
-            )
+            return _Branch(label, start, [*conditions, "n.schema_id IN $schema_ids"])
+        return _Branch(
+            label,
+            start,
+            conditions,
+            "MATCH (t:Table)-[:CONTAINS]->(n)\nWHERE t.schema_id IN $schema_ids\n",
         )
+    if search.data_ids:
+        schemas = "UNWIND $schema_ids AS schema_id\nMATCH (s:Schema {id: schema_id})\n"
+        if label == Labels.TABLE:
+            return _Branch(
+                label, schemas + "MATCH (s)-[:CONTAINS]->(n:Table)\n", conditions
+            )
+        return _Branch(
+            label,
+            schemas
+            + "MATCH (s)-[:CONTAINS]->(t:Table)\nMATCH (t)-[:CONTAINS]->(n:Column)\n",
+            conditions,
+        )
+    return _Branch(label, f"MATCH (n:{label})\n", conditions)
 
-    return selects
+
+def _views(search: _Search) -> list[str]:
+    """Which of the Table and View tabs the Table nodes serve."""
+    wants_table = Labels.TABLE in search.object_types
+    wants_view = SEARCH_TYPE_VIEW in search.object_types
+    if wants_table and wants_view:
+        return []
+    return [_IS_VIEW if wants_view else f"NOT ({_IS_VIEW})"]
+
+
+def _branches(search: _Search, *, aliases_folded: bool) -> list[_Branch]:
+    """The branch of each label the search reads, in the order of the SQL
+    union: every label but Table, then Table for both tabs.
+
+    With *aliases_folded* a Term matched only by a synonym is a hit of the
+    Term branch, as the count and the replay read it; without, the list reads
+    those Terms apart (:func:`_alias_branch`).
+    """
+    if not search.tokens or not search.object_types:
+        return []
+    found: list[_Branch] = []
+    for label in _SEARCH_LABELS:
+        if label == Labels.TABLE or label not in search.object_types:
+            continue
+        if search.rules_out(label):
+            continue
+        match = _text_match(label, search)
+        conditions = [match]
+        if label == LABEL_TERM:
+            if aliases_folded and search.synonym_tokens:
+                conditions = [f"(coalesce({match}, false) OR {_SYNONYM_MATCH})"]
+            conditions.insert(0, _TERM_VISIBLE)
+        elif label in _ATTRIBUTES:
+            conditions.insert(0, _ATTRIBUTE_VISIBLE)
+        found.append(_branch(label, conditions, search))
+    wanted = {Labels.TABLE, SEARCH_TYPE_VIEW} & search.object_types
+    if wanted and not search.rules_out(Labels.TABLE):
+        conditions = [_text_match(Labels.TABLE, search), *_views(search)]
+        found.append(_branch(Labels.TABLE, conditions, search))
+    return found
+
+
+def _alias_branch(search: _Search) -> _Branch | None:
+    """The visible Terms reached only by a synonym, or ``None`` when the list
+    has no such branch: Terms not asked for, no synonym tokens, or a data
+    filter, under which no Term lives."""
+    if (
+        not search.tokens
+        or LABEL_TERM not in search.object_types
+        or not search.synonym_tokens
+        or bool(search.data_ids)
+    ):
+        return None
+    match = _text_match(LABEL_TERM, search)
+    return _branch(
+        LABEL_TERM,
+        [_TERM_VISIBLE, _SYNONYM_MATCH, f"NOT coalesce({match}, false)"],
+        search,
+    )
+
+
+def _ranked(branch: _Branch, search: _Search) -> str:
+    """The statement reading *branch*'s hits as ``id``, ``bucket`` and
+    ``rank_name``, best first: a name holding every token, then a synonym
+    hit, then the rest; then the shorter lowered name, the lowered name in
+    code point order, and the id.
+
+    Only the keys go through the sort; :func:`_details` reads the rest of the
+    rows kept.
+    """
+    synonym_hit = (
+        _SYNONYM_MATCH
+        if branch.label == LABEL_TERM and search.synonym_tokens
+        else "null"
+    )
+    return (
+        branch.matching()
+        + "WITH n.id AS id,\n"
+        + f"  CASE WHEN {_contains_all('n.name')} THEN 0\n"
+        + f"    WHEN coalesce({synonym_hit}, false) THEN 1 ELSE 2 END AS bucket,\n"
+        + "  toLower(coalesce(n.name, '')) AS rank_name\n"
+        + "RETURN id, bucket, rank_name\n"
+        + "ORDER BY bucket, size(rank_name), rank_name, id\n"
+    )
+
+
+def _details(label: str) -> str:
+    """The rows of *label*'s hits by ``id`` from ``$rows``."""
+    term = label == LABEL_TERM
+    described = label not in _LABELS_WITHOUT_DESCRIPTION
+    return (
+        "UNWIND $rows AS id\n"
+        f"MATCH (n:{label} {{id: id}})\n"
+        "RETURN n.id AS id, n.name AS name,\n"
+        f"  {'n.description' if described else 'null'} AS description,\n"
+        f"  {'n.table_type' if label == Labels.TABLE else 'null'} AS table_type,\n"
+        f"  {_TERM_CERTIFIED if term else 'null'} AS certified,\n"
+        f"  {'coalesce(n.certified, false)' if label in _ATTRIBUTES else 'null'}"
+        " AS certified_flag,\n"
+        f"  {'n.synonyms' if term else 'null'} AS synonyms"
+    )
+
+
+def _rank(row: dict[str, Any]) -> tuple[int, int, str, str]:
+    """The order :func:`_ranked` returns, across labels."""
+    return (row["bucket"], len(row["rank_name"]), row["rank_name"], row["id"])
 
 
 def _crumb(row: dict[str, Any], prefix: str, label: str) -> dict[str, Any] | None:
-    """One breadcrumb hop, or ``None`` when the join produced no parent."""
+    """One breadcrumb hop, or ``None`` when it has no name."""
     name = row.get(f"{prefix}_name")
     if not name:
         return None
     return {"id": row.get(f"{prefix}_id"), "name": name, "type": label}
 
 
-def _catalog_breadcrumbs(ids_by_label: dict[str, list[str]]) -> dict[str, list[dict]]:
-    """Ancestor paths for Column, Table/View and Schema hits.
+#: The ancestors of a Column, Table and Schema hit, by ``id`` from ``$rows``,
+#: with the crumb prefixes they return, outermost first.
+_CATALOG_CRUMBS = {
+    Labels.COLUMN: (
+        "UNWIND $rows AS id\n"
+        "MATCH (c:Column {id: id})\n"
+        "MATCH (t:Table)-[:CONTAINS]->(c)\n"
+        "MATCH (s:Schema)-[:CONTAINS]->(t)\n"
+        "MATCH (d:Database)-[:CONTAINS]->(s)\n"
+        "RETURN id, d.id AS db_id, d.name AS db_name, s.id AS schema_id,\n"
+        "  s.name AS schema_name, t.id AS table_id, t.name AS table_name",
+        (("db", Labels.DB), ("schema", Labels.SCHEMA), ("table", Labels.TABLE)),
+    ),
+    Labels.TABLE: (
+        "UNWIND $rows AS id\n"
+        "MATCH (t:Table {id: id})\n"
+        "MATCH (s:Schema)-[:CONTAINS]->(t)\n"
+        "MATCH (d:Database)-[:CONTAINS]->(s)\n"
+        "RETURN id, d.id AS db_id, d.name AS db_name, s.id AS schema_id,\n"
+        "  s.name AS schema_name",
+        (("db", Labels.DB), ("schema", Labels.SCHEMA)),
+    ),
+    Labels.SCHEMA: (
+        "UNWIND $rows AS id\n"
+        "MATCH (s:Schema {id: id})\n"
+        "MATCH (d:Database)-[:CONTAINS]->(s)\n"
+        "RETURN id, d.id AS db_id, d.name AS db_name",
+        (("db", Labels.DB),),
+    ),
+}
 
-    One query per level rather than per hit: a search returning 200 columns from
-    the same table would otherwise walk the same three parents 200 times.
+
+def _breadcrumbs(ids_by_label: dict[str, list[str]]) -> dict[str, list[dict]]:
+    """``{id: crumbs}`` for the Column, Table, Schema and attribute hits.
+
+    An attribute's crumb is the visible Term it is a property of, the
+    lowest-id one should there be several. A hit whose chain is incomplete
+    has no entry.
     """
     out: dict[str, list[dict]] = {}
-
-    schema_to_db = s.catalog_schema.join(
-        s.catalog_database, s.catalog_database.c.id == s.catalog_schema.c.database_id
-    )
-    db_crumb = (
-        s.catalog_database.c.id.label("db_id"),
-        s.catalog_database.c.name.label("db_name"),
-    )
-    schema_crumb = (
-        s.catalog_schema.c.id.label("schema_id"),
-        s.catalog_schema.c.name.label("schema_name"),
-    )
-    table_crumb = (
-        s.catalog_table.c.id.label("table_id"),
-        s.catalog_table.c.name.label("table_name"),
-    )
-
-    column_ids = ids_by_label.get(Labels.COLUMN, [])
-    if column_ids:
-        for row in store().query_read(
-            select(s.catalog_column.c.id, *db_crumb, *schema_crumb, *table_crumb)
-            .select_from(
-                s.catalog_column.join(
-                    s.catalog_table,
-                    s.catalog_table.c.id == s.catalog_column.c.table_id,
-                ).join(
-                    schema_to_db,
-                    s.catalog_schema.c.id == s.catalog_table.c.schema_id,
-                )
-            )
-            .where(s.catalog_column.c.id.in_(column_ids))
-        ):
+    for label, (statement, hops) in _CATALOG_CRUMBS.items():
+        for row in cypher.read_rows(statement, ids_by_label.get(label, [])):
             out[row["id"]] = [
                 crumb
-                for crumb in (
-                    _crumb(row, "db", Labels.DB),
-                    _crumb(row, "schema", Labels.SCHEMA),
-                    _crumb(row, "table", Labels.TABLE),
-                )
+                for crumb in (_crumb(row, prefix, kind) for prefix, kind in hops)
                 if crumb is not None
             ]
-
-    table_ids = ids_by_label.get(Labels.TABLE, [])
-    if table_ids:
-        for row in store().query_read(
-            select(s.catalog_table.c.id, *db_crumb, *schema_crumb)
-            .select_from(
-                s.catalog_table.join(
-                    schema_to_db, s.catalog_schema.c.id == s.catalog_table.c.schema_id
-                )
-            )
-            .where(s.catalog_table.c.id.in_(table_ids))
+    for label in (LABEL_COLUMN_ATTRIBUTE, LABEL_SQL_ATTRIBUTE):
+        for row in cypher.read_rows(
+            "UNWIND $rows AS id\n"
+            f"MATCH (a:{label} {{id: id}})\n"
+            "MATCH (a)-[:PROPERTY_OF]->(m:Term)\n"
+            f"WHERE m.source = '{SEMANTIC_SOURCE}'\n"
+            "  AND EXISTS { MATCH (:Table)-[:REPRESENTS]->(m) }\n"
+            "RETURN id, m.id AS term_id, m.name AS term_name\n"
+            "ORDER BY id, term_id",
+            ids_by_label.get(label, []),
         ):
-            out[row["id"]] = [
-                crumb
-                for crumb in (
-                    _crumb(row, "db", Labels.DB),
-                    _crumb(row, "schema", Labels.SCHEMA),
-                )
-                if crumb is not None
-            ]
-
-    schema_ids = ids_by_label.get(Labels.SCHEMA, [])
-    if schema_ids:
-        for row in store().query_read(
-            select(s.catalog_schema.c.id, *db_crumb)
-            .select_from(schema_to_db)
-            .where(s.catalog_schema.c.id.in_(schema_ids))
-        ):
-            crumb = _crumb(row, "db", Labels.DB)
-            out[row["id"]] = [crumb] if crumb is not None else []
-
-    return out
-
-
-def _attribute_breadcrumbs(ids_by_label: dict[str, list[str]]) -> dict[str, list[dict]]:
-    """The Term each attribute is a property of.
-
-    An attribute linked to several Terms shows the lowest-id one. Which Term
-    wins is arbitrary either way; ordering makes it the *same* arbitrary answer
-    on every call, instead of one that moves between requests.
-
-    Hidden Terms are excluded, matching :func:`_attribute_is_visible`. Without
-    that, an attribute linked to both a hidden Term and a visible one would
-    pass the filter and then crumb to the hidden one whenever it held the lower
-    id, which is the dead link the filter exists to prevent.
-    """
-    out: dict[str, list[dict]] = {}
-    for label, link in _ATTRIBUTE_TERM_LINKS.items():
-        ids = ids_by_label.get(label, [])
-        if not ids:
-            continue
-        for row in store().query_read(
-            select(
-                link.c.attribute_id,
-                s.term.c.id.label("term_id"),
-                s.term.c.name.label("term_name"),
-            )
-            .select_from(link.join(s.term, s.term.c.id == link.c.term_id))
-            .where(link.c.attribute_id.in_(ids), _term_is_visible())
-            .order_by(link.c.attribute_id, s.term.c.id)
-        ):
-            if row["attribute_id"] in out:
+            if row["id"] in out:
                 continue
             crumb = _crumb(row, "term", LABEL_TERM)
-            out[row["attribute_id"]] = [crumb] if crumb is not None else []
+            out[row["id"]] = [crumb] if crumb is not None else []
     return out
-
-
-def _list_rank(
-    name_col: Any, synonym_hit_col: Any, tokens: list[str]
-) -> tuple[Any, Any, Any]:
-    """ORDER BY for the list cap: name hit, then synonym hit, then shorter name.
-
-    Mirrors ``auto_ontology.server.search.service.rank_key`` so LIMIT keeps the same 200
-    rows that Python would have picked from the full match set. Without this,
-    Postgres fills the cap from the first UNION ALL branches (Column before
-    Table/View) and the later ranking only reorders that arbitrary subset.
-    ``id`` is appended by the caller so equal ranks stay stable across plans.
-
-    Mirroring is the whole point, so both the bucket and the tiebreak have to
-    be the service's: ``synonym_hit`` rather than "has any alias" (see
-    :func:`_term_select`), and ``C`` rather than the database collation, which
-    orders equal-length names by locale rules Python's ``str`` does not share.
-    """
-    name = func.lower(func.coalesce(name_col, ""))
-    name_hit = _contains_all(name_col, tokens)
-    return (
-        case((name_hit, 0), (func.coalesce(synonym_hit_col, False), 1), else_=2),
-        func.length(name),
-        name.collate("C"),
-    )
 
 
 def _with_breadcrumbs(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Attach each hit's ancestor path, and flatten the two certified columns.
-
-    The union carries certification in two columns because a Term's is a
-    three-state string and an attribute's is a boolean, and one column cannot be
-    both. Callers see the single ``certified`` field the API declares.
-    """
+    """The API's hits: each row's ancestors attached and its certification in
+    one field, the Term's three states or an attribute's flag."""
     ids_by_label: dict[str, list[str]] = {}
     for row in rows:
         ids_by_label.setdefault(row["label"], []).append(row["id"])
-
-    crumbs = _catalog_breadcrumbs(ids_by_label) | _attribute_breadcrumbs(ids_by_label)
-
+    crumbs = _breadcrumbs(ids_by_label)
     out: list[dict[str, Any]] = []
     for row in rows:
         certified = row["certified"]
@@ -983,6 +560,10 @@ def _with_breadcrumbs(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return out
 
 
+def _labelled(rows: list[dict[str, Any]], label: str) -> list[dict[str, Any]]:
+    return [{**row, "label": label} for row in rows]
+
+
 def fetch_global_search(
     tokens: list[str],
     object_types: set[str],
@@ -995,83 +576,70 @@ def fetch_global_search(
     limit: int = LIST_LIMIT,
     synonym_limit: int | None = None,
 ) -> list[dict[str, Any]]:
-    """Enriched hits for *tokens*, plus the Terms reached only by its synonyms.
+    """The hits for *tokens*, best first and at most *limit* of them, then
+    the Terms reached only by a synonym.
 
-    Two statements rather than one, capped independently, because an alias-only
-    Term has to survive a page full of name matches. The service re-ranks the
-    combination and cuts it back to *limit*.
-
-    The text match takes its *limit* rows **after** ranking. An unordered
-    ``LIMIT`` over the union fills the page from whichever branches come first
-    -- Database, Schema, Column -- and can leave Table and View out of the list
-    while their tabs still count them. Ranking first gives up the early exit
-    that unordered ``LIMIT`` allowed: Postgres now reads the whole match set to
-    sort it, and for a two-character query (see ``MIN_SEARCH_LENGTH``, which
-    documents why those are not indexable) that is a sequential scan of all
-    ten tables. The trade is deliberate -- a correct page for a slower worst
-    case.
-
-    *synonym_limit* caps the alias branch, which is otherwise as long as the
-    catalog has Terms whose aliases match. The service seats only a bounded
-    number of them, and every row past that bound costs a breadcrumb lookup and
-    a normalisation to be discarded. ``None`` leaves it uncapped.
+    Each hit is ``id``, ``name``, ``description``, ``label``,
+    ``table_type``, ``certified``, ``breadcrumbs`` and ``synonyms``. The first
+    part is ranked by a name holding every token, then a synonym hit, then the
+    rest; then the shorter lowered name, the lowered name in code point order
+    and the id. The Terms reached only by a synonym follow, at most
+    *synonym_limit* of them in the same order when it is given, else all of
+    them; each id appears once. ``[]`` for no tokens or no object types.
     """
-    if not tokens or not object_types:
-        return []
-
-    selects = _hit_selects(
+    search = _search(
         tokens,
         object_types,
-        include_description=include_description,
-        synonym_tokens=synonym_tokens or [],
-        tag_ids=tag_ids or [],
-        include_untagged=include_untagged,
-        data_ids=data_ids or [],
+        include_description,
+        synonym_tokens,
+        tag_ids,
+        include_untagged,
+        data_ids,
     )
-    # ``union_all``: each branch reads a different table, so no row can appear
-    # in two of them, and paying for a DISTINCT over 200 rows with an array
-    # column buys nothing. The alias branch cannot overlap either -- it excludes
-    # the text match by construction -- so the id pass below is a guard against
-    # a future branch, not a correction of these.
-    rows: list[dict[str, Any]] = []
-    if selects:
-        hits = union_all(*selects).subquery()
-        rows = store().query_read(
-            select(hits)
-            .order_by(*_list_rank(hits.c.name, hits.c.synonym_hit, tokens), hits.c.id)
-            .limit(limit)
+    branches = _branches(search, aliases_folded=False)
+    if not branches:
+        return []
+    parameters = search.parameters()
+    ranked: list[dict[str, Any]] = []
+    for branch in branches:
+        ranked += _labelled(
+            cypher.read(
+                _ranked(branch, search) + "LIMIT $limit",
+                limit=limit,
+                **parameters,
+            ),
+            branch.label,
         )
+    ranked = sorted(ranked, key=_rank)[:limit]
 
-    synonym_select = _synonym_term_select(
-        synonym_tokens or [],
-        object_types,
-        tokens=tokens,
-        include_description=include_description,
-        tag_ids=tag_ids or [],
-        include_untagged=include_untagged,
-        data_ids=data_ids or [],
-    )
-    if synonym_select is not None:
-        if synonym_limit is not None:
-            # Same rank as the page it is about to compete for, so the rows kept
-            # are the ones the service would have seated anyway. Every row here
-            # is an alias hit, so the bucket is constant and this reduces to the
-            # shorter name -- but going through `_list_rank` keeps one answer to
-            # "which hit ranks higher" instead of two that can drift.
-            aliases = synonym_select.subquery()
-            synonym_select = (
-                select(aliases)
-                .order_by(
-                    *_list_rank(aliases.c.name, aliases.c.synonym_hit, tokens),
-                    aliases.c.id,
-                )
-                .limit(synonym_limit)
+    aliases = _alias_branch(search)
+    if aliases is not None:
+        statement = _ranked(aliases, search)
+        if synonym_limit is None:
+            found = cypher.read(statement, **parameters)
+        else:
+            found = cypher.read(
+                statement + "LIMIT $limit", limit=synonym_limit, **parameters
             )
-        rows += store().query_read(synonym_select)
+        ranked += _labelled(found, LABEL_TERM)
 
     seen: set[str] = set()
-    unique = [row for row in rows if not (row["id"] in seen or seen.add(row["id"]))]
-    return _with_breadcrumbs(unique)
+    unique = [row for row in ranked if not (row["id"] in seen or seen.add(row["id"]))]
+    by_label: dict[str, list[str]] = {}
+    for row in unique:
+        by_label.setdefault(row["label"], []).append(row["id"])
+    details = {
+        row["id"]: row
+        for label, ids in by_label.items()
+        for row in cypher.read_rows(_details(label), ids)
+    }
+    return _with_breadcrumbs(
+        [
+            {**details[row["id"]], "label": row["label"]}
+            for row in unique
+            if row["id"] in details
+        ]
+    )
 
 
 def count_global_search(
@@ -1084,58 +652,40 @@ def count_global_search(
     include_untagged: bool = False,
     data_ids: list[str] | None = None,
 ) -> dict[str, int]:
-    """Hit counts by object type, uncapped.
+    """Hits by search type, uncapped: what :func:`fetch_global_search` would
+    return without its caps, a Term reached only by a synonym included.
 
-    ``UNION`` rather than ``UNION ALL``: a Term matching both its name and a
-    synonym is one hit, and counting it twice puts a number on the tab that the
-    list beneath it cannot produce. :func:`_synonym_term_select` excludes the
-    text match, so the two branches cannot emit that Term twice in the first
-    place. The ``DISTINCT`` stays because it costs nothing at this row count and
-    the guarantee it used to provide now lives in another function.
+    A Table counts under ``View`` when its ``table_type`` is a view's. A type
+    with no hit is absent. ``{}`` for no tokens or no object types.
     """
-    if not tokens or not object_types:
-        return {}
-
-    selects = _hit_selects(
+    search = _search(
         tokens,
         object_types,
-        include_description=include_description,
-        synonym_tokens=synonym_tokens or [],
-        tag_ids=tag_ids or [],
-        include_untagged=include_untagged,
-        data_ids=data_ids or [],
+        include_description,
+        synonym_tokens,
+        tag_ids,
+        include_untagged,
+        data_ids,
     )
-    synonym_select = _synonym_term_select(
-        synonym_tokens or [],
-        object_types,
-        tokens=tokens,
-        include_description=include_description,
-        tag_ids=tag_ids or [],
-        include_untagged=include_untagged,
-        data_ids=data_ids or [],
-    )
-    if synonym_select is not None:
-        selects.append(synonym_select)
-    if not selects:
+    branches = _branches(search, aliases_folded=True)
+    if not branches:
         return {}
-
-    hits = union(*selects).subquery()
-    rows = store().query_read(
-        select(hits.c.label, hits.c.table_type, func.count().label("count")).group_by(
-            hits.c.label, hits.c.table_type
-        )
-    )
-
+    parameters = search.parameters()
     out: dict[str, int] = {}
-    for row in rows:
-        key = search_object_type(row["label"], row["table_type"])
-        if not key:
-            continue
-        out[key] = out.get(key, 0) + int(row["count"])
+    for branch in branches:
+        table_type = "n.table_type" if branch.label == Labels.TABLE else "null"
+        rows = cypher.read(
+            branch.matching() + f"RETURN {table_type} AS table_type, count(n) AS hits",
+            **parameters,
+        )
+        for row in rows:
+            key = search_object_type(branch.label, row["table_type"])
+            if key and row["hits"]:
+                out[key] = out.get(key, 0) + int(row["hits"])
     return out
 
 
-def matching_id_selects(
+def matching_ids(
     tokens: list[str],
     object_types: set[str],
     *,
@@ -1144,97 +694,35 @@ def matching_id_selects(
     tag_ids: list[str] | None = None,
     include_untagged: bool = False,
     data_ids: list[str] | None = None,
-) -> dict[str, Select]:
-    """The same match as the list, as one ``SELECT id`` per label — unexecuted.
+) -> dict[str, set[str]]:
+    """What a rule's search matches now: ``{label: ids}``, uncapped and
+    unranked, the hits :func:`count_global_search` counts.
 
-    The third path through this module, beside the list and the count, and the
-    one a *rule* replays. A rule labels everything its search finds, so it needs
-    neither of the other two: the list is capped at :data:`LIST_LIMIT`, which
-    would stop a rule at 200 objects however far the catalog had grown, and the
-    count says how many there are without saying which.
-
-    Statements rather than rows, because the caller does not want the rows
-    either. ``auto_ontology.dal.tags.apply_labels_now_matched`` embeds these in an
-    ``INSERT ... SELECT`` and a ``DELETE``, so a rule matching fifty thousand
-    columns moves no id into Python and back — Postgres reads the match and
-    writes the labels without the result set ever leaving it. That is also why
-    they are keyed by label: ``tag_target`` has a column per kind, so each kind
-    is its own statement whichever way it is used.
-
-    Uncapped *and* unranked. The rank exists to decide which rows survive the
-    cap (see :func:`_list_rank`), and with no cap there is nothing for it to
-    decide -- so dropping it is not a shortcut but the absence of a question.
-    It is also what makes this cheaper than the list it mirrors: ``ORDER BY``
-    is what forces Postgres to read the whole match set before returning
-    anything, and without it these stream.
-
-    Only ``id`` is selected, for the same reason: a label needs something to
-    point at and nothing else. The list's other eight columns -- name,
-    description, the synonym array -- exist to be rendered, and the breadcrumb
-    lookups that follow them in :func:`_with_breadcrumbs` are per-hit work this
-    path never does.
-
-    Terms reached only by an alias are folded in with ``or_`` rather than
-    branched off as :func:`_synonym_term_select` does. That branch is separate
-    so it cannot be evicted from the page by 200 name matches; no page, no
-    eviction, and one disjunction is the same set of Terms in one statement.
-
-    ``View`` shares ``Labels.TABLE``'s key, because it shares its table: a view
-    is a ``catalog_table`` row whose ``table_type`` says so, and a tag applied
-    to one is a tag on a Table. :func:`_table_where` already decides which of
-    the two tabs the caller asked for.
-
-    Empty for a query nothing can match -- no tokens, or no object types -- as
-    the list and the count both return empty for it. A caller syncing labels
-    reads that as "this rule matches nothing", which is a legitimate state for
-    a standing rule and not a reason to leave the labels it wrote in place.
+    One key per label the search reads, a label that matched nothing
+    included with an empty set; a View is a Table and is under ``Table``.
+    Database, Schema and the analysis labels are keys too, for the caller to
+    drop. ``{}`` for no tokens or no object types, which a rule replay reads
+    as "matches nothing".
     """
-    if not tokens or not object_types:
+    search = _search(
+        tokens,
+        object_types,
+        include_description,
+        synonym_tokens,
+        tag_ids,
+        include_untagged,
+        data_ids,
+    )
+    branches = _branches(search, aliases_folded=True)
+    if not branches:
         return {}
-
-    aliases = synonym_tokens or []
-    tags = tag_ids or []
-    data = data_ids or []
-    selects: dict[str, Select] = {}
-
-    for label in _SEARCH_LABELS:
-        if label == Labels.TABLE:
-            # Handled below with View, which shares this table.
-            continue
-        if label not in object_types:
-            continue
-        if _tag_filter_rules_out(label, tags, include_untagged=include_untagged):
-            continue
-        if _data_filter_rules_out(label, data):
-            continue
-
-        table = SEARCH_TABLES[label]
-        match = _match_where(label, tokens, include_description=include_description)
-        tagged = _tag_where(label, tags, include_untagged=include_untagged)
-        located = _data_where(label, data)
-
-        if label == LABEL_TERM:
-            if aliases:
-                match = or_(match, _synonym_exists(aliases))
-            selects[label] = select(table.c.id).where(
-                _term_is_visible(), _all_of(match, tagged, located)
+    parameters = search.parameters()
+    return {
+        branch.label: {
+            row["id"]
+            for row in cypher.read(
+                branch.matching() + "RETURN n.id AS id", **parameters
             )
-        elif label in _ATTRIBUTE_TERM_LINKS:
-            selects[label] = select(table.c.id).where(
-                _attribute_is_visible(label), _all_of(match, tagged, located)
-            )
-        else:
-            selects[label] = select(table.c.id).where(_all_of(match, tagged, located))
-
-    if Labels.TABLE in object_types or SEARCH_TYPE_VIEW in object_types:
-        selects[Labels.TABLE] = select(s.catalog_table.c.id).where(
-            _all_of(
-                _table_where(
-                    tokens, object_types, include_description=include_description
-                ),
-                _tag_where(Labels.TABLE, tags, include_untagged=include_untagged),
-                _data_where(Labels.TABLE, data),
-            )
-        )
-
-    return selects
+        }
+        for branch in branches
+    }

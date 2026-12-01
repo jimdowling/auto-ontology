@@ -11,67 +11,73 @@ them are not otherwise exercised end to end.
 
 from __future__ import annotations
 
-import os
 import uuid
 
 import pytest
 
-pytest.importorskip("psycopg")
-
-from sqlalchemy import select  # noqa: E402
-from sqlalchemy.dialects.postgresql import insert  # noqa: E402
-
-from auto_ontology.catalog.store import registry  # noqa: E402
-from auto_ontology.catalog.store import rows as R  # noqa: E402
-from auto_ontology.catalog.store.rows import resolve_id, upsert_row  # noqa: E402
-from auto_ontology.dal import schema as s  # noqa: E402
-from auto_ontology.dal.session import store  # noqa: E402
-
-
-@pytest.fixture(scope="module", autouse=True)
-def require_schema():
-    if not os.environ.get("POSTGRES_USER"):
-        pytest.skip("POSTGRES_* not set")
-    try:
-        store().query_read("SELECT 1 FROM catalog_database LIMIT 1")
-    except Exception as exc:  # noqa: BLE001
-        pytest.skip(f"catalog schema not reachable: {exc}")
+from auto_ontology.catalog.constants import Props
+from auto_ontology.catalog.model.node import CatalogNode
+from auto_ontology.catalog.store import registry
+from auto_ontology.catalog.store.queries import add_query
+from auto_ontology.catalog.store.rows import resolve_id, upsert_row
+from auto_ontology.catalog.store.schemas import get_schema_tables
+from auto_ontology.dal.datasources import fetch_columns_for_table
+from auto_ontology.dal.reset import delete_data_layer
+from auto_ontology.dal.term_families import fetch_family_edges
+from auto_ontology.dal.tests.builders import Ontology
 
 
 @pytest.fixture
-def db_name():
-    name = f"rg-{uuid.uuid4().hex[:8]}"
-    yield name
-    store().query_write(
-        s.catalog_database.delete().where(s.catalog_database.c.name == name)
-    )
+def db_name(ontology: Ontology) -> str:
+    """A database name of this test's."""
+    return f"rg-{uuid.uuid4().hex[:8]}"
 
 
 def test_a_conflicting_upsert_does_not_rewrite_the_primary_key(db_name) -> None:
-    """The ``ON CONFLICT`` update set must never contain ``id``.
+    """The conflict's update set must never contain ``id``.
 
     It did. Two ingests racing on the same natural key re-keyed the existing
     row to the loser's UUID, so every id the winner was holding — already
     written into child rows and returned to callers — pointed at nothing.
+
+    The loser is a Table matched on a fresh id the store has never seen, so
+    ``resolve_id`` misses and the write goes to the insert, where it collides
+    with the winner's ``(schema_id, name)``.
     """
+    db = upsert_row("Database", {"name": db_name}, {"name": db_name})
+    schema = upsert_row("Schema", {"name": "s"}, {"name": "s"}, parent_id=db)
+    winner = upsert_row(
+        "Table", {"name": "orders"}, {"name": "orders"}, parent_id=schema
+    )
+    loser_id = str(uuid.uuid4())
+
+    returned = upsert_row(
+        "Table",
+        {"id": loser_id},
+        {"id": loser_id, "name": "orders", "table_type": "base table"},
+        parent_id=schema,
+    )
+
+    assert returned == winner
+    assert list(get_schema_tables(db_name, "s")["id"]) == [winner]
+    table = fetch_columns_for_table(winner)
+    assert table is not None and table["table_type"] == "base table"
+
+
+def test_a_statement_is_matched_by_its_hash(db_name) -> None:
+    """A ``Sql`` node is unique on its text's hash, as ``sql_query`` was on
+    ``sql_hash``; a repeat must find the first node."""
+    statement = f"SELECT 3 -- {db_name}"
     first = upsert_row(
-        "Database", {"name": db_name}, {"id": str(uuid.uuid4()), "name": db_name}
+        "Sql", {"sql_full_query": statement}, {"sql_full_query": statement}
     )
-
-    spec = registry.entity_spec("Database")
-    values = registry.projected("Database", {"id": str(uuid.uuid4()), "name": db_name})
-    skip = set(spec.natural_key) | {"id"}
-    update = {k: v for k, v in values.items() if k not in skip}
-    statement = insert(spec.table).values(**values)
-    target = R._conflict_target(spec)
-    statement = (
-        statement.on_conflict_do_update(index_elements=target, set_=update)
-        if update
-        else statement.on_conflict_do_nothing(index_elements=target)
+    again = upsert_row(
+        "Sql",
+        {"sql_full_query": statement},
+        {"id": str(uuid.uuid4()), "sql_full_query": statement},
     )
-    store().query_write(statement)
-
-    assert resolve_id("Database", {"name": db_name}) == first
+    assert again == first
+    assert resolve_id("Sql", {"sql_full_query": statement}) == first
 
 
 def test_upsert_row_never_offers_id_for_update() -> None:
@@ -89,126 +95,116 @@ def test_upsert_row_never_offers_id_for_update() -> None:
         assert "id" not in {k for k in values if k not in skip}, label
 
 
-def _column(db_name: str, table: str, column: str) -> tuple[str, str]:
-    db = upsert_row("Database", {"name": db_name}, {"name": db_name})
-    schema = upsert_row("Schema", {"name": "s"}, {"name": "s"}, parent_id=db)
-    tid = upsert_row("Table", {"name": table}, {"name": table}, parent_id=schema)
-    cid = upsert_row("Column", {"name": column}, {"name": column}, parent_id=tid)
-    return tid, cid
+def _shop(ontology: Ontology, db_name: str) -> dict[str, str]:
+    """``orders.customer_id`` and ``customers.id`` in *db_name*: the ids of
+    both tables and both columns, by ``table`` and ``table.column``."""
+    schema = ontology.schema(ontology.database(db_name), "s")
+    orders = ontology.table(schema, "orders", columns=("customer_id",))
+    customers = ontology.table(schema, "customers", columns=("id",))
+    return {
+        "orders": orders,
+        "customers": customers,
+        "orders.customer_id": ontology.column_of(orders, "customer_id"),
+        "customers.id": ontology.column_of(customers, "id"),
+    }
 
 
-def test_a_join_link_records_its_reference(db_name) -> None:
+def _node(node_id: str, label: str = "Column") -> CatalogNode:
+    return CatalogNode("c", label=label, props={"id": node_id}, existing_id=node_id)
+
+
+def _read_by(statement: str, table_id: str) -> None:
+    """Record that *statement* reads the table, as query ingestion does."""
+    sql = CatalogNode(
+        "q",
+        label="Sql",
+        props={"sql_full_query": statement},
+        match_props={"sql_full_query": statement},
+    )
+    add_query([(sql, _node(table_id, "Table"), {Props.SQL_ID: sql.get_id()})])
+
+
+def _sql_joins(db_name: str) -> set[tuple[str, str]]:
+    """``(source column, target column)`` of the observed joins the family
+    edges of *db_name* keep."""
+    return {
+        (edge["source_column"], edge["target_column"])
+        for edge in fetch_family_edges(db_name)
+        if edge["origin"] == "sql"
+    }
+
+
+def test_a_join_link_records_its_reference(db_name, ontology: Ontology) -> None:
     """``refs`` is the point of the table and was never written.
 
     ``sql_parse`` emitted ``join_refs`` while the link spec declared ``refs``,
-    so the payload was always empty, every write took
-    ``on_conflict_do_nothing``, and the column stayed ``{}`` forever.
+    so the payload was always empty, every write kept the existing row, and
+    the column stayed empty forever.
     """
-    from auto_ontology.catalog.constants import Props
-    from auto_ontology.catalog.model.node import CatalogNode
-    from auto_ontology.catalog.store.queries import add_query
+    shop = _shop(ontology, db_name)
+    left, right = shop["orders.customer_id"], shop["customers.id"]
 
-    _, left = _column(db_name, "orders", "customer_id")
-    _, right = _column(db_name, "customers", "id")
-
-    def node(cid: str) -> CatalogNode:
-        return CatalogNode("c", label="Column", props={"id": cid}, existing_id=cid)
-
-    add_query([(node(left), node(right), {Props.JOIN: True, "refs": ["sql-1|a = b"]})])
-    rows = store().query_read(
-        select(s.column__join.c.refs).where(s.column__join.c.source_column_id == left)
+    add_query(
+        [(_node(left), _node(right), {Props.JOIN: True, "refs": ["sql-1|a = b"]})]
     )
-    assert rows and rows[0]["refs"] == ["sql-1|a = b"]
+
+    # An observed join with no reference is no join: the family edges, its
+    # one reader, keep it only for a statement it names.
+    assert _sql_joins(db_name) == {("customer_id", "id")}
 
 
-def test_repeated_joins_accumulate_and_deduplicate(db_name) -> None:
-    """The whole reason ``refs`` is an array rather than a column.
+def test_repeated_joins_accumulate(db_name, ontology: Ontology) -> None:
+    """The whole reason ``refs`` is a list rather than a column.
 
-    Also the first exercise of ``_dedupe``: while the payload was empty this
-    path never ran, and the expression it generated was invalid SQL.
+    The first statement is a SqlAttribute's, which never vouches for a join
+    (``fetch_family_edges``), so the join stays only while the second one's
+    reference survives the third write. That the third write does not repeat
+    the first reference is read by nothing public.
     """
-    from auto_ontology.catalog.constants import Props
-    from auto_ontology.catalog.model.node import CatalogNode
-    from auto_ontology.catalog.store.queries import add_query
+    shop = _shop(ontology, db_name)
+    left, right = shop["orders.customer_id"], shop["customers.id"]
+    owned = f"SELECT customer_id FROM orders -- {db_name}"
+    ontology.sql_attribute(f"{db_name}-attr", expression=owned, tables=[shop["orders"]])
+    owned_id = resolve_id("Sql", {"sql_full_query": owned})
 
-    _, left = _column(db_name, "orders", "customer_id")
-    _, right = _column(db_name, "customers", "id")
+    for ref in (f"{owned_id}|a = b", "sql-2|a = b", f"{owned_id}|a = b"):
+        add_query([(_node(left), _node(right), {Props.JOIN: True, "refs": [ref]})])
 
-    def node(cid: str) -> CatalogNode:
-        return CatalogNode("c", label="Column", props={"id": cid}, existing_id=cid)
-
-    for ref in ("sql-1|a = b", "sql-2|a = b", "sql-1|a = b"):
-        add_query([(node(left), node(right), {Props.JOIN: True, "refs": [ref]})])
-
-    rows = store().query_read(
-        select(s.column__join.c.refs).where(s.column__join.c.source_column_id == left)
-    )
-    assert sorted(rows[0]["refs"]) == ["sql-1|a = b", "sql-2|a = b"]
+    assert _sql_joins(db_name) == {("customer_id", "id")}
 
 
-def test_a_reset_takes_the_statements_with_it(db_name) -> None:
+def test_a_reset_takes_the_statements_with_it(db_name, ontology: Ontology) -> None:
     """``sql_query`` has no foreign key into the catalog, so nothing cascades.
 
     Left behind, the rows are invisible but not inert: dedup matches on
-    ``md5(sql_full_query)``, so the next ingest merges into the stale row and
+    ``sql_hash``, so the next ingest merges into the stale row and
     ``total_counter`` accumulates across resets.
     """
-    from auto_ontology.dal.reset import _delete_orphaned_statements
-
-    tid, cid = _column(db_name, "orders", "customer_id")
     statement = f"SELECT 1 -- {db_name}"
-    sql_id = upsert_row(
-        "Sql", {"sql_full_query": statement}, {"sql_full_query": statement}
-    )
-    store().query_write(
-        insert(s.sql_query__table)
-        .values(sql_query_id=sql_id, table_id=tid)
-        .on_conflict_do_nothing()
-    )
+    _read_by(statement, _shop(ontology, db_name)["orders"])
+    assert resolve_id("Sql", {"sql_full_query": statement})
 
-    store().query_write(
-        s.catalog_database.delete().where(s.catalog_database.c.name == db_name)
-    )
-    # The link cascaded; the statement did not.
-    assert store().query_read(
-        select(s.sql_query.c.id).where(s.sql_query.c.id == sql_id)
-    )
+    delete_data_layer(db_name)
 
-    _delete_orphaned_statements()
-    assert not store().query_read(
-        select(s.sql_query.c.id).where(s.sql_query.c.id == sql_id)
-    )
+    assert resolve_id("Sql", {"sql_full_query": statement}) is None
 
 
-def test_a_statement_owned_by_an_attribute_survives_the_sweep(db_name) -> None:
+def test_a_statement_owned_by_an_attribute_survives_the_sweep(
+    db_name, ontology: Ontology
+) -> None:
     """The sweep must not reach the semantic tier.
 
-    A SqlAttribute's statement has no catalog link, so a sweep keyed on the
-    catalog links alone would delete it on every data-layer reset.
+    A SqlAttribute's statement loses its catalog links with the database, so a
+    sweep keyed on the catalog links alone would delete it on every
+    data-layer reset.
     """
-    from auto_ontology.dal.reset import _delete_orphaned_statements
-
+    orders = _shop(ontology, db_name)["orders"]
     statement = f"SELECT 2 -- {db_name}"
-    sql_id = upsert_row(
-        "Sql", {"sql_full_query": statement}, {"sql_full_query": statement}
+    ontology.sql_attribute(f"{db_name}-attr", expression=statement, tables=[orders])
+    sql_id = resolve_id("Sql", {"sql_full_query": statement})
+
+    delete_data_layer(db_name)
+
+    assert resolve_id("Sql", {"sql_full_query": statement}) == sql_id, (
+        "a statement owned by a SqlAttribute must survive"
     )
-    attr_id = store().query_write(
-        s.sql_attribute.insert()
-        .values(name=f"{db_name}-attr", expression=statement)
-        .returning(s.sql_attribute.c.id)
-    )[0]["id"]
-    store().query_write(
-        insert(s.sql_attribute__sql)
-        .values(attribute_id=attr_id, sql_query_id=sql_id)
-        .on_conflict_do_nothing()
-    )
-    try:
-        _delete_orphaned_statements()
-        assert store().query_read(
-            select(s.sql_query.c.id).where(s.sql_query.c.id == sql_id)
-        ), "a statement owned by a SqlAttribute must survive"
-    finally:
-        store().query_write(
-            s.sql_attribute.delete().where(s.sql_attribute.c.id == attr_id)
-        )
-        store().query_write(s.sql_query.delete().where(s.sql_query.c.id == sql_id))

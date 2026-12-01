@@ -8,6 +8,8 @@ from typing import Generator
 
 from langchain_core.messages import HumanMessage
 
+from auto_ontology.conversations import NOT_OFFERED
+from auto_ontology.retrieval.text_to_sql.chat_sql import recording_runs
 from auto_ontology.retrieval.text_to_sql.pipeline import create_steps, run_steps
 from auto_ontology.retrieval.text_to_sql.connector_routing import (
     resolve_target_database_name,
@@ -64,6 +66,13 @@ steps = create_steps()
 
 def _build_state(payload: AgentRequest) -> AgentState:
     sources = resolve_sources(payload)
+    # The transcripts stayed in RonDB tables that join a catalog which moved to
+    # the graph store (plan D30).
+    if sources["conversation"]:
+        raise ValueError(
+            f"AgentRequest asks for conversation search. {NOT_OFFERED} Leave "
+            "conversation unset or False."
+        )
     if not any(sources.values()):
         raise ValueError(
             "AgentRequest turns off calculation, information and "
@@ -80,9 +89,8 @@ def _build_state(payload: AgentRequest) -> AgentState:
         )
 
     connectors = payload.get("connectors", [])
-    # Only querying needs a warehouse. Without that exemption a database that
-    # holds transcripts and no tables could not be asked anything, which is the
-    # case conversation search exists for.
+    # Only querying needs a warehouse: an answer in words from the ontology
+    # alone reads none.
     if not connectors and sources["calculation"]:
         raise ValueError(
             "AgentRequest is missing required 'connectors'. "
@@ -220,13 +228,37 @@ def stream_agent_response(
     ``{"type": "sql", "node": ..., "sql": ...}`` once the agent has submitted
     its query, then ``{"type": "result", "answer": ...}`` with the final answer
     (its ``thoughts`` key summarizes every ``thought`` collected along the way).
-    On error yields ``{"type": "error", "message": ...}``."""
+    On error yields ``{"type": "error", "message": ...}``.
+
+    The ``result`` and ``error`` events also carry ``sql_runs``: every
+    statement the run sent to a database, as :func:`recording_runs` records
+    them, with ``answer`` true on the one whose rows are the answer."""
     t0 = time.perf_counter()
 
     logger.info("Text-to-SQL agent started for question: %s", payload["question"])
 
     state = _build_state(payload)
     final_state = dict(state)
+    with recording_runs() as runs:
+        yield from _stream_steps(state, final_state, runs, t0)
+
+
+def _marked_runs(runs: list[dict], path_state: dict) -> list[dict]:
+    """*runs*, each with ``answer``: true only on the last clean run of the
+    statement the answer submitted."""
+    statement = path_state.get("answer_statement")
+    marked = [{**run, "answer": False} for run in runs]
+    if statement:
+        for run in reversed(marked):
+            if run["sql"] == statement and run["error"] is None:
+                run["answer"] = True
+                break
+    return marked
+
+
+def _stream_steps(
+    state: AgentState, final_state: dict, runs: list[dict], t0: float
+) -> Generator[dict, None, None]:
     last_step: str | None = None
     try:
         for phase, step_name, step_output in run_steps(dict(state), steps):
@@ -275,7 +307,11 @@ def stream_agent_response(
             answer["thoughts"] = thoughts_summary
         elapsed = time.perf_counter() - t0
         logger.debug("Final answer (%.2fs):\n%s", elapsed, answer)
-        yield {"type": "result", "answer": answer}
+        yield {
+            "type": "result",
+            "answer": answer,
+            "sql_runs": _marked_runs(runs, final_state.get("path_state") or {}),
+        }
 
     except Exception as exc:
         logger.exception("Error during agent stream")
@@ -285,6 +321,7 @@ def stream_agent_response(
             "node": last_step,
             "error_type": type(exc).__name__,
             "partial_answer": _extract_partial_answer(final_state),
+            "sql_runs": _marked_runs(runs, final_state.get("path_state") or {}),
         }
 
 

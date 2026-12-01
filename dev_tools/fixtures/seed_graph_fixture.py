@@ -15,26 +15,34 @@ Two deliberate choices:
   different every run. Neither is acceptable for a fidelity oracle. Writing the
   same artifacts directly through ``auto_ontology.dal`` is reproducible and exercises the
   same write paths the DAL port has to preserve.
-* **Embedding is stubbed out.** The service-layer creates embed into pgvector
-  after writing the graph. Goldens capture graph reads, so the embed call is
-  replaced with a no-op rather than requiring an embedding endpoint to build a
-  fixture.
+* **Embedding is stubbed out.** The service-layer creates embed into the
+  vector store after writing the graph. Goldens capture graph reads, so the
+  replay replaces the embed calls with no-ops rather than requiring an
+  embedding endpoint to build a fixture.
 
-Usage::
+The replay builds it on a candidate of the test session's graph, bound for
+the read golden alone and discarded afterwards (``test_golden.py``).
 
-    export POSTGRES_HOST=... POSTGRES_PORT=... POSTGRES_USER=... POSTGRES_PASSWORD=...
-    export CONNECTION_STRINGS="postgresql://.../pagila,sqlite:////abs/path/chinook.sqlite"
-    uv run --no-sync python -m dev_tools.fixtures.seed_graph_fixture --reset
+The catalog comes from the recording of what ingest takes from pagila and
+chinook (:mod:`dev_tools.fixtures.recorded_catalog`), so the fixture needs no
+source database. While the connectors exist it can also be read from the
+sources named in ``CONNECTION_STRINGS`` (``source="connectors"``), which is
+how the recording is checked against them
+(``auto_ontology/dal/tests/test_golden_fixture.py``).
 """
 
 from __future__ import annotations
 
-import argparse
 import logging
-import os
-from typing import Any
+from collections.abc import Iterator
+from typing import Any, Literal
+
 
 logger = logging.getLogger("dev_tools.fixtures.seed_graph_fixture")
+
+#: Where the catalog is read from: the recording, or the fixture databases
+#: through the connectors.
+Source = Literal["recording", "connectors"]
 
 
 # ---------------------------------------------------------------------------
@@ -42,23 +50,38 @@ logger = logging.getLogger("dev_tools.fixtures.seed_graph_fixture")
 # ---------------------------------------------------------------------------
 
 
-def ingest_catalog() -> None:
-    """Write both fixture databases' catalogs into the graph."""
-    from auto_ontology.catalog import ingest_catalog as write_catalog
+def catalogs(source: Source) -> Iterator[Any]:
+    """Each fixture database as ingest reads it, pagila then chinook, open
+    until the caller closes it. Only ``connectors`` imports a connector."""
+    if source == "recording":
+        from dev_tools.fixtures import recorded_catalog
+
+        for database in recorded_catalog.DATABASES:
+            yield recorded_catalog.load(database)
+        return
+
     from auto_ontology.connectors.registry import create_connector
+    from dev_tools.fixtures import record_catalog
 
-    raw = os.environ.get("CONNECTION_STRINGS", "")
-    connection_strings = [cs.strip() for cs in raw.split(",") if cs.strip()]
-    if not connection_strings:
-        raise SystemExit("CONNECTION_STRINGS is empty; nothing to ingest")
+    for connection_string in record_catalog.connection_strings():
+        yield create_connector(connection_string)
 
-    for connection_string in connection_strings:
-        connector = create_connector(connection_string)
+
+def ingest_catalog(source: Source = "recording") -> None:
+    """Write both fixture databases' catalogs into the graph.
+
+    Raises :class:`~dev_tools.fixtures.recorded_catalog.RecordingError` when
+    the recording lacks what ingest reads; with ``connectors``, exits when
+    ``CONNECTION_STRINGS`` names no source.
+    """
+    from auto_ontology.catalog import ingest_catalog as write_catalog
+
+    for catalog in catalogs(source):
         try:
-            logger.info("ingesting %s (%s)", connector.database_name, connector.dialect)
-            write_catalog(connector)
+            logger.info("ingesting %s (%s)", catalog.database_name, catalog.dialect)
+            write_catalog(catalog)
         finally:
-            connector.close()
+            catalog.close()
 
 
 # ---------------------------------------------------------------------------
@@ -437,23 +460,8 @@ def _schema_id(database: str, schema: str) -> str:
 # ---------------------------------------------------------------------------
 
 
-def _stub_embedding() -> None:
-    """Replace embed calls with no-ops.
-
-    Building the fixture must not require an embedding endpoint: the goldens
-    capture graph reads, and pgvector contents are not part of any DAL read
-    result.
-    """
-    from auto_ontology.server.custom_analyses import service as ca_service
-    from auto_ontology.server.sql_attributes import service as sa_service
-
-    sa_service._embed_sql_attribute = lambda *a, **k: None  # type: ignore[assignment]
-    sa_service._reembed_sql_attribute = lambda *a, **k: None  # type: ignore[assignment]
-    ca_service.embed_custom_analyses = lambda *a, **k: None  # type: ignore[assignment]
-
-
 def reset_graph() -> None:
-    """Empty the store, whichever one is selected.
+    """Empty the bound graph.
 
     ``delete_all_data(None)`` is the DAL's own definition of a full wipe, so the
     fixture is built from the same empty state a reset produces — **plus the
@@ -462,6 +470,8 @@ def reset_graph() -> None:
     ``delete_all_data`` left them standing on both backends. The old
     ``MATCH (n) DETACH DELETE n`` swept them up incidentally, and a fixture
     built on top of leftover zones is not reproducible.
+
+    The caller binds the graph (:func:`dev_tools.fixtures.binding.bound`).
     """
     from auto_ontology.dal.reset import delete_all_data
     from auto_ontology.dal.zones import delete_zone, list_zones
@@ -474,27 +484,17 @@ def reset_graph() -> None:
     logger.info("store cleared")
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--reset",
-        action="store_true",
-        help="delete every node first (the fixture must be built from empty)",
-    )
-    args = parser.parse_args()
+def build(*, reset: bool, source: Source = "recording") -> None:
+    """Write the fixture into the bound graph; ``reset`` empties it first.
 
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-    )
-
-    _stub_embedding()
-
-    if args.reset:
+    The caller stubs the embed calls and binds the graph
+    (:func:`dev_tools.fixtures.binding.bound`).
+    """
+    if reset:
         reset_graph()
 
-    logger.info("ingesting catalogs...")
-    ingest_catalog()
+    logger.info("ingesting catalogs from the %s...", source)
+    ingest_catalog(source)
 
     logger.info("seeding terms...")
     term_ids = seed_terms()
@@ -547,7 +547,3 @@ def _log_summary(zones: list[dict[str, Any]]) -> None:
     for name, total in counts.items():
         logger.info("  %-16s %s", name, total)
     logger.info("  %-16s %s", "zones", [z["name"] for z in zones])
-
-
-if __name__ == "__main__":
-    main()

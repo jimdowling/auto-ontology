@@ -282,7 +282,9 @@ def value_anchors_section(value_anchors: list[dict[str, str]] | None) -> str:
     Each anchor is a fact about the live data: the phrase is stored in this
     column with this spelling, or (``kind="absent"``) stored nowhere. The schema
     alone cannot tell a code column from a display column holding the same
-    label, and filtering the wrong one still returns rows.
+    label, and filtering the wrong one still returns rows. Anchors of
+    ``kind="entity"`` are the spellings of one resolved entity, named by
+    ``entity``, and are listed together per column.
     """
     if not value_anchors:
         return ""
@@ -299,6 +301,7 @@ def value_anchors_section(value_anchors: list[dict[str, str]] | None) -> str:
 
     found: list[str] = []
     absent: list[str] = []
+    spellings: dict[tuple[str, str, str, str], list[str]] = {}
     for anchor in value_anchors:
         phrase = (anchor.get("phrase") or "").strip()
         if not phrase:
@@ -311,6 +314,10 @@ def value_anchors_section(value_anchors: list[dict[str, str]] | None) -> str:
         column = (anchor.get("col") or "").strip()
         value = (anchor.get("stored_value") or "").strip()
         if not (table and column and value):
+            continue
+        if kind == "entity":
+            entity = (anchor.get("entity") or "entity").strip()
+            spellings.setdefault((phrase, table, column, entity), []).append(value)
             continue
         rows = str(anchor.get("n_rows") or "")
         contested = len(rivals.get((phrase.lower(), table.lower()), ())) > 1
@@ -327,6 +334,13 @@ def value_anchors_section(value_anchors: list[dict[str, str]] | None) -> str:
         gloss = (anchor.get("description") or "").strip()
         named = f" ({gloss})" if gloss else ""
         found.append(f'- "{phrase}": {table}."{column}"{named} {claim}')
+    for (phrase, table, column, entity), values in spellings.items():
+        quoted = ", ".join("'" + value.replace("'", "''") + "'" for value in values)
+        claim = f"IN ({quoted})" if len(values) > 1 else f"= {quoted}"
+        found.append(
+            f'- "{phrase}": {table}."{column}" {claim}: how this column spells '
+            f"the {entity}"
+        )
     if not found and not absent:
         return ""
 
@@ -368,6 +382,16 @@ def value_anchors_section(value_anchors: list[dict[str, str]] | None) -> str:
         "larger count tends to mark the table the value belongs to. A small count "
         "is no reason to distrust a match — a value held by one row is often the "
         "very entity the question names."
+        + (
+            " A line naming an entity lists every spelling that column uses for "
+            "that one entity: filter on all of them, never on one alone, or the "
+            "rows under its other spellings are missed. An entity has rows only "
+            "in the columns listed for it: in a table with no line for it, it "
+            "has none, so answer that, and never put the spelling of another "
+            "entity, however alike, in its place."
+            if spellings
+            else ""
+        )
         + never_invent
         + " Evidence still outranks these lines, and a phrase missing from this "
         "list is not thereby missing from the database: only the listed phrases "
@@ -505,9 +529,30 @@ PREDICT_TOOL = {
         "name": ToolName.PREDICT,
         "description": (
             "Answer a question about the future with a KumoRFM prediction over "
-            "the tables retrieve has shown. Ends the episode once it runs."
+            "the tables retrieve has shown. Ends the episode once it runs. "
+            "Copy explicitly requested prediction and context dates from the question. "
+            "Do not use dates from filters or the forecast target window as origins."
         ),
-        "parameters": {"type": "object", "properties": {}},
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "forecast_origin": {
+                    "type": "string",
+                    "description": (
+                        "The requested prediction start or as-of date, verbatim. "
+                        "Pass the original text even if the format is unsupported. Omit when unspecified."
+                    ),
+                },
+                "context_origin": {
+                    "type": "string",
+                    "description": (
+                        "The separately requested cutoff for in-context examples, "
+                        "verbatim. Use with forecast_origin."
+                    ),
+                },
+            },
+            "additionalProperties": False,
+        },
     },
 }
 

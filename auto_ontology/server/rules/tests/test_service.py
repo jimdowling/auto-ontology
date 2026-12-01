@@ -159,9 +159,7 @@ def _reapply(rules: list[dict]) -> tuple[tuple[int, int], list, list, list]:
     """Run the ingest pass over *rules*, returning what each phase saw."""
     with (
         patch("auto_ontology.server.rules.service.rules_dal.list_rules") as list_rules,
-        patch(
-            "auto_ontology.server.rules.service.search_service.match_selects"
-        ) as match,
+        patch("auto_ontology.server.rules.service.search_service.match_ids") as match,
         patch(
             "auto_ontology.server.rules.service.tags_dal"
             ".remove_labels_no_longer_matched"
@@ -171,7 +169,7 @@ def _reapply(rules: list[dict]) -> tuple[tuple[int, int], list, list, list]:
         ) as apply_,
     ):
         list_rules.return_value = rules
-        match.side_effect = lambda **kwargs: SELECTS
+        match.side_effect = lambda **kwargs: MATCHED
         remove.return_value = 0
         apply_.return_value = 1
         totals = reapply_rules()
@@ -191,32 +189,30 @@ def _rule(**overrides) -> dict:
     }
 
 
-#: What the uncapped search hands back: a statement per object type. The
-#: statements are never run here -- the DAL is mocked -- so a marker per label
-#: is enough to follow which ones reached the write.
-SELECTS = {
-    "Term": "select-term",
-    "Table": "select-table",
-    "Column": "select-column",
-    "ColumnAttribute": "select-column-attribute",
-    "SqlAttribute": "select-sql-attribute",
-    "Database": "select-database",
-    "Schema": "select-schema",
-    "CustomAnalysis": "select-custom-analysis",
+#: What the uncapped search hands back: the ids it matched per object type.
+MATCHED = {
+    "Term": {"term-1"},
+    "Table": {"table-1", "view-1"},
+    "Column": {"column-1"},
+    "ColumnAttribute": {"column-attribute-1"},
+    "SqlAttribute": {"sql-attribute-1"},
+    "Database": {"database-1"},
+    "Schema": {"schema-1"},
+    "CustomAnalysis": {"custom-analysis-1"},
 }
 
 
 def test_every_taggable_kind_is_synced_and_the_rest_dropped() -> None:
-    """The same reduction the create path does on hits, one step earlier: a
-    kind with no ``tag_target`` column is dropped by not asking for it."""
+    """The same reduction the create path does on hits, on the uncapped
+    match: a kind with no ``tag_target`` column is dropped."""
     _totals, _match, remove, apply_ = _reapply([_rule()])
 
     taggable = {
-        "term": "select-term",
-        "table": "select-table",
-        "column": "select-column",
-        "column_attribute": "select-column-attribute",
-        "sql_attribute": "select-sql-attribute",
+        "term": {"term-1"},
+        "table": {"table-1", "view-1"},
+        "column": {"column-1"},
+        "column_attribute": {"column-attribute-1"},
+        "sql_attribute": {"sql-attribute-1"},
     }
     # Both phases, since the removal decides what to take back by asking the
     # same question: a kind it did not hear about would look like a kind the
@@ -283,9 +279,7 @@ def test_every_rule_removes_before_any_rule_applies() -> None:
     order: list[str] = []
     with (
         patch("auto_ontology.server.rules.service.rules_dal.list_rules") as list_rules,
-        patch(
-            "auto_ontology.server.rules.service.search_service.match_selects"
-        ) as match,
+        patch("auto_ontology.server.rules.service.search_service.match_ids") as match,
         patch(
             "auto_ontology.server.rules.service.tags_dal"
             ".remove_labels_no_longer_matched"
@@ -295,7 +289,7 @@ def test_every_rule_removes_before_any_rule_applies() -> None:
         ) as apply_,
     ):
         list_rules.return_value = [_rule(id="a"), _rule(id="b")]
-        match.side_effect = lambda **kwargs: SELECTS
+        match.side_effect = lambda **kwargs: MATCHED
         remove.side_effect = lambda **kw: order.append(f"remove {kw['rule_id']}") or 0
         apply_.side_effect = lambda **kw: order.append(f"apply {kw['rule_id']}") or 0
 
@@ -309,9 +303,7 @@ def test_one_failing_rule_does_not_stop_the_others() -> None:
     other rule in the deployment a night's labelling."""
     with (
         patch("auto_ontology.server.rules.service.rules_dal.list_rules") as list_rules,
-        patch(
-            "auto_ontology.server.rules.service.search_service.match_selects"
-        ) as match,
+        patch("auto_ontology.server.rules.service.search_service.match_ids") as match,
         patch(
             "auto_ontology.server.rules.service.tags_dal"
             ".remove_labels_no_longer_matched"
@@ -321,7 +313,7 @@ def test_one_failing_rule_does_not_stop_the_others() -> None:
         ) as apply_,
     ):
         list_rules.return_value = [_rule(id="bad"), _rule(id="good")]
-        match.side_effect = [RuntimeError("no such column"), SELECTS]
+        match.side_effect = [RuntimeError("no such column"), MATCHED]
         remove.return_value = 1
         apply_.return_value = 2
 

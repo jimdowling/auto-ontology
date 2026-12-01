@@ -11,6 +11,7 @@ import logging
 import zipfile
 from collections import Counter
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
 
 import yaml
@@ -23,11 +24,7 @@ from ossie_nvidia_auto_ontology import (
 
 from auto_ontology.connectors import get_connectors
 from auto_ontology.dal import model_interchange as dal
-from auto_ontology.dal.connections import list_connections
-from auto_ontology.server.model_interchange.embed import (
-    ImportEmbedBuffer,
-    flush_import_embeddings,
-)
+from auto_ontology.vectors import bound as bound_vectors
 from auto_ontology.server.model_interchange.schemas import (
     ExportRequest,
     AutoOntologyModelDocument,
@@ -43,41 +40,24 @@ OSSIE_EXPORT_FILES = ("semantic_model.yaml", "ontology.yaml", "mapping.yaml")
 
 
 def _dialect_by_database_name() -> dict[str, str]:
-    """Resolve SQL dialect strings keyed by catalog database name.
+    """SQL dialects keyed by catalog database name, from the live connectors.
 
-    Live connectors give the most precise dialect, but building them connects
-    to every database, and one that cannot be reached would otherwise fail the
-    whole export. The dialect is informational in an export, so when that
-    happens the saved connection settings are used for every database instead.
+    The dialect is informational in an export, so a database whose connector
+    cannot be built is exported without one rather than failing the export.
     """
-    dialects: dict[str, str] = {}
     try:
         connectors = get_connectors()
     except Exception as exc:
         logger.warning(
-            "Could not connect to every configured database (%s); exporting "
-            "dialects from the saved connection settings instead",
-            exc,
+            "Could not build the connectors (%s); exporting no dialects", exc
         )
-        connectors = []
-    for connector in connectors:
-        database_name = getattr(connector, "database_name", None)
-        dialect = getattr(connector, "dialect", None)
-        if database_name and dialect:
-            dialects[str(database_name)] = str(dialect)
-
-    for connection in list_connections():
-        database_name = str(
-            connection.get("database")
-            or connection.get("database_name")
-            or connection.get("name")
-            or "",
-        )
-        if not database_name or database_name in dialects:
-            continue
-        dialect = connection.get("dialect") or connection.get("type") or ""
-        dialects[database_name] = str(dialect)
-    return dialects
+        return {}
+    return {
+        str(connector.database_name): str(connector.dialect)
+        for connector in connectors
+        if getattr(connector, "database_name", None)
+        and getattr(connector, "dialect", None)
+    }
 
 
 def detect_model_format(payload: Mapping[str, Any]) -> ModelFormat:
@@ -231,21 +211,146 @@ def import_model(
     replace: bool = True,
     embed: bool = True,
 ) -> dict[str, Any]:
-    """Validate and apply a YAML model document in either supported format."""
+    """Validate and apply a YAML model document in either supported format,
+    and with ``embed`` bring the vectors up to date with it
+    (:func:`embed_imported`)."""
+    document, source_format = read_document(yaml_text)
+    summary = apply_document(document, replace=replace)
+    summary["format"] = source_format.value
+    if embed:
+        summary["embeddings"] = embed_imported()
+    return summary
+
+
+def read_document(yaml_text: str) -> tuple[AutoOntologyModelDocument, ModelFormat]:
+    """The native model document a YAML file in either supported format
+    holds, and the format it was in. Reads no store.
+
+    Raises ``ValueError`` when the YAML is not a mapping, pydantic's
+    ``ValidationError`` when it is not a model document, and
+    :class:`AutoOntologyConversionError` when an Ossie document cannot be
+    converted.
+    """
     payload = yaml.safe_load(yaml_text)
     if not isinstance(payload, dict):
         raise ValueError("YAML document must deserialize to a mapping")
     source_format = detect_model_format(payload)
     if source_format is ModelFormat.OSSIE:
+        version = str(payload.get("version", "")).strip()
+        if version.split(".")[:2] == ["0", "2"]:
+            raise AutoOntologyConversionError(
+                f"Ossie version {version!r} requires migration. Convert it to native "
+                "Auto Ontology YAML with the 0.2-compatible converter, then import "
+                "the converted file. See docs/ossie-interchange.md."
+            )
         payload = yaml.safe_load(convert_ossie_to_auto_ontology(yaml_text))
-    document = AutoOntologyModelDocument.model_validate(payload)
-    embed_buffer = ImportEmbedBuffer() if embed else None
-    summary = dal.apply_import_model(
-        document,
-        replace=replace,
-        embed_buffer=embed_buffer,
+    return AutoOntologyModelDocument.model_validate(payload), source_format
+
+
+def apply_document(
+    document: AutoOntologyModelDocument, *, replace: bool
+) -> dict[str, Any]:
+    """Write ``document`` into the store; returns the import's summary. The
+    vectors are :func:`embed_imported`'s."""
+    return dal.apply_import_model(document, replace=replace)
+
+
+def embed_imported() -> dict[str, Any]:
+    """Bring the vectors up to date with what an import wrote, once it is
+    accepted: a reconciliation of every kind, since a replacing import
+    deletes too. ``{"pending": True}`` where no vectors are bound."""
+    found = bound_vectors.reconcile()
+    if found is None:
+        return {"pending": True}
+    return {
+        "embedded": found.embedded,
+        "failed": found.failed,
+        "deleted": found.deleted,
+    }
+
+
+def document_size(document: AutoOntologyModelDocument) -> int:
+    """How many objects importing ``document`` writes: databases, schemas,
+    tables, columns, keys and joins, Terms with their attributes and
+    semantic keys, SQL attributes and analyses."""
+    data = document.data_layer
+    semantic = document.semantic_layer
+    tables = [
+        table
+        for database in data.databases
+        for schema in database.schemas
+        for table in schema.tables
+    ]
+    return (
+        len(data.databases)
+        + sum(len(database.schemas) for database in data.databases)
+        + len(tables)
+        + sum(len(table.columns) for table in tables)
+        + len(data.foreign_keys)
+        + len(data.joins)
+        + len(semantic.terms)
+        + sum(len(term.columns_attributes) for term in semantic.terms)
+        + len(semantic.semantic_fks)
+        + document_statements(document)
     )
-    summary["format"] = source_format.value
-    if embed and embed_buffer is not None:
-        summary["embeddings"] = flush_import_embeddings(embed_buffer)
-    return summary
+
+
+def document_statements(document: AutoOntologyModelDocument) -> int:
+    """How many SQL statements importing ``document`` parses against the
+    catalog: one per SQL attribute and analysis."""
+    semantic = document.semantic_layer
+    return sum(
+        len(getattr(semantic.sql_attributes, source))
+        for source in type(semantic.sql_attributes).model_fields
+    ) + len(semantic.custom_analyses)
+
+
+class ImportJobUnavailable(RuntimeError):
+    """The system directory is not on HopsFS, where the import job reads."""
+
+
+class ImportJobActive(RuntimeError):
+    """An import job is already queued or running."""
+
+
+#: Under the system directory: the documents handed to the import job.
+IMPORTS = "imports"
+
+
+def start_import_job(yaml_text: str, *, replace: bool) -> dict[str, Any]:
+    """Hand ``yaml_text`` to the import job, which imports and embeds it as a
+    writer of its own; returns ``{"job": "started", "file": ...}``, the file
+    named by its path in the project.
+
+    The document is written to a new file under the system directory's
+    ``imports``, which is kept for the job to read. Raises
+    :class:`ImportJobUnavailable` when the system directory is not on HopsFS,
+    :class:`ImportJobActive`, removing the file, when an import job is queued
+    or running, and what starting a job raises.
+    """
+    import shlex
+
+    from auto_ontology.dal.types import new_id
+    from auto_ontology.hopsworks.jobs import start_pipeline_job
+    from auto_ontology.hopsworks.ontology_store import system_directory
+
+    hopsfs = Path("/hopsfs")
+    directory = system_directory() / IMPORTS
+    if not directory.is_relative_to(hopsfs):
+        raise ImportJobUnavailable(
+            f"{directory} is not on HopsFS, where the import job reads"
+        )
+    directory.mkdir(parents=True, exist_ok=True)
+    local = directory / f"{new_id()}.yaml"
+    local.write_text(yaml_text, encoding="utf-8")
+    project_path = str(local.relative_to(hopsfs))
+    args = f"--file {shlex.quote(project_path)}" + ("" if replace else " --merge")
+    try:
+        started = start_pipeline_job("import", args)
+    except BaseException:
+        local.unlink(missing_ok=True)
+        raise
+    if not started:
+        local.unlink(missing_ok=True)
+        raise ImportJobActive("An import job is already queued or running")
+    return {"job": "started", "file": project_path}

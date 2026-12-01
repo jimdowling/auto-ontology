@@ -30,16 +30,16 @@ def built() -> Iterator[list[str]]:
 
 
 def test_repeated_searches_share_one_store(built: list[str]) -> None:
-    first = vdb.shared_vdb(vdb.CONVERSATION_VDB_COLLECTION)
-    again = vdb.shared_vdb(vdb.CONVERSATION_VDB_COLLECTION)
+    first = vdb.shared_vdb(vdb.DATA_VDB_COLLECTION)
+    again = vdb.shared_vdb(vdb.DATA_VDB_COLLECTION)
 
     assert first is again
-    assert built == [vdb.CONVERSATION_VDB_COLLECTION]
+    assert built == [vdb.DATA_VDB_COLLECTION]
 
 
 def test_each_collection_has_its_own_store(built: list[str]) -> None:
-    nodes = vdb.shared_vdb(vdb.CONVERSATION_SEMANTIC_VDB_COLLECTION)
-    paths = vdb.shared_vdb(vdb.ONE_HOP_PATH_VDB_COLLECTION)
+    nodes = vdb.shared_vdb(vdb.SEMANTIC_VDB_COLLECTION)
+    paths = vdb.shared_vdb(vdb.DATA_VDB_COLLECTION)
 
     assert nodes is not paths
     assert len(built) == 2

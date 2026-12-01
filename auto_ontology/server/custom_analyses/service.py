@@ -28,14 +28,15 @@ from auto_ontology.dal.custom_analyses import (
     count_custom_analyses,
     delete_custom_analysis_node,
     detach_existing_sql_edges,
-    embed_custom_analyses,
-    fetch_database_name_for_analysis,
     find_analysis_by_name,
     find_analysis_by_sql,
     get_custom_analysis_by_id,
     list_custom_analyses,
 )
+from auto_ontology.server import graph_binding
 from auto_ontology.server.sql_utils import get_dialects, get_schemas, validate_sql
+from auto_ontology.vectors import bound as bound_vectors
+from auto_ontology.vectors import render
 
 if TYPE_CHECKING:
     pass
@@ -77,29 +78,11 @@ def validate_custom_analysis_sql(sql: str) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-def _embed_analysis(analysis_id: str) -> None:
-    """Embed an analysis scoped to the database whose tables it references.
-
-    Semantic search filters hits on ``database_name`` (see
-    :func:`auto_ontology.retrieval.data_access.semantic_search.search_semantic_index`).
-    """
-    from auto_ontology.utils import get_embed_params
-    from auto_ontology.vdb import get_semantic_vdb
-
-    vdb = get_semantic_vdb()
-    database_name = fetch_database_name_for_analysis(analysis_id)
-    if database_name is None:
-        logger.warning(
-            "CustomAnalysis %s references no catalogued database; embedding it "
-            "unscoped, so retrieval's database filter will skip it",
-            analysis_id,
-        )
-
-    embed_custom_analyses(
-        embed_params=get_embed_params(),
-        vdb=vdb,
-        analysis_id=analysis_id,
-        database_name=database_name,
+def _refresh_vector(analysis_id: str) -> None:
+    """Once the write is accepted, the analysis's vector is refreshed, or
+    deleted when the analysis is gone."""
+    graph_binding.after_commit(
+        lambda: bound_vectors.refresh({render.CUSTOM_ANALYSIS: [analysis_id]})
     )
 
 
@@ -145,18 +128,17 @@ def create_custom_analysis(
     Returns ``{id, name, description, sql}``.
 
     *embed* exists for bulk loaders, and defaults to the interactive
-    behaviour. Embedding inline is right when a user creates one analysis --
-    it has to be searchable when the request returns. It is wrong when a
+    behaviour. Embedding is an effect of the write
+    (:func:`~auto_ontology.server.graph_binding.after_commit`), right when a
+    user creates one analysis -- it has to be searchable when the request
+    returns. It is wrong when a
     seeder creates nineteen: each embed is its own network round trip, so the
     load costs one latency per analysis (~2s each, ~40s for nineteen)
     regardless of how little work the database does.
 
-    Passing ``embed=False`` makes the caller responsible for embedding, via
-    :func:`auto_ontology.dal.custom_analyses.embed_custom_analyses` over the whole set.
-    A caller that batches must pass it: embedding here *and* batching
-    afterwards writes every analysis into the semantic index twice, and the
-    index has no uniqueness constraint to catch it -- retrieval simply starts
-    returning the same analysis in two of its top-k slots.
+    Passing ``embed=False`` makes the caller responsible for the vectors,
+    which :func:`auto_ontology.vectors.bound.refresh` brings up to date for
+    the whole set in one pass.
     """
     name_conflict = find_analysis_by_name(name, exclude_id=None)
     if name_conflict is not None:
@@ -183,7 +165,7 @@ def create_custom_analysis(
     row = _persist_analysis_with_sql(analysis_node, sql, query_obj)
 
     if embed:
-        _embed_analysis(row["id"])
+        _refresh_vector(row["id"])
 
     return row
 
@@ -233,12 +215,7 @@ def update_custom_analysis(
     )
 
     row = _persist_analysis_with_sql(analysis_node, sql, query_obj)
-
-    from auto_ontology.vdb import get_semantic_vdb
-
-    get_semantic_vdb().delete_by_id(analysis_id)
-    _embed_analysis(analysis_id)
-
+    _refresh_vector(analysis_id)
     return row
 
 
@@ -251,9 +228,5 @@ def delete_custom_analysis(analysis_id: str) -> dict[str, str] | None:
         return None
 
     delete_custom_analysis_node(analysis_id)
-
-    from auto_ontology.vdb import get_semantic_vdb
-
-    get_semantic_vdb().delete_by_id(analysis_id)
-
+    _refresh_vector(analysis_id)
     return {"id": analysis_id}

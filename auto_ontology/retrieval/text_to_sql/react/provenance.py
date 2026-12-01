@@ -165,6 +165,38 @@ def _tables(sql: str | None, dialect: str | None) -> set[str]:
     return names
 
 
+def tables_read(sql: str | None, dialect: str | None) -> list[tuple[str | None, str]]:
+    """The physical tables *sql* reads, each once, as ``(schema, name)``
+    spelled as the SQL spells them.
+
+    As in :func:`_tables`, a CTE's name is not a table, and the tables of a
+    CTE nothing reads are left out. A catalog qualifier is dropped, since a
+    connection is bound to one catalog. SQL that does not parse, or a dialect
+    sqlglot does not know, reads nothing.
+    """
+    if not sql:
+        return []
+    try:
+        statements = [e for e in sqlglot.parse(sql, read=dialect) if e is not None]
+    except (sqlglot.errors.SqlglotError, ValueError):
+        return []
+    found: dict[tuple[str | None, str], None] = {}
+    for statement in statements:
+        # Normalising rewrites the identifiers in place, and CTE scoping needs
+        # the normalised names, so the spelling is taken first.
+        written = {
+            id(table): (table.db or None, table.name)
+            for table in statement.find_all(exp.Table)
+            if table.name
+        }
+        normalize_identifiers(statement, dialect)
+        live = _live_ctes(statement)
+        for table in statement.find_all(exp.Table):
+            if table.name and _cte_read_by(table) is None and _is_live(table, live):
+                found.setdefault(written[id(table)], None)
+    return list(found)
+
+
 def _sources(select: exp.Expression) -> dict[str, str]:
     """What each qualifier in *select*'s own FROM and JOINs stands for.
 

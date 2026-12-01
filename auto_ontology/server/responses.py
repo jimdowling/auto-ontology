@@ -28,9 +28,12 @@ from auto_ontology.server.models import (
     ColumnAttributeExplorationDetails,
     ColumnExplorationDetails,
     CustomAnalysis,
+    SavedQueryRows,
+    SuggestionDecision,
     DataExplorationGraph,
     DatabaseSummary,
     GlobalSearchItem,
+    EntityColumn,
     EntityCoverageResult,
     ExplorationEdge,
     ExplorationLinkPath,
@@ -38,8 +41,10 @@ from auto_ontology.server.models import (
     IdRef,
     PqlAnalysis,
     PublicConnection,
+    ResolvedEntity,
     Rule,
     SchemaSummary,
+    SemanticCompilationRun,
     SemanticExplorationGraph,
     SqlAttribute,
     SqlAttributeExplorationDetails,
@@ -78,13 +83,20 @@ __all__ = [
     "ConnectionListResponse",
     "ConnectionResponse",
     "ConnectionTestResponse",
+    "CustomAnalysisListResponse",
     "CustomAnalysisPageResponse",
     "CustomAnalysisResponse",
+    "SavedQueryRowsResponse",
+    "SuggestionDecisionResponse",
     "DataExplorationGraphResponse",
     "DataResponse",
     "DatabaseListResponse",
     "DescriptionSuggestionResponse",
+    "EntityColumnListResponse",
+    "EntityColumnResponse",
     "EntityCoverageResponse",
+    "EntityPageResponse",
+    "EntityResponse",
     "ExplorationEdgeListResponse",
     "ExplorationRelatedNodesResponse",
     "GlobalSearchCountResponse",
@@ -184,8 +196,8 @@ class StatusResponse(_Payload):
 class HealthResponse(_Payload):
     """Readiness body — 200 when healthy, 503 when degraded.
 
-    ``postgres`` reports whether the database answers; ``migrations`` whether it
-    holds the revision this build expects. Both matter and they fail
+    ``store`` reports whether the database answers; ``migrations`` whether it
+    holds every schema step this build expects. Both matter and they fail
     independently: a reachable database carrying no tables at all satisfies the
     first and not the second, and reporting only the first is how a health
     check comes to say ``ok`` about a server that 500s on every catalog call.
@@ -196,8 +208,10 @@ class HealthResponse(_Payload):
     """
 
     status: str
-    postgres: dict[str, str]
+    store: dict[str, str]
     migrations: dict[str, str]
+    #: On the graph store only: the served generation answers a read.
+    graph: dict[str, str] | None = None
 
 
 class SemanticStatusResponse(_Payload):
@@ -205,6 +219,7 @@ class SemanticStatusResponse(_Payload):
     running: bool
     last_success_at: str | None
     last_failure_at: str | None
+    run: SemanticCompilationRun | None = None
 
 
 class SemanticRunningResponse(_Payload):
@@ -326,6 +341,9 @@ GlobalSearchCountResponse = DataResponse[dict[str, int]]
 # Analyses
 CustomAnalysisResponse = DataResponse[CustomAnalysis]
 CustomAnalysisPageResponse = PagedListResponse[CustomAnalysis]
+CustomAnalysisListResponse = ListResponse[CustomAnalysis]
+SuggestionDecisionResponse = DataResponse[SuggestionDecision]
+SavedQueryRowsResponse = DataResponse[SavedQueryRows]
 SqlValidationResponse = DataResponse[SqlValidationResult]
 PqlAnalysisResponse = DataResponse[PqlAnalysis]
 PqlAnalysisPageResponse = PagedListResponse[PqlAnalysis]
@@ -339,6 +357,12 @@ SqlAttributeResponse = DataResponse[SqlAttribute]
 SqlAttributeListResponse = ListResponse[SqlAttribute]
 SqlAttributePageResponse = PagedListResponse[SqlAttribute]
 SqlExpressionValidationResponse = DataResponse[SqlExpressionValidationResult]
+
+# Entity resolution
+EntityColumnResponse = DataResponse[EntityColumn]
+EntityColumnListResponse = ListResponse[EntityColumn]
+EntityResponse = DataResponse[ResolvedEntity]
+EntityPageResponse = PagedListResponse[ResolvedEntity]
 
 # Exploration
 ExplorationEdgeListResponse = ListResponse[ExplorationEdge]

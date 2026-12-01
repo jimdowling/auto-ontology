@@ -2,18 +2,27 @@
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Reads and writes over ``conversation_node`` and ``conversation_edge``."""
+"""Reads and writes over ``conversation_node`` and ``conversation_edge``.
+
+A memory is scoped by its catalog database's name, which joined
+``catalog_database`` in RonDB; the catalog moved to the graph store and this
+tier did not, so every read and write by name refuses in this fork
+(:func:`auto_ontology.conversations.refuse`).
+"""
 
 from __future__ import annotations
 
+import json
 import logging
 from collections.abc import Sequence
 from typing import Any
 
-from sqlalchemy import and_, delete, insert, or_, select
+from sqlalchemy import and_, delete, func, insert, or_, select
 
+from auto_ontology import conversations
 from auto_ontology.dal import schema as s
 from auto_ontology.dal.session import store, write_transaction
+from auto_ontology.dal.types import new_id
 
 logger = logging.getLogger(__name__)
 
@@ -43,12 +52,9 @@ _COLUMNS = (
 
 
 def _database_id(database_name: str) -> str | None:
-    rows = store().query_read(
-        select(s.catalog_database.c.id).where(
-            s.catalog_database.c.name == database_name
-        )
-    )
-    return str(rows[0]["id"]) if rows else None
+    """The id of the catalog database named *database_name*, which the graph
+    store holds. Refuses."""
+    conversations.refuse()
 
 
 def fetch_nodes(
@@ -66,18 +72,11 @@ def fetch_nodes(
 
     *kinds* keeps only nodes carrying at least one of them. This is the route an
     aggregate question needs -- "how many bugs did I fix" is a count over
-    ``event``, not a similarity search -- and the GIN index on ``kinds`` is what
-    makes it an index scan rather than a table sweep.
+    ``event``, not a similarity search. ``kinds`` is a JSON list on this store
+    and has no index over its members, so this reads the memory's nodes.
     """
-    query = (
-        select(*_COLUMNS)
-        .select_from(
-            s.conversation_node.join(
-                s.catalog_database,
-                s.catalog_database.c.id == s.conversation_node.c.database_id,
-            )
-        )
-        .where(s.catalog_database.c.name == database_name)
+    query = select(*_COLUMNS).where(
+        s.conversation_node.c.database_id == _database_id(database_name)
     )
     if conversation_id is not None:
         query = query.where(s.conversation_node.c.conversation_id == conversation_id)
@@ -86,7 +85,10 @@ def fetch_nodes(
             return []
         query = query.where(s.conversation_node.c.id.in_(list(ids)))
     if kinds:
-        query = query.where(s.conversation_node.c.kinds.overlap(list(kinds)))
+        query = query.where(
+            func.json_overlaps(s.conversation_node.c.kinds, json.dumps(list(kinds)))
+            == 1
+        )
     return store().query_read(query.order_by(s.conversation_node.c.name))
 
 
@@ -106,19 +108,13 @@ def session_index_by_turn(database_name: str) -> dict[tuple[str, int], int]:
     The whole memory in one query, because the caller renders a subgraph that
     may span transcripts and the table is small: one row per turn.
     """
+    database_id = _database_id(database_name)
     rows = store().query_read(
         select(
             s.conversation.c.conversation_id,
             s.conversation.c.turn_index,
             s.conversation.c.session_index,
-        )
-        .select_from(
-            s.conversation.join(
-                s.catalog_database,
-                s.catalog_database.c.id == s.conversation.c.database_id,
-            )
-        )
-        .where(s.catalog_database.c.name == database_name)
+        ).where(s.conversation.c.database_id == database_id)
     )
     return {
         (str(row["conversation_id"]), int(row["turn_index"])): int(row["session_index"])
@@ -375,8 +371,10 @@ def replace_graph(
     it twice. The whole transcript's graph is one unit.
 
     One transaction, so a failed re-extraction leaves the previous run intact
-    rather than a transcript with nodes and no edges.
+    rather than a transcript with nodes and no edges. Refuses in this fork
+    (:func:`_database_id`).
     """
+    conversations.refuse()
     with write_transaction():
         handle = store()
         database_id = _database_id(database_name)
@@ -385,21 +383,30 @@ def replace_graph(
                 f"no database named {database_name!r}: ingest the conversation first"
             )
 
+        # The edges first: nothing cascades from a node on this store, see
+        # `conversation_edge` in the schema.
+        previous = and_(
+            s.conversation_node.c.database_id == database_id,
+            s.conversation_node.c.conversation_id == conversation_id,
+        )
+        previous_ids = select(s.conversation_node.c.id).where(previous)
         handle.query_write(
-            delete(s.conversation_node).where(
-                and_(
-                    s.conversation_node.c.database_id == database_id,
-                    s.conversation_node.c.conversation_id == conversation_id,
+            delete(s.conversation_edge).where(
+                or_(
+                    s.conversation_edge.c.source_id.in_(previous_ids),
+                    s.conversation_edge.c.target_id.in_(previous_ids),
                 )
             )
         )
+        handle.query_write(delete(s.conversation_node).where(previous))
 
         _require_distinct_names(nodes)
         by_name: dict[str, str] = {}
         for node in nodes:
-            rows = handle.query_write(
-                insert(s.conversation_node)
-                .values(
+            node_id = new_id()
+            handle.query_write(
+                insert(s.conversation_node).values(
+                    id=node_id,
                     database_id=database_id,
                     conversation_id=conversation_id,
                     name=node["name"],
@@ -414,9 +421,8 @@ def replace_graph(
                     time_anchor=node.get("time_anchor"),
                     occurred_on=node.get("occurred_on"),
                 )
-                .returning(s.conversation_node.c.id)
             )
-            by_name[node["normalized_name"]] = str(rows[0]["id"])
+            by_name[node["normalized_name"]] = node_id
 
         unresolved: list[str] = []
         # Merged on the primary key before the insert. Two names can resolve
@@ -486,8 +492,8 @@ def write_edges(edges: Sequence[Any]) -> int:
     """Insert semantic edges. Returns how many landed.
 
     Runs after :func:`replace_graph`, which has already cleared the transcript's
-    previous nodes -- and this table cascades from them, so the old edges are
-    gone with their endpoints and there is nothing to delete here.
+    previous nodes and their edges with them, so there is nothing to delete
+    here.
 
     Duplicates are dropped rather than rejected. The primary key is
     ``(source_id, target_id, type, role)`` and two derivations landing on the

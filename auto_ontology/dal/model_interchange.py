@@ -2,53 +2,49 @@
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Auto Ontology model YAML export and import.
+"""Auto Ontology model YAML export and import on the relate store.
 
-CRUD over the catalog and semantic entities, driven by a YAML document.
+CRUD over the catalog and semantic nodes, driven by a YAML document.
 
-``imported_id`` is the mechanism the whole import turns on: entities are matched
-by the YAML ``id`` against ``imported_id`` *or* the live ``id``, so re-importing
-a document is a no-op and importing onto an existing catalog adopts it rather
-than duplicating it.
+``imported_id`` is the mechanism the whole import turns on: nodes are matched
+by the YAML ``id`` against ``imported_id`` *or* the live ``id``, two indexed
+lookups, so re-importing a document is a no-op and importing onto an existing
+catalog adopts it rather than duplicating it.
 
-The whole import is **one transaction**, so a failure part-way leaves nothing
-behind rather than a catalog with half its semantics on top.
+Everything an import writes is stamped as an import's
+(:attr:`~auto_ontology.store.provenance.Source.IMPORT`), keeping the
+``src_ref`` of an import block the caller opened (the job's file). New nodes
+are written with their model's defaults (:meth:`NodeModel.created
+<auto_ontology.store.graph_schema.NodeModel.created>`), and a relationship
+that is already there keeps its stamp.
+
+Outside a transaction block each statement commits by itself, as the SQL
+import committed in batches, and :func:`apply_import_model` states what a
+failure part-way leaves. In a writing request, or inside
+:func:`~auto_ontology.store.context.graph_transaction`, the import is one
+transaction and a failure leaves nothing; relate caps a commit's WAL record at
+256 MiB.
 """
 
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
 from collections.abc import Callable, Iterable
 from typing import Any
 
-from sqlalchemy import func, literal, select, update
-from sqlalchemy.dialects.postgresql import insert
-
-from auto_ontology.catalog.constants import Props
+from auto_ontology.catalog.constants import Edges, Props
 from auto_ontology.catalog.model import CatalogNode
+from auto_ontology.catalog.sql_parse import parse_query_single
+from auto_ontology.dal.types import new_id
 from auto_ontology.catalog.store.queries import add_query
-from auto_ontology.dal import schema as s
-from auto_ontology.dal.custom_analyses import (
-    detach_existing_sql_edges as detach_ca_sql_edges,
-)
-from auto_ontology.dal.session import store, write_transaction
-from auto_ontology.dal.sql_attributes import detach_existing_sql_edges, link_to_term
+from auto_ontology.dal.sql_attributes import link_to_term
 from auto_ontology.semantic.constants import (
     SEMANTIC_SOURCE,
     SQL_ATTR_SOURCE_BRIDGE,
     SQL_ATTR_SOURCE_MANUAL,
     SQL_ATTR_SOURCE_SQL,
     SQL_ATTR_SOURCE_TABLE,
-)
-from auto_ontology.server.model_interchange.embed import (
-    ColumnCatalogMeta,
-    ImportEmbedBuffer,
-    build_column_attribute_semantic_rows,
-    build_column_data_row,
-    build_custom_analysis_semantic_row,
-    build_sql_attribute_semantic_row,
-    build_table_data_row,
-    build_term_semantic_rows,
 )
 from auto_ontology.server.model_interchange.schemas import (
     AutoOntologyModelDocument,
@@ -67,16 +63,45 @@ from auto_ontology.server.model_interchange.schemas import (
     ModelTable,
     ModelTerm,
 )
-from auto_ontology.catalog.sql_parse import parse_query_single
 from auto_ontology.server.sql_utils import (
     SqlParseError,
     get_dialects,
     get_schemas,
     validate_sql,
 )
+from auto_ontology.store import cypher, graph_schema, provenance
+from auto_ontology.store.context import graph_transaction
+from auto_ontology.store.cypher import MissingNodeError
+from auto_ontology.store.graph_schema import (
+    COLUMN,
+    COLUMN_ATTRIBUTE,
+    CUSTOM_ANALYSIS,
+    DATABASE,
+    SCHEMA,
+    SQL_ATTRIBUTE,
+    TABLE,
+    TERM,
+)
+from auto_ontology.store.provenance import Source
 from auto_ontology.utils.sample_values import dump_sample_values, parse_sample_values
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class ColumnCatalogMeta:
+    """Catalog context of a YAML column id, for the attributes built on it."""
+
+    name: str
+    description: str
+    data_type: str
+    sample_values: list[Any]
+    is_unique: bool
+    table_yaml_id: str
+    table_name: str
+    schema_name: str
+    database_name: str
+
 
 _SOURCE_TO_YAML_KEY: dict[str, str] = {
     SQL_ATTR_SOURCE_MANUAL: "manual",
@@ -88,6 +113,8 @@ _SOURCE_TO_YAML_KEY: dict[str, str] = {
 _YAML_KEY_TO_SOURCE: dict[str, str] = {v: k for k, v in _SOURCE_TO_YAML_KEY.items()}
 
 _YAML_SOURCE_KEYS = ("manual", "table", "sql", "bridge_table")
+
+Row = dict[str, Any]
 
 
 class ModelInterchangeError(Exception):
@@ -114,35 +141,32 @@ class ModelImportValidationError(ModelInterchangeError):
 def _nullable_or_default(raw: Any) -> bool:
     """The stored boolean, defaulting an undetermined column to nullable.
 
-    The catalog stores ``is_nullable`` as a real boolean but leaves it NULL
-    when the connector could not determine it; the export schema types it as a
-    plain ``bool``. Absent has always meant nullable — the permissive reading
-    for a constraint we cannot prove — so that is what NULL becomes here.
-
-    This is the *only* place the two vocabularies meet. It used to be a pair of
-    string parsers on both sides of the store, because the column held
-    ``'YES'``/``'NO'`` and ``bool('NO')`` is ``True``.
+    The catalog stores ``is_nullable`` as a boolean but leaves it out when
+    the connector could not determine it; the export schema types it as a
+    plain ``bool``. Absent has always meant nullable, the permissive reading
+    for a constraint we cannot prove.
     """
     return True if raw is None else bool(raw)
 
 
-def _database_scope(database_ids: list[str]):
-    """An empty id list means **every** database, not none.
-
-    Reading it the other way would silently export an empty document.
-    """
+def _databases(database_ids: list[str]) -> str:
+    """The ``MATCH`` that binds ``d`` to the scoped databases: an empty id
+    list means **every** database, not none, which read the other way would
+    silently export an empty document."""
     if not database_ids:
-        return literal(True)
-    return s.catalog_database.c.id.in_(list(database_ids))
+        return "MATCH (d:Database)\n"
+    return "UNWIND $database_ids AS database_id\nMATCH (d:Database) WHERE d.id = database_id\n"
 
 
-def _catalog_join():
-    return (
-        s.catalog_database.join(
-            s.catalog_schema, s.catalog_schema.c.database_id == s.catalog_database.c.id
-        )
-        .join(s.catalog_table, s.catalog_table.c.schema_id == s.catalog_schema.c.id)
-        .join(s.catalog_column, s.catalog_column.c.table_id == s.catalog_table.c.id)
+#: The scoped databases' tables, bound as ``t``, with ``d`` and ``s``.
+_TABLES = "MATCH (d)-[:CONTAINS]->(s:Schema)\nMATCH (s)-[:CONTAINS]->(t:Table)\n"
+
+
+def _scoped(database_ids: list[str], statement: str, **parameters: Any) -> list[Row]:
+    return cypher.read(
+        _databases(database_ids) + statement,
+        database_ids=list(dict.fromkeys(database_ids)),
+        **parameters,
     )
 
 
@@ -150,182 +174,121 @@ def validate_database_ids(database_ids: list[str]) -> None:
     """Raise :class:`UnknownDatabaseIdsError` when any id is missing."""
     if not database_ids:
         return
-    known = {row["id"] for row in store().query_read(select(s.catalog_database.c.id))}
+    known = {
+        row["id"]
+        for row in cypher.read_rows(
+            "UNWIND $rows AS id MATCH (d:Database) WHERE d.id = id RETURN d.id AS id",
+            list(dict.fromkeys(database_ids)),
+        )
+    }
     unknown = [db_id for db_id in database_ids if db_id not in known]
     if unknown:
         raise UnknownDatabaseIdsError(unknown)
 
 
-def _export_catalog(database_ids: list[str]) -> list[dict[str, Any]]:
-    return [
-        dict(r)
-        for r in store().query_read(
-            select(
-                s.catalog_database.c.id.label("db_id"),
-                s.catalog_database.c.name.label("db_name"),
-                s.catalog_schema.c.id.label("schema_id"),
-                s.catalog_schema.c.name.label("schema_name"),
-                s.catalog_table.c.id.label("table_id"),
-                s.catalog_table.c.name.label("table_name"),
-                s.catalog_table.c.description.label("table_description"),
-                s.catalog_table.c.pk,
-                s.catalog_table.c.table_type,
-                s.catalog_column.c.id.label("column_id"),
-                # The same column twice: `column_id` is what the document is
-                # keyed by, `column_live_id` is what the SQL parser resolves to.
-                # They coincide today and `_column_live_id_map` translates
-                # between them, so an export that ever keys the document by
-                # something else (an `imported_id`, say) keeps working.
-                s.catalog_column.c.id.label("column_live_id"),
-                s.catalog_column.c.name.label("column_name"),
-                s.catalog_column.c.description.label("column_description"),
-                s.catalog_column.c.data_type.label("column_type"),
-                s.catalog_column.c.sample_values,
-                s.catalog_column.c.is_unique,
-                s.catalog_column.c.is_nullable,
-                s.catalog_column.c.ordinal_position,
-            )
-            .select_from(_catalog_join())
-            .where(_database_scope(database_ids))
-            .order_by(
-                s.catalog_database.c.name,
-                s.catalog_schema.c.name,
-                s.catalog_table.c.name,
-                s.catalog_column.c.ordinal_position,
-            )
-        )
-    ]
+def _export_catalog(database_ids: list[str]) -> list[Row]:
+    """Every column of the scoped databases with its table, schema and
+    database, ordered by database, schema and table name and then position,
+    a missing position first as MySQL sorted it. A table without columns does
+    not appear."""
+    return _scoped(
+        database_ids,
+        _TABLES + "MATCH (t)-[:CONTAINS]->(c:Column)\n"
+        "RETURN d.id AS db_id, d.name AS db_name, s.id AS schema_id,\n"
+        "  s.name AS schema_name, t.id AS table_id, t.name AS table_name,\n"
+        "  t.description AS table_description, t.pk AS pk,\n"
+        "  t.table_type AS table_type, c.id AS column_id,\n"
+        # The same column twice: `column_id` is what the document is keyed
+        # by, `column_live_id` what the SQL parser resolves to.
+        "  c.id AS column_live_id, c.name AS column_name,\n"
+        "  c.description AS column_description, c.data_type AS column_type,\n"
+        "  c.sample_values AS sample_values, c.is_unique AS is_unique,\n"
+        "  c.is_nullable AS is_nullable, c.ordinal_position AS ordinal_position\n"
+        "ORDER BY d.name, s.name, t.name, "
+        f"{cypher.nulls_first('c.ordinal_position')}, c.id",
+    )
 
 
-def _export_foreign_keys(database_ids: list[str]) -> list[dict[str, Any]]:
-    target = s.catalog_column.alias("fk_target")
-    return [
-        dict(r)
-        for r in store().query_read(
-            select(
-                s.catalog_column.c.id.label("source_column_id"),
-                target.c.id.label("target_column_id"),
-            )
-            .select_from(
-                _catalog_join()
-                .join(
-                    s.column__foreign_key,
-                    s.column__foreign_key.c.source_column_id == s.catalog_column.c.id,
-                )
-                .join(target, target.c.id == s.column__foreign_key.c.target_column_id)
-            )
-            .where(_database_scope(database_ids))
-            .distinct()
-        )
-    ]
+def _export_foreign_keys(database_ids: list[str]) -> list[Row]:
+    return _scoped(
+        database_ids,
+        _TABLES + "MATCH (t)-[:CONTAINS]->(c:Column)\n"
+        "MATCH (c)-[:FOREIGN_KEY]->(target:Column)\n"
+        "RETURN DISTINCT c.id AS source_column_id, target.id AS target_column_id",
+    )
 
 
-def _export_joins(database_ids: list[str]) -> list[dict[str, Any]]:
-    """Joins whose **both** ends are in scope.
+def _table_ids_of(database_ids: list[str]) -> set[str]:
+    return {row["id"] for row in _scoped(database_ids, _TABLES + "RETURN t.id AS id")}
 
-    The target table has to belong to a scoped database too, or the export
-    carries a join pointing at a table the document does not contain — which
-    the importer then cannot resolve.
-    """
-    target_table = s.catalog_table.alias("join_target")
-    target_schema = s.catalog_schema.alias("join_target_schema")
-    target_database = s.catalog_database.alias("join_target_database")
 
-    statement = (
-        select(
-            s.table__join.c.source_table_id,
-            s.table__join.c.target_table_id,
-            s.table__join.c.join_columns,
-        )
-        .select_from(
-            s.catalog_database.join(
-                s.catalog_schema,
-                s.catalog_schema.c.database_id == s.catalog_database.c.id,
-            )
-            .join(s.catalog_table, s.catalog_table.c.schema_id == s.catalog_schema.c.id)
-            .join(
-                s.table__join, s.table__join.c.source_table_id == s.catalog_table.c.id
-            )
-            .join(target_table, target_table.c.id == s.table__join.c.target_table_id)
-            .join(target_schema, target_schema.c.id == target_table.c.schema_id)
-            .join(target_database, target_database.c.id == target_schema.c.database_id)
-        )
-        .where(_database_scope(database_ids))
-        .distinct()
+def _export_joins(database_ids: list[str]) -> list[Row]:
+    """Joins whose **both** ends are in scope: the target table has to belong
+    to a scoped database too, or the export carries a join the importer
+    cannot resolve."""
+    rows = _scoped(
+        database_ids,
+        _TABLES + "MATCH (t)-[j:JOIN]->(target:Table)\n"
+        "RETURN DISTINCT t.id AS source_table_id, target.id AS target_table_id,\n"
+        "  j.join_columns AS join_columns",
     )
     if database_ids:
-        statement = statement.where(target_database.c.id.in_(list(database_ids)))
-    return [dict(r) for r in store().query_read(statement)]
+        scoped = _table_ids_of(database_ids)
+        rows = [row for row in rows if row["target_table_id"] in scoped]
+    return [
+        {
+            **row,
+            "join_columns": graph_schema.decode_join_columns(row["join_columns"]),
+        }
+        for row in rows
+    ]
 
 
-def _export_terms(database_ids: list[str]) -> list[dict[str, Any]]:
-    """Terms represented by an in-scope table, with **all** their represents.
+def _export_terms(database_ids: list[str]) -> list[Row]:
+    """Semantic Terms represented by an in-scope table, by name, with **all**
+    their represents.
 
     A term reached through one scoped table exports every table representing
-    it, scoped or not, which keeps a partial export honest about a term it only
-    partly owns.
+    it, scoped or not, which keeps a partial export honest about a term it
+    only partly owns.
     """
-    in_scope = (
-        select(s.table__term.c.term_id)
-        .select_from(
-            s.table__term.join(
-                s.catalog_table, s.catalog_table.c.id == s.table__term.c.table_id
-            )
-            .join(
-                s.catalog_schema, s.catalog_schema.c.id == s.catalog_table.c.schema_id
-            )
-            .join(
-                s.catalog_database,
-                s.catalog_database.c.id == s.catalog_schema.c.database_id,
-            )
-        )
-        .where(_database_scope(database_ids))
-        .distinct()
-    )
-    terms = store().query_read(
-        select(
-            s.term.c.id,
-            s.term.c.name,
-            s.term.c.description,
-            s.term.c.generation_status,
-            s.term.c.generation_note,
-        )
-        .where(s.term.c.id.in_(in_scope), s.term.c.source == SEMANTIC_SOURCE)
-        .order_by(s.term.c.name)
+    terms = _scoped(
+        database_ids,
+        _TABLES + "MATCH (t)-[:REPRESENTS]->(m:Term)\n"
+        "WHERE m.source = $semantic\n"
+        "WITH DISTINCT m\n"
+        "RETURN m.id AS id, m.name AS name, m.description AS description,\n"
+        "  m.generation_status AS generation_status,\n"
+        "  m.generation_note AS generation_note\n"
+        "ORDER BY m.name, m.id",
+        semantic=SEMANTIC_SOURCE,
     )
     term_ids = [row["id"] for row in terms]
     if not term_ids:
         return []
 
     represents: dict[str, list[str]] = {}
-    for row in store().query_read(
-        select(s.table__term.c.term_id, s.table__term.c.table_id)
-        .where(s.table__term.c.term_id.in_(term_ids))
-        .order_by(s.table__term.c.table_id)
+    for row in cypher.read_rows(
+        "UNWIND $rows AS id\n"
+        "MATCH (m:Term) WHERE m.id = id\n"
+        "MATCH (t:Table)-[:REPRESENTS]->(m)\n"
+        "RETURN m.id AS term_id, t.id AS table_id",
+        term_ids,
     ):
         represents.setdefault(row["term_id"], []).append(row["table_id"])
 
-    attributes: dict[str, list[dict[str, Any]]] = {}
-    for row in store().query_read(
-        select(
-            s.column_attribute__term.c.term_id,
-            s.column_attribute.c.id,
-            s.column_attribute.c.name,
-            s.column_attribute.c.description,
-            s.column__has_attribute.c.column_id,
-        )
-        .select_from(
-            s.column_attribute__term.join(
-                s.column_attribute,
-                s.column_attribute.c.id == s.column_attribute__term.c.attribute_id,
-            ).join(
-                s.column__has_attribute,
-                s.column__has_attribute.c.attribute_id == s.column_attribute.c.id,
-            )
-        )
-        .where(s.column_attribute__term.c.term_id.in_(term_ids))
-        .distinct()
-        .order_by(s.column_attribute.c.id)
+    attributes: dict[str, list[Row]] = {}
+    for row in sorted(
+        cypher.read_rows(
+            "UNWIND $rows AS id\n"
+            "MATCH (m:Term) WHERE m.id = id\n"
+            "MATCH (a:ColumnAttribute)-[:PROPERTY_OF]->(m)\n"
+            "MATCH (c:Column)-[:HAS_ATTRIBUTE]->(a)\n"
+            "RETURN DISTINCT m.id AS term_id, a.id AS id, a.name AS name,\n"
+            "  a.description AS description, c.id AS column_id",
+            term_ids,
+        ),
+        key=lambda row: (row["id"], row["column_id"]),
     ):
         attributes.setdefault(row["term_id"], []).append(
             {
@@ -343,104 +306,63 @@ def _export_terms(database_ids: list[str]) -> list[dict[str, Any]]:
             "description": row["description"] or "",
             "generation_status": row["generation_status"],
             "generation_note": row["generation_note"],
-            "represents": represents.get(row["id"], []),
+            "represents": sorted(represents.get(row["id"], [])),
             "columns_attributes": attributes.get(row["id"], []),
         }
         for row in terms
     ]
 
 
-def _export_semantic_fks(database_ids: list[str]) -> list[dict[str, Any]]:
-    return [
-        dict(r)
-        for r in store().query_read(
-            select(
-                s.column__semantic_fk.c.column_id,
-                s.column__semantic_fk.c.attribute_id.label("column_attribute_id"),
-                s.column__semantic_fk.c.use_in_join_paths,
-            )
-            .select_from(
-                _catalog_join().join(
-                    s.column__semantic_fk,
-                    s.column__semantic_fk.c.column_id == s.catalog_column.c.id,
-                )
-            )
-            .where(_database_scope(database_ids))
-            .distinct()
-        )
-    ]
-
-
-def _export_sql_owners(database_ids: list[str], link_table, owner_table, owner_column):
-    """The statement and database behind each SqlAttribute/CustomAnalysis."""
-    return (
-        select(
-            owner_table.c.id,
-            owner_table.c.name,
-            owner_table.c.description,
-            s.sql_query.c.sql_full_query.label("sql"),
-            s.catalog_database.c.name.label("database_name"),
-        )
-        .select_from(
-            s.catalog_database.join(
-                s.catalog_schema,
-                s.catalog_schema.c.database_id == s.catalog_database.c.id,
-            )
-            .join(s.catalog_table, s.catalog_table.c.schema_id == s.catalog_schema.c.id)
-            .join(
-                s.sql_query__table,
-                s.sql_query__table.c.table_id == s.catalog_table.c.id,
-            )
-            .join(s.sql_query, s.sql_query.c.id == s.sql_query__table.c.sql_query_id)
-            .join(link_table, link_table.c.sql_query_id == s.sql_query.c.id)
-            .join(owner_table, owner_table.c.id == owner_column)
-        )
-        .where(_database_scope(database_ids))
-        .distinct()
-    )
-
-
-def _export_sql_attributes(database_ids: list[str]) -> list[dict[str, Any]]:
-    statement = _export_sql_owners(
+def _export_semantic_fks(database_ids: list[str]) -> list[Row]:
+    return _scoped(
         database_ids,
-        s.sql_attribute__sql,
-        s.sql_attribute,
-        s.sql_attribute__sql.c.attribute_id,
+        _TABLES + "MATCH (t)-[:CONTAINS]->(c:Column)\n"
+        "MATCH (c)-[r:SEMANTIC_FK]->(a:ColumnAttribute)\n"
+        "RETURN DISTINCT c.id AS column_id, a.id AS column_attribute_id,\n"
+        "  coalesce(r.use_in_join_paths, true) AS use_in_join_paths",
     )
-    statement = (
-        statement.add_columns(
-            s.sql_attribute.c.expression,
-            s.sql_attribute.c.source,
-            s.term.c.id.label("term_id"),
-        )
-        .join(
-            s.sql_attribute__term,
-            s.sql_attribute__term.c.attribute_id == s.sql_attribute.c.id,
-        )
-        .join(s.term, s.term.c.id == s.sql_attribute__term.c.term_id)
-        .order_by(s.sql_attribute.c.name)
+
+
+def _export_sql_owners(
+    database_ids: list[str], label: str, returned: str, term: str = ""
+) -> list[Row]:
+    """The statement and database behind each SqlAttribute or CustomAnalysis
+    whose statement reads a scoped table: a row per owner, statement and
+    database, by owner name. *term* binds what *returned* reads besides."""
+    return _scoped(
+        database_ids,
+        _TABLES
+        + "MATCH (q:Sql)-[:SQL]->(t)\n"
+        + f"MATCH (o:{label})-[:HAS_SQL]->(q)\n"
+        + term
+        + "RETURN DISTINCT o.id AS id, o.name AS name,\n"
+        + "  o.description AS description, q.sql_full_query AS sql,\n"
+        + f"  d.name AS database_name{returned}\n"
+        + "ORDER BY name, database_name, sql, id",
     )
+
+
+def _export_sql_attributes(database_ids: list[str]) -> list[Row]:
     return [
         {
-            **dict(row),
+            **row,
             "description": row["description"] or "",
             "expression": row["expression"] or "",
             "source": row["source"] or SQL_ATTR_SOURCE_MANUAL,
         }
-        for row in store().query_read(statement)
+        for row in _export_sql_owners(
+            database_ids,
+            SQL_ATTRIBUTE,
+            ", o.expression AS expression, o.source AS source, m.id AS term_id",
+            "MATCH (o)-[:PROPERTY_OF]->(m:Term)\n",
+        )
     ]
 
 
-def _export_custom_analyses(database_ids: list[str]) -> list[dict[str, Any]]:
-    statement = _export_sql_owners(
-        database_ids,
-        s.custom_analysis__sql,
-        s.custom_analysis,
-        s.custom_analysis__sql.c.analysis_id,
-    ).order_by(s.custom_analysis.c.name)
+def _export_custom_analyses(database_ids: list[str]) -> list[Row]:
     return [
-        {**dict(row), "description": row["description"] or ""}
-        for row in store().query_read(statement)
+        {**row, "description": row["description"] or ""}
+        for row in _export_sql_owners(database_ids, CUSTOM_ANALYSIS, "")
     ]
 
 
@@ -474,14 +396,10 @@ def _catalog_ids(databases: list[ModelDatabase]) -> tuple[set[str], set[str]]:
 def _scoped_ids(values: Iterable[Any], known: set[str]) -> list[str]:
     """Keep the ids present in the exported catalog, in their original order.
 
-    A scoped export must be importable on its own. Emitting a reference to a
-    table the document does not carry -- a Term also represented in another
-    database, say -- makes the document unimportable anywhere, because the
-    importer has nothing to resolve it against.
-
-    The importer is *also* tolerant of unresolvable references (see
-    ``_remap_optional``), so this is belt and braces: the document stays
-    self-contained, and a document produced elsewhere still imports.
+    A scoped export must be importable on its own: a reference to a table the
+    document does not carry (a Term also represented in another database)
+    would make it unimportable anywhere. The importer is tolerant of
+    unresolvable references too (``_remap_optional``).
     """
     return [str(value) for value in values if str(value) in known]
 
@@ -585,14 +503,11 @@ def assemble_export_document(
     )
 
 
-def _column_live_id_map(catalog_rows: list[dict[str, Any]]) -> dict[str, str]:
+def _column_live_id_map(catalog_rows: list[Row]) -> dict[str, str]:
     """Map live column ids to the id used in the exported catalog.
 
-    An exported catalog id is not required to be the column's live ``id`` --
-    a previously-imported model can keep the id it was imported under. The
-    SQL parser behind ``sql_column_resolver``
-    (:func:`auto_ontology.server.sql_utils.get_schemas`) only ever resolves columns by
-    the live ``id``, so the two id spaces can diverge. See
+    The SQL parser behind ``sql_column_resolver`` resolves columns by their
+    live ``id`` only, which an exported catalog id need not be. See
     :func:`_scoped_column_ids`.
     """
     return {
@@ -607,13 +522,7 @@ def _scoped_column_ids(
     live_to_catalog_column_id: dict[str, str],
     known: set[str],
 ) -> list[str]:
-    """Translate SQL-resolver column ids into catalog ids, then scope them.
-
-    Without the translation, every column belonging to a previously
-    imported table would fail the membership check below (its live id is
-    never a key of *known*), and ``sql_column_is`` would silently come back
-    empty for the vast majority of SQL attributes/custom analyses.
-    """
+    """Translate SQL-resolver column ids into catalog ids, then scope them."""
     translated = (
         live_to_catalog_column_id.get(str(value), str(value)) for value in values
     )
@@ -621,7 +530,7 @@ def _scoped_column_ids(
 
 
 def _assemble_databases(
-    catalog_rows: list[dict[str, Any]],
+    catalog_rows: list[Row],
     dialect_by_db_name: dict[str, str],
 ) -> list[ModelDatabase]:
     db_map: dict[str, dict[str, Any]] = {}
@@ -697,7 +606,7 @@ def _assemble_databases(
 
 
 def _assemble_sql_attributes(
-    rows: list[dict[str, Any]],
+    rows: list[Row],
     sql_column_resolver: Any,
     *,
     term_ids: set[str],
@@ -706,8 +615,9 @@ def _assemble_sql_attributes(
 ) -> ModelSqlAttributesBySource:
     grouped: dict[str, list[ModelSqlAttribute]] = {key: [] for key in _YAML_SOURCE_KEYS}
     for row in rows:
-        # An attribute whose Term did not make the document references an id the
-        # importer cannot resolve, so it is dropped rather than emitted dangling.
+        # An attribute whose Term did not make the document references an id
+        # the importer cannot resolve, so it is dropped rather than emitted
+        # dangling.
         if term_ids is not None and str(row.get("term_id") or "") not in term_ids:
             continue
         yaml_key = _SOURCE_TO_YAML_KEY.get(row.get("source") or "", "manual")
@@ -746,9 +656,8 @@ def resolve_sql_column_ids(sql: str, database_name: str | None) -> list[str]:
     """Parse SQL against the scoped catalog and return referenced column ids.
 
     ``sql_column_is`` is a best-effort enrichment: a broken connector or a
-    transient catalog-lookup failure for *database_name* must not raise out
-    of here, or callers assembling an export/import document would fail
-    entirely over what is, at worst, a missing cross-reference.
+    failed catalog lookup for *database_name* returns ``[]`` instead of
+    failing the export or import document around it.
     """
     if not sql.strip():
         return []
@@ -767,14 +676,9 @@ def resolve_sql_column_ids(sql: str, database_name: str | None) -> list[str]:
 
 
 def make_cached_sql_column_resolver() -> Callable[[str, str | None], list[str]]:
-    """Build a ``sql_column_resolver`` that reuses ``(dialects, schemas)`` per database.
-
-    A single export calls this once per sql_attribute/custom_analysis, and
-    those usually share a handful of database names. Unlike
-    :func:`resolve_sql_column_ids`, which rebuilds the whole catalog snapshot
-    on every call (see :func:`_cached_dialects_and_schemas`), the resolver
-    returned here caches that snapshot for the lifetime of one export.
-    """
+    """Build a ``sql_column_resolver`` that reuses ``(dialects, schemas)`` per
+    database for the lifetime of one export, where
+    :func:`resolve_sql_column_ids` rebuilds the catalog snapshot per call."""
     cache: dict[str | None, tuple[list[str], dict[str, Any]]] = {}
 
     def _resolve(sql: str, database_name: str | None) -> list[str]:
@@ -791,192 +695,251 @@ def make_cached_sql_column_resolver() -> Callable[[str, str | None], list[str]]:
 # ---------------------------------------------------------------------------
 
 
-def _resolve_entities_batch(
-    table,
-    items: list[tuple[str, dict[str, Any]]],
-) -> dict[str, tuple[str, bool]]:
-    """``{yaml_id: (live_id, created)}`` for a whole same-table batch.
+def _find_entities(label: str, yaml_ids: Iterable[str]) -> dict[str, str]:
+    """``{yaml_id: live_id}`` for the ids the store already holds as *label*.
 
-    Matches on ``imported_id`` **or** the live ``id`` — the second is what makes
-    the first import onto an existing catalog adopt it rather than duplicate it.
-    A row found this way has its ``imported_id`` stamped if it had none, so the
-    *next* import matches it the fast way.
-
-    Three statements regardless of batch size — one ``INSERT ... RETURNING``
-    rather than a create per row.
+    Matches on ``imported_id`` **or** the live ``id``; the second is what
+    makes the first import onto an existing catalog adopt it. A node claimed
+    by ``imported_id`` wins over one whose own id is the YAML id, and of two
+    claiming one YAML id, the one with the lower id. A node matched by its own
+    id has its ``imported_id`` set when it had none, so the next import
+    matches it the fast way; it is never overwritten, which would relabel a
+    node another payload owns.
     """
-    if not items:
-        return {}
+    wanted = sorted(set(yaml_ids))
+    by_id = cypher.read_rows(
+        f"UNWIND $rows AS yaml MATCH (n:{label}) WHERE n.id = yaml\n"
+        "RETURN n.id AS id, n.imported_id AS imported_id",
+        wanted,
+    )
+    by_imported = cypher.read_rows(
+        f"UNWIND $rows AS yaml MATCH (n:{label}) WHERE n.imported_id = yaml\n"
+        "RETURN n.id AS id, n.imported_id AS imported_id",
+        wanted,
+    )
+    claimed = set(wanted)
+    found: dict[str, str] = {
+        row["id"]: row["id"] for row in by_id if row["imported_id"] not in claimed
+    }
+    for row in sorted(by_imported, key=lambda row: row["id"], reverse=True):
+        found[row["imported_id"]] = row["id"]
 
-    # Duplicate YAML ids within one batch: keep the first create_props, which is
-    # what repeated sequential calls did -- the first creates, the rest find.
-    deduped: dict[str, dict[str, Any]] = {}
+    adopted = [live_id for yaml_id, live_id in found.items() if live_id == yaml_id]
+    cypher.write_rows(
+        f"UNWIND $rows AS id MATCH (n:{label}) WHERE n.id = id\n"
+        "WITH n WHERE n.imported_id IS NULL\n"
+        + cypher.changing("n", "SET n.imported_id = n.id"),
+        adopted,
+    )
+    return found
+
+
+def _create_entities(label: str, items: list[tuple[str, Row]]) -> dict[str, str]:
+    """Create each ``(yaml_id, props)`` as a *label* node with a fresh id,
+    ``imported_id = yaml_id`` and the model's defaults, contained in the
+    parent its props name; return ``{yaml_id: live_id}``.
+
+    Raises ``relate.IntegrityError`` when a node would take a natural key
+    another node has, as the SQL unique keys refused the row, and
+    :class:`~auto_ontology.store.cypher.MissingNodeError` when a parent is
+    missing.
+    """
+    model = graph_schema.node(label)
+    rows = [
+        {
+            "yaml": yaml_id,
+            "props": model.created({**props, "id": new_id(), "imported_id": yaml_id}),
+        }
+        for yaml_id, props in items
+    ]
+    statement = "UNWIND $rows AS row\n"
+    if model.parent is not None:
+        parent_label, parent_property = model.parent
+        statement += (
+            f"MATCH (p:{parent_label}) WHERE p.id = row.props.{parent_property}\n"
+        )
+    statement += f"CREATE (n:{label}) SET n = row.props SET n += $prov\n"
+    if model.parent is not None:
+        statement += f"CREATE (p)-[c:{graph_schema.CONTAINS}]->(n) SET c += $prov\n"
+    statement += "RETURN row.yaml AS yaml, n.id AS id"
+    created = {row["yaml"]: row["id"] for row in cypher.write_rows(statement, rows)}
+    if len(created) != len(rows):
+        missing = [row["yaml"] for row in rows if row["yaml"] not in created]
+        raise MissingNodeError(f"no parent to hold {label} {missing}")
+    return created
+
+
+def _resolve_entities_batch(
+    label: str,
+    items: list[tuple[str, Row]],
+) -> dict[str, tuple[str, bool]]:
+    """``{yaml_id: (live_id, created)}``: :func:`_find_entities`, then create
+    the rest."""
+    # Duplicate YAML ids: the first's props, as when the first created and
+    # the rest found.
+    deduped: dict[str, Row] = {}
     for imported_id, create_props in items:
         deduped.setdefault(imported_id, create_props)
-    imported_ids = list(deduped)
 
-    existing: dict[str, str] = {}
-    for row in store().query_read(
-        select(table.c.id, table.c.imported_id).where(
-            table.c.imported_id.in_(imported_ids) | table.c.id.in_(imported_ids)
-        )
-    ):
-        # A row can match by either column. Its own id wins only when nothing
-        # already claimed that payload id by imported_id, so a row explicitly
-        # stamped by a previous import is never shadowed by an id collision.
-        if row["imported_id"] in deduped:
-            existing[row["imported_id"]] = row["id"]
-        elif row["id"] in deduped:
-            existing.setdefault(row["id"], row["id"])
-
-    result: dict[str, tuple[str, bool]] = {}
-    to_create: list[tuple[str, dict[str, Any]]] = []
-    for imported_id, create_props in deduped.items():
-        live_id = existing.get(imported_id)
-        if live_id is None:
-            to_create.append((imported_id, dict(create_props or {})))
-            continue
-        result[imported_id] = (live_id, False)
-        # Stamp it so the *next* import matches by imported_id directly. Only
-        # when unset -- overwriting would relabel a row another payload owns.
-        store().query_write(
-            update(table)
-            .where(table.c.id == live_id, table.c.imported_id.is_(None))
-            .values(imported_id=imported_id)
-        )
-
-    if to_create:
-        rows = store().query_write(
-            insert(table)
-            .values(
-                [
-                    {**props, "imported_id": imported_id}
-                    for imported_id, props in to_create
-                ]
-            )
-            .returning(table.c.id, table.c.imported_id)
-        )
-        for row in rows:
-            result[row["imported_id"]] = (row["id"], True)
-
-    return result
+    found = _find_entities(label, deduped)
+    created = _create_entities(
+        label,
+        [
+            (yaml_id, props)
+            for yaml_id, props in deduped.items()
+            if yaml_id not in found
+        ],
+    )
+    return {
+        **{yaml_id: (live_id, False) for yaml_id, live_id in found.items()},
+        **{yaml_id: (live_id, True) for yaml_id, live_id in created.items()},
+    }
 
 
-def _link(table, rows: list[dict[str, Any]]) -> None:
-    """Idempotent link-table insert; ``[]`` is a no-op, not an empty INSERT."""
-    if not rows:
-        return
-    store().query_write(insert(table).values(rows).on_conflict_do_nothing())
+def _link(kind: str, source: str, target: str, rows: list[Row]) -> None:
+    """Create each ``{source, target}`` *kind* relationship that is not there;
+    one that is keeps its properties and its stamp."""
+    cypher.write_rows(
+        "UNWIND $rows AS row\n"
+        f"MATCH (a:{source}) WHERE a.id = row.source\n"
+        f"MATCH (b:{target}) WHERE b.id = row.target\n"
+        f"MERGE (a)-[r:{kind}]->(b) ON CREATE SET r += $prov",
+        rows,
+    )
 
 
-def _payload_identity(table):
-    """``coalesce(imported_id, id)`` — the identity an import payload names.
+def _upsert_link(
+    kind: str, source: str, target: str, name: str, rows: list[Row]
+) -> None:
+    """:func:`_link` that also sets property *name* to each row's ``value``."""
+    cypher.write_rows(
+        "UNWIND $rows AS row\n"
+        f"MATCH (a:{source}) WHERE a.id = row.source\n"
+        f"MATCH (b:{target}) WHERE b.id = row.target\n"
+        f"MERGE (a)-[r:{kind}]->(b) ON CREATE SET r.{name} = row.value, r += $prov\n"
+        + cypher.changing("r", f"SET r.{name} = row.value"),
+        rows,
+    )
 
-    A row created by an earlier import is named by its ``imported_id``; a row
-    that predates any import is named by its own id. Matching on the coalesce
-    covers both, which is what lets ``replace`` recognise an entity it wrote
-    last time and one it merely adopted.
+
+def _validate_references(document: AutoOntologyModelDocument) -> None:
+    """Raise :class:`ModelImportValidationError` for a structural reference to
+    an id the document does not carry.
+
+    Run before anything is written, so a corrupt document changes nothing. A
+    foreign key's endpoints, a join's tables, the column a column attribute
+    sits on and the term a SQL attribute belongs to are structural. The ids
+    :func:`_remap_optional` resolves are not.
     """
-    return func.coalesce(table.c.imported_id, table.c.id)
-
-
-def _remap(id_map: dict[str, str], yaml_id: str, *, kind: str) -> str:
-    live_id = id_map.get(yaml_id)
-    if not live_id:
-        raise ModelImportValidationError(
-            f"Cannot resolve {kind} id {yaml_id!r} — missing from catalog/semantic import",
-        )
-    return live_id
+    table_ids, column_ids = _catalog_ids(document.data_layer.databases)
+    term_ids = {term.id for term in document.semantic_layer.terms}
+    references = [
+        *(
+            (yaml_id, column_ids, kind)
+            for fk in document.data_layer.foreign_keys
+            for yaml_id, kind in (
+                (fk.source_column_id, "foreign-key source column"),
+                (fk.target_column_id, "foreign-key target column"),
+            )
+        ),
+        *(
+            (yaml_id, table_ids, kind)
+            for join in document.data_layer.joins
+            for yaml_id, kind in (
+                (join.source_table_id, "join source table"),
+                (join.target_table_id, "join target table"),
+            )
+        ),
+        *(
+            (attr.column_id, column_ids, "column attribute column")
+            for term in document.semantic_layer.terms
+            for attr in term.columns_attributes
+        ),
+        *(
+            (attr.term_id, term_ids, "sql attribute term")
+            for key in _YAML_SOURCE_KEYS
+            for attr in getattr(document.semantic_layer.sql_attributes, key)
+        ),
+    ]
+    for yaml_id, known, kind in references:
+        if yaml_id not in known:
+            raise ModelImportValidationError(
+                f"Cannot resolve {kind} id {yaml_id!r} — missing from catalog/semantic import",
+            )
 
 
 def _remap_optional(id_map: dict[str, str], yaml_id: str) -> str | None:
     """Resolve an id that a scoped export may legitimately not carry.
 
-    A scoped export is deliberately honest about the parts of a term it does not
-    own: ``_export_terms`` emits *every* table representing a term, in scope or
-    not, and ``_export_semantic_fks`` every pair touching an in-scope column.
-    Those ids point outside the document by design, so requiring them -- as
-    :func:`_remap` does -- made any such document abort the whole import.
-
-    Structural references still use :func:`_remap`. The difference is what a
-    missing id means: for a foreign key's endpoints it is a corrupt document,
-    for these it is the expected shape of a partial export.
+    A scoped export emits *every* table representing a term and every
+    semantic FK touching an in-scope column, so these ids can point outside
+    the document by design. Structural references are checked by
+    :func:`_validate_references` instead.
     """
     return id_map.get(yaml_id)
 
 
-def _database_names_for_terms(term_ids: list[str]) -> dict[str, str]:
-    if not term_ids:
-        return {}
-    names: dict[str, str] = {}
-    for row in store().query_read(
-        select(
-            s.table__term.c.term_id,
-            s.catalog_database.c.name.label("database_name"),
-        )
-        .select_from(
-            s.table__term.join(
-                s.catalog_table, s.catalog_table.c.id == s.table__term.c.table_id
-            )
-            .join(
-                s.catalog_schema, s.catalog_schema.c.id == s.catalog_table.c.schema_id
-            )
-            .join(
-                s.catalog_database,
-                s.catalog_database.c.id == s.catalog_schema.c.database_id,
-            )
-        )
-        .where(s.table__term.c.term_id.in_(term_ids))
-        .order_by(s.catalog_database.c.id)
+def _database_names(label: str, ids: list[str], walk: str) -> dict[str, str]:
+    """``{id: database name}`` of *label* nodes, through *walk* to ``t``, a
+    Table: the lowest-id database's when there are several."""
+    found: dict[str, tuple[str, str]] = {}
+    for row in cypher.read_rows(
+        "UNWIND $rows AS id\n"
+        f"MATCH (n:{label}) WHERE n.id = id\n"
+        f"{walk}"
+        "MATCH (s:Schema)-[:CONTAINS]->(t)\n"
+        "MATCH (d:Database)-[:CONTAINS]->(s)\n"
+        "RETURN n.id AS id, d.id AS database_id, d.name AS database_name",
+        ids,
     ):
-        names.setdefault(row["term_id"], row["database_name"])
-    return names
+        held = found.get(row["id"])
+        if held is None or row["database_id"] < held[0]:
+            found[row["id"]] = (row["database_id"], row["database_name"])
+    return {node_id: name for node_id, (_, name) in found.items()}
+
+
+def _database_names_for_terms(term_ids: list[str]) -> dict[str, str]:
+    return _database_names(TERM, term_ids, "MATCH (t:Table)-[:REPRESENTS]->(n)\n")
 
 
 def _database_names_for_columns(column_ids: list[str]) -> dict[str, str]:
-    if not column_ids:
-        return {}
-    names: dict[str, str] = {}
-    for row in store().query_read(
-        select(
-            s.catalog_column.c.id.label("column_id"),
-            s.catalog_database.c.name.label("database_name"),
-        )
-        .select_from(
-            s.catalog_column.join(
-                s.catalog_table, s.catalog_table.c.id == s.catalog_column.c.table_id
-            )
-            .join(
-                s.catalog_schema, s.catalog_schema.c.id == s.catalog_table.c.schema_id
-            )
-            .join(
-                s.catalog_database,
-                s.catalog_database.c.id == s.catalog_schema.c.database_id,
-            )
-        )
-        .where(s.catalog_column.c.id.in_(column_ids))
-        .order_by(s.catalog_database.c.id)
-    ):
-        names.setdefault(row["column_id"], row["database_name"])
-    return names
+    return _database_names(COLUMN, column_ids, "MATCH (t:Table)-[:CONTAINS]->(n)\n")
+
+
+def _import_source() -> Any:
+    """An :attr:`Source.IMPORT` block, keeping the ``src_ref`` of one the
+    caller opened."""
+    current = provenance.current()
+    src_ref = current[1] if current and current[0] is Source.IMPORT else None
+    return provenance.source(Source.IMPORT, src_ref)
 
 
 def apply_import_model(
     document: AutoOntologyModelDocument,
     *,
     replace: bool,
-    embed_buffer: ImportEmbedBuffer | None = None,
 ) -> dict[str, Any]:
     """Apply a validated model document.
 
-    Entities are matched by ``imported_id`` (the YAML ``id``) or by a live ``id``
+    Nodes are matched by ``imported_id`` (the YAML ``id``) or by a live ``id``
     equal to it, so a second import of the same document creates nothing.
-    Catalog rows are created when missing, so an import works against an empty
-    store.
+    Catalog nodes are created when missing, so an import works against an
+    empty store. With *replace*, the semantic nodes of the imported databases
+    the document does not name are deleted first.
 
-    **The whole import is one transaction**, SQL attributes and analyses
-    included, so a failure part-way leaves nothing behind rather than a catalog
-    with half its semantics on top.
+    Raises :class:`ModelImportValidationError` before writing anything when a
+    structural reference names an id the document does not carry, and when a
+    SQL attribute's or an analysis's statement no longer parses against the
+    catalog; ``relate.IntegrityError`` when a new node would take another's
+    natural key (a Term's name).
+
+    Outside a transaction block each statement commits by itself, and each
+    SQL attribute and custom analysis is one transaction with its statement
+    and links. A failure part-way keeps what was already written;
+    re-importing the same document completes it. Inside one, the import is
+    one transaction. The vectors are the caller's to bring up to date
+    (:func:`auto_ontology.vectors.bound.reconcile`) once the import is
+    accepted.
     """
     id_map: dict[str, str] = {}
     column_meta: dict[str, ColumnCatalogMeta] = {}
@@ -991,28 +954,20 @@ def apply_import_model(
         "custom_analyses": 0,
     }
     skipped: dict[str, int] = {key: 0 for key in created}
-    term_names = {term.id: term.name for term in document.semantic_layer.terms}
     schema_cache: dict[str | None, tuple[list[str], dict[str, Any]]] = {}
 
-    with write_transaction():
-        live_db_ids = _import_catalog(
-            document, id_map, created, skipped, embed_buffer, column_meta
-        )
+    _validate_references(document)
+    with _import_source():
+        live_db_ids = _import_catalog(document, id_map, created, skipped, column_meta)
         if replace:
             _delete_scoped_semantics_not_in_payload(document, live_db_ids)
         _import_foreign_keys(document, id_map)
         _import_joins(document, id_map)
-        _import_terms(document, id_map, created, skipped, embed_buffer)
-        _import_column_attributes(
-            document, id_map, created, skipped, embed_buffer, column_meta
-        )
+        _import_terms(document, id_map, created, skipped)
+        _import_column_attributes(document, id_map, created, skipped, column_meta)
         _import_semantic_fks(document, id_map)
-        _import_sql_attributes(
-            document, id_map, created, skipped, embed_buffer, term_names, schema_cache
-        )
-        _import_custom_analyses(
-            document, id_map, created, skipped, embed_buffer, schema_cache
-        )
+        _import_sql_attributes(document, id_map, created, skipped, schema_cache)
+        _import_custom_analyses(document, id_map, created, skipped, schema_cache)
 
     summary: dict[str, Any] = {
         "database_ids": live_db_ids,
@@ -1030,11 +985,6 @@ def apply_import_model(
         ),
         "custom_analyses": len(document.semantic_layer.custom_analyses),
     }
-    if embed_buffer is not None:
-        summary["pending_embed"] = {
-            "data_rows": len(embed_buffer.data_rows),
-            "semantic_rows": len(embed_buffer.semantic_rows),
-        }
     return summary
 
 
@@ -1043,14 +993,10 @@ def _import_catalog(
     id_map: dict[str, str],
     created: dict[str, int],
     skipped: dict[str, int],
-    embed_buffer: ImportEmbedBuffer | None,
     column_meta: dict[str, ColumnCatalogMeta],
 ) -> list[str]:
-    """Import databases, schemas, tables and columns, a level at a time.
-
-    Containment is a parent foreign key, so each level is created *with* its
-    parent rather than created and then wired up.
-    """
+    """Import databases, schemas, tables and columns, a level at a time, each
+    created in its parent."""
     databases = document.data_layer.databases
 
     db_names = {
@@ -1062,7 +1008,7 @@ def _import_catalog(
         for db in databases
     }
     db_results = _resolve_entities_batch(
-        s.catalog_database,
+        DATABASE,
         [(db.id, {"name": db_names[db.id] or db.id}) for db in databases],
     )
     live_db_ids: list[str] = []
@@ -1073,19 +1019,19 @@ def _import_catalog(
         (created if was_created else skipped)["databases"] += 1
 
     schema_db_names: dict[str, str] = {}
-    schema_items: list[tuple[str, dict[str, Any]]] = []
+    schema_items: list[tuple[str, Row]] = []
     for db in databases:
         for schema in db.schemas:
             schema_db_names[schema.id] = schema.database_name or db_names[db.id]
             schema_items.append(
                 (schema.id, {"name": schema.name, "database_id": id_map[db.id]})
             )
-    schema_results = _resolve_entities_batch(s.catalog_schema, schema_items)
+    schema_results = _resolve_entities_batch(SCHEMA, schema_items)
     for schema_id, (live_id, was_created) in schema_results.items():
         id_map[schema_id] = live_id
         (created if was_created else skipped)["schemas"] += 1
 
-    table_items: list[tuple[str, dict[str, Any]]] = []
+    table_items: list[tuple[str, Row]] = []
     for db in databases:
         for schema in db.schemas:
             for table in schema.tables:
@@ -1101,12 +1047,12 @@ def _import_catalog(
                         },
                     )
                 )
-    table_results = _resolve_entities_batch(s.catalog_table, table_items)
+    table_results = _resolve_entities_batch(TABLE, table_items)
     for table_id, (live_id, was_created) in table_results.items():
         id_map[table_id] = live_id
         (created if was_created else skipped)["tables"] += 1
 
-    column_items: list[tuple[str, dict[str, Any]]] = []
+    column_items: list[tuple[str, Row]] = []
     for db in databases:
         for schema in db.schemas:
             schema_db_name = schema_db_names.get(schema.id, "")
@@ -1130,9 +1076,8 @@ def _import_catalog(
                                 "name": column.name,
                                 "description": column.description,
                                 "data_type": column.type,
-                                # Encoded the same way a profiled column is, so
-                                # an imported document round-trips with its
-                                # types intact.
+                                # Encoded as a profiled column's are, so an
+                                # imported document round-trips its types.
                                 "sample_values": dump_sample_values(
                                     column.sample_values
                                 ),
@@ -1143,51 +1088,10 @@ def _import_catalog(
                             },
                         ),
                     )
-    column_results = _resolve_entities_batch(s.catalog_column, column_items)
+    column_results = _resolve_entities_batch(COLUMN, column_items)
     for column_id, (live_id, was_created) in column_results.items():
         id_map[column_id] = live_id
         (created if was_created else skipped)["columns"] += 1
-
-    if embed_buffer is not None:
-        for db in databases:
-            for schema in db.schemas:
-                schema_db_name = schema_db_names.get(schema.id, "")
-                for table in schema.tables:
-                    live_table_id, tbl_created = table_results[table.id]
-                    specs: list[dict[str, Any]] = []
-                    for column in table.columns:
-                        live_col_id, col_created = column_results[column.id]
-                        if col_created:
-                            embed_buffer.data_rows.append(
-                                build_column_data_row(
-                                    live_id=live_col_id,
-                                    column_name=column.name,
-                                    column_description=column.description,
-                                    data_type=column.type,
-                                    sample_values=column.sample_values,
-                                    table_name=table.name,
-                                    schema_name=schema.name,
-                                    database_name=schema_db_name,
-                                ),
-                            )
-                        specs.append(
-                            {
-                                "column_name": column.name,
-                                "data_type": column.type,
-                                "description": column.description,
-                            }
-                        )
-                    if tbl_created:
-                        embed_buffer.data_rows.append(
-                            build_table_data_row(
-                                live_id=live_table_id,
-                                table_name=table.name,
-                                table_description=table.description,
-                                schema_name=schema.name,
-                                database_name=schema_db_name,
-                                columns=specs,
-                            ),
-                        )
 
     return live_db_ids
 
@@ -1196,15 +1100,13 @@ def _import_foreign_keys(
     document: AutoOntologyModelDocument, id_map: dict[str, str]
 ) -> None:
     _link(
-        s.column__foreign_key,
+        graph_schema.FOREIGN_KEY,
+        COLUMN,
+        COLUMN,
         [
             {
-                "source_column_id": _remap(
-                    id_map, fk.source_column_id, kind="foreign-key source column"
-                ),
-                "target_column_id": _remap(
-                    id_map, fk.target_column_id, kind="foreign-key target column"
-                ),
+                "source": id_map[fk.source_column_id],
+                "target": id_map[fk.target_column_id],
             }
             for fk in document.data_layer.foreign_keys
         ],
@@ -1212,29 +1114,48 @@ def _import_foreign_keys(
 
 
 def _import_joins(document: AutoOntologyModelDocument, id_map: dict[str, str]) -> None:
-    rows = [
-        {
-            "source_table_id": _remap(
-                id_map, join.source_table_id, kind="join source table"
-            ),
-            "target_table_id": _remap(
-                id_map, join.target_table_id, kind="join target table"
-            ),
-            "join_columns": join.join_columns,
-        }
-        for join in document.data_layer.joins
-    ]
-    if not rows:
-        return
-    statement = insert(s.table__join).values(rows)
-    store().query_write(
-        statement.on_conflict_do_update(
-            index_elements=[
-                s.table__join.c.source_table_id,
-                s.table__join.c.target_table_id,
-            ],
-            set_={"join_columns": statement.excluded.join_columns},
+    _upsert_link(
+        Edges.JOIN,
+        TABLE,
+        TABLE,
+        "join_columns",
+        [
+            {
+                "source": id_map[join.source_table_id],
+                "target": id_map[join.target_table_id],
+                "value": graph_schema.encode_join_columns(join.join_columns),
+            }
+            for join in document.data_layer.joins
+        ],
+    )
+
+
+def _scoped_table_ids(live_db_ids: list[str]) -> list[str]:
+    return [
+        row["id"]
+        for row in cypher.read_rows(
+            "UNWIND $rows AS id\n"
+            "MATCH (d:Database) WHERE d.id = id\n"
+            "MATCH (d)-[:CONTAINS]->(s:Schema)\n"
+            "MATCH (s)-[:CONTAINS]->(t:Table)\n"
+            "RETURN t.id AS id",
+            list(dict.fromkeys(live_db_ids)),
         )
+    ]
+
+
+def _stale(rows: Iterable[Row], keep: Iterable[str]) -> list[str]:
+    """The ids of *rows* (``id``, ``imported_id``) that *keep* names by
+    neither: a document an earlier import came from names a node by its
+    ``imported_id``, and an export, which a replacing import is often given,
+    by its live ``id``."""
+    kept = set(keep)
+    return sorted(
+        {
+            row["id"]
+            for row in rows
+            if row["id"] not in kept and row["imported_id"] not in kept
+        }
     )
 
 
@@ -1242,15 +1163,16 @@ def _delete_scoped_semantics_not_in_payload(
     document: AutoOntologyModelDocument,
     live_db_ids: list[str],
 ) -> None:
-    """Drop in-scope semantics the payload does not mention.
+    """Delete the semantic nodes of the imported databases that the payload
+    does not name.
 
-    Keep sets are matched against ``imported_id`` **or** the live id, so an
-    entity created by an earlier import and unchanged since is recognised
-    either way.
-
-    A Term is only deleted when **every** table representing it is inside the
-    imported databases — the same all-or-nothing rule the reads use. A term
-    shared with a database outside this import is that database's too.
+    A SqlAttribute or a CustomAnalysis is in scope when a statement it has
+    reads an imported database's table, a ColumnAttribute when its
+    ``table_id`` is one; both go with
+    :func:`~auto_ontology.store.cypher.delete_nodes`, keeping their Sql. A
+    Term is only deleted when **every** table representing it is inside the
+    imported databases, the all-or-nothing rule the reads use: a term shared
+    with a database outside this import is that database's too.
     """
     keep_terms = [term.id for term in document.semantic_layer.terms]
     keep_attrs = [
@@ -1265,78 +1187,65 @@ def _delete_scoped_semantics_not_in_payload(
     ]
     keep_analyses = [ca.id for ca in document.semantic_layer.custom_analyses]
 
-    scoped_tables = (
-        select(s.catalog_table.c.id)
-        .select_from(
-            s.catalog_table.join(
-                s.catalog_schema, s.catalog_schema.c.id == s.catalog_table.c.schema_id
-            )
-        )
-        .where(s.catalog_schema.c.database_id.in_(live_db_ids))
-    )
+    tables = _scoped_table_ids(live_db_ids)
+    scoped = set(tables)
 
-    for owner_table, link_table, owner_column, keep in (
-        (
-            s.sql_attribute,
-            s.sql_attribute__sql,
-            s.sql_attribute__sql.c.attribute_id,
-            keep_sql_attrs,
-        ),
-        (
-            s.custom_analysis,
-            s.custom_analysis__sql,
-            s.custom_analysis__sql.c.analysis_id,
-            keep_analyses,
-        ),
+    for label, keep in (
+        (SQL_ATTRIBUTE, keep_sql_attrs),
+        (CUSTOM_ANALYSIS, keep_analyses),
     ):
-        in_scope = (
-            select(owner_column)
-            .select_from(
-                link_table.join(
-                    s.sql_query__table,
-                    s.sql_query__table.c.sql_query_id == link_table.c.sql_query_id,
-                )
-            )
-            .where(s.sql_query__table.c.table_id.in_(scoped_tables))
-            .distinct()
+        in_scope = cypher.read_rows(
+            "UNWIND $rows AS id\n"
+            "MATCH (t:Table) WHERE t.id = id\n"
+            "MATCH (q:Sql)-[:SQL]->(t)\n"
+            f"MATCH (o:{label})-[:HAS_SQL]->(q)\n"
+            "RETURN DISTINCT o.id AS id, o.imported_id AS imported_id",
+            tables,
         )
-        store().query_write(
-            owner_table.delete().where(
-                owner_table.c.id.in_(in_scope),
-                _payload_identity(owner_table).notin_(keep or [""]),
-            )
-        )
+        cypher.delete_nodes(label, _stale(in_scope, keep))
 
-    attribute_in_scope = (
-        select(s.column_attribute.c.id)
-        .where(s.column_attribute.c.table_id.in_(scoped_tables))
-        .distinct()
-    )
-    store().query_write(
-        s.column_attribute.delete().where(
-            s.column_attribute.c.id.in_(attribute_in_scope),
-            _payload_identity(s.column_attribute).notin_(keep_attrs or [""]),
-        )
+    cypher.delete_nodes(
+        COLUMN_ATTRIBUTE,
+        _stale(
+            cypher.read_rows(
+                "UNWIND $rows AS id\n"
+                "MATCH (a:ColumnAttribute) WHERE a.table_id = id\n"
+                "RETURN a.id AS id, a.imported_id AS imported_id",
+                tables,
+            ),
+            keep_attrs,
+        ),
     )
 
-    # Only terms whose every representing table is inside this import.
-    outside = (
-        select(s.table__term.c.term_id)
-        .where(s.table__term.c.table_id.notin_(scoped_tables))
-        .distinct()
-    )
-    inside = (
-        select(s.table__term.c.term_id)
-        .where(s.table__term.c.table_id.in_(scoped_tables))
-        .distinct()
-    )
-    store().query_write(
-        s.term.delete().where(
-            s.term.c.id.in_(inside),
-            s.term.c.id.notin_(outside),
-            s.term.c.source == SEMANTIC_SOURCE,
-            _payload_identity(s.term).notin_(keep_terms or [""]),
+    candidates = {
+        row["id"]: row
+        for row in cypher.read_rows(
+            "UNWIND $rows AS id\n"
+            "MATCH (t:Table) WHERE t.id = id\n"
+            "MATCH (t)-[:REPRESENTS]->(m:Term)\n"
+            "WHERE m.source = $semantic\n"
+            "RETURN DISTINCT m.id AS id, m.imported_id AS imported_id",
+            tables,
+            semantic=SEMANTIC_SOURCE,
         )
+    }
+    outside = {
+        row["id"]
+        for row in cypher.read_rows(
+            "UNWIND $rows AS id\n"
+            "MATCH (m:Term) WHERE m.id = id\n"
+            "MATCH (t:Table)-[:REPRESENTS]->(m)\n"
+            "RETURN m.id AS id, t.id AS table",
+            sorted(candidates),
+        )
+        if row["table"] not in scoped
+    }
+    cypher.delete_nodes(
+        TERM,
+        _stale(
+            (row for term_id, row in candidates.items() if term_id not in outside),
+            keep_terms,
+        ),
     )
 
 
@@ -1345,11 +1254,10 @@ def _import_terms(
     id_map: dict[str, str],
     created: dict[str, int],
     skipped: dict[str, int],
-    embed_buffer: ImportEmbedBuffer | None,
 ) -> None:
     terms = document.semantic_layer.terms
     term_results = _resolve_entities_batch(
-        s.term,
+        TERM,
         [
             (
                 term.id,
@@ -1365,32 +1273,14 @@ def _import_terms(
         ],
     )
 
-    represents_rows: list[dict[str, Any]] = []
-    newly_created: list[str] = []
+    wanted: set[tuple[str, str]] = set()
     for term in terms:
         live_term_id, was_created = term_results[term.id]
         id_map[term.id] = live_term_id
         if was_created:
             created["terms"] += 1
-            newly_created.append(live_term_id)
         else:
             skipped["terms"] += 1
-        # The payload is authoritative about which tables represent a term --
-        # but only for the tables it carries. Scoped to those, so a term also
-        # represented in a database outside this export keeps that link: the
-        # unscoped delete removed it and the re-insert could not restore it,
-        # because the id does not resolve. Before out-of-scope references were
-        # skipped rather than rejected this could not happen, since such a
-        # document aborted the import outright.
-        # `id_map.values()` is every live id this document resolved. Only table
-        # ids can match `table_id`, so the wider list is harmless and avoids
-        # threading the document's table set through here.
-        store().query_write(
-            s.table__term.delete().where(
-                s.table__term.c.term_id == live_term_id,
-                s.table__term.c.table_id.in_(list(id_map.values())),
-            )
-        )
         for table_id in term.represents:
             live_table_id = _remap_optional(id_map, table_id)
             if live_table_id is None:
@@ -1402,23 +1292,46 @@ def _import_terms(
                     table_id,
                 )
                 continue
-            represents_rows.append({"term_id": live_term_id, "table_id": live_table_id})
-    _link(s.table__term, represents_rows)
+            wanted.add((live_term_id, live_table_id))
 
-    if embed_buffer is not None and newly_created:
-        db_names = _database_names_for_terms(newly_created)
-        for term in terms:
-            live_term_id, was_created = term_results[term.id]
-            if not was_created:
-                continue
-            embed_buffer.semantic_rows.extend(
-                build_term_semantic_rows(
-                    database_name=db_names.get(live_term_id, ""),
-                    live_id=live_term_id,
-                    name=term.name,
-                    description=term.description,
-                ),
-            )
+    # The payload is authoritative about which tables represent a term, but
+    # only for the tables it carries: a link to a table outside the document
+    # stays. Only what differs is written, so a link that stays keeps its
+    # stamp.
+    yaml_table_ids, _ = _catalog_ids(document.data_layer.databases)
+    document_tables = {id_map[table_id] for table_id in yaml_table_ids}
+    live_terms = sorted({term_results[term.id][0] for term in terms})
+    existing = {
+        (row["term"], row["table"])
+        for row in cypher.read_rows(
+            "UNWIND $rows AS id\n"
+            "MATCH (m:Term) WHERE m.id = id\n"
+            "MATCH (t:Table)-[:REPRESENTS]->(m)\n"
+            "RETURN m.id AS term, t.id AS table",
+            live_terms,
+        )
+    }
+    cypher.write_rows(
+        "UNWIND $rows AS row\n"
+        "MATCH (m:Term) WHERE m.id = row.term\n"
+        "MATCH (t:Table)-[r:REPRESENTS]->(m)\n"
+        "WHERE t.id = row.table\n"
+        "DELETE r",
+        [
+            {"term": term_id, "table": table_id}
+            for term_id, table_id in sorted(existing - wanted)
+            if table_id in document_tables
+        ],
+    )
+    _link(
+        graph_schema.REPRESENTS,
+        TABLE,
+        TERM,
+        [
+            {"source": table_id, "target": term_id}
+            for term_id, table_id in sorted(wanted - existing)
+        ],
+    )
 
 
 def _import_column_attributes(
@@ -1426,25 +1339,18 @@ def _import_column_attributes(
     id_map: dict[str, str],
     created: dict[str, int],
     skipped: dict[str, int],
-    embed_buffer: ImportEmbedBuffer | None,
     column_meta: dict[str, ColumnCatalogMeta],
 ) -> None:
-    attr_items: list[tuple[str, dict[str, Any]]] = []
-    context: dict[str, dict[str, Any]] = {}
+    attr_items: list[tuple[str, Row]] = []
+    context: dict[str, Row] = {}
 
     for term in document.semantic_layer.terms:
-        live_term_id = _remap(id_map, term.id, kind="term")
+        live_term_id = id_map[term.id]
         for attr in term.columns_attributes:
             col_ctx = column_meta.get(attr.column_id)
-            # Deliberately '' when the column is unknown: the schema keeps
-            # table_id NOT NULL but not a foreign key, exactly so this import
-            # stays legal. Bound once here because the embedding context needs
-            # the same value -- computing it twice is how the two drifted apart.
-            live_table_id = (
-                _remap(id_map, col_ctx.table_yaml_id, kind="column attribute table")
-                if col_ctx
-                else ""
-            )
+            # '' when the column is unknown: `table_id` is a plain property,
+            # not a relationship.
+            live_table_id = id_map[col_ctx.table_yaml_id] if col_ctx else ""
             attr_items.append(
                 (
                     attr.id,
@@ -1458,55 +1364,34 @@ def _import_column_attributes(
                     },
                 ),
             )
-            context[attr.id] = {
-                "attr": attr,
-                "term": term,
-                "col_ctx": col_ctx,
-                "live_term_id": live_term_id,
-                "live_table_id": live_table_id,
-            }
+            context[attr.id] = {"attr": attr, "live_term_id": live_term_id}
 
-    attr_results = _resolve_entities_batch(s.column_attribute, attr_items)
+    attr_results = _resolve_entities_batch(COLUMN_ATTRIBUTE, attr_items)
 
-    has_attribute_rows: list[dict[str, Any]] = []
-    property_of_rows: list[dict[str, Any]] = []
+    has_attribute_rows: list[Row] = []
+    property_of_rows: list[Row] = []
     for attr_id, (live_attr_id, was_created) in attr_results.items():
         ctx = context[attr_id]
-        attr, term, col_ctx = ctx["attr"], ctx["term"], ctx["col_ctx"]
+        attr = ctx["attr"]
         id_map[attr_id] = live_attr_id
         (created if was_created else skipped)["column_attributes"] += 1
 
         has_attribute_rows.append(
-            {
-                "column_id": _remap(
-                    id_map, attr.column_id, kind="column attribute column"
-                ),
-                "attribute_id": live_attr_id,
-            }
+            {"source": id_map[attr.column_id], "target": live_attr_id}
         )
-        property_of_rows.append(
-            {"attribute_id": live_attr_id, "term_id": ctx["live_term_id"]}
-        )
-        if was_created and embed_buffer is not None and col_ctx is not None:
-            embed_buffer.semantic_rows.extend(
-                build_column_attribute_semantic_rows(
-                    database_name=col_ctx.database_name,
-                    live_id=live_attr_id,
-                    name=attr.name,
-                    description=attr.description,
-                    column_description=col_ctx.description,
-                    term_name=term.name,
-                    source_column=col_ctx.name,
-                    table_id=ctx["live_table_id"],
-                    table_name=col_ctx.table_name,
-                    is_unique=col_ctx.is_unique,
-                    sample_values=col_ctx.sample_values,
-                    schema_name=col_ctx.schema_name,
-                ),
-            )
+        property_of_rows.append({"source": live_attr_id, "target": ctx["live_term_id"]})
 
-    _link(s.column__has_attribute, has_attribute_rows)
-    _link(s.column_attribute__term, property_of_rows)
+    _link(graph_schema.HAS_ATTRIBUTE, COLUMN, COLUMN_ATTRIBUTE, has_attribute_rows)
+    # One Term per attribute: an attribute that has one keeps it, as the link
+    # table's UNIQUE(attribute_id) left the existing row.
+    cypher.write_rows(
+        "UNWIND $rows AS row\n"
+        "MATCH (a:ColumnAttribute) WHERE a.id = row.source\n"
+        "MATCH (m:Term) WHERE m.id = row.target\n"
+        "WITH a, m WHERE NOT EXISTS { MATCH (a)-[:PROPERTY_OF]->(:Term) }\n"
+        "CREATE (a)-[r:PROPERTY_OF]->(m) SET r += $prov",
+        property_of_rows,
+    )
 
 
 def _import_semantic_fks(
@@ -1526,37 +1411,22 @@ def _import_semantic_fks(
             continue
         rows.append(
             {
-                "column_id": column_id,
-                "attribute_id": attribute_id,
-                "use_in_join_paths": fk.use_in_join_paths,
+                "source": column_id,
+                "target": attribute_id,
+                "value": fk.use_in_join_paths,
             }
         )
-    if rows:
-        statement = insert(s.column__semantic_fk).values(rows)
-        store().query_write(
-            statement.on_conflict_do_update(
-                index_elements=[
-                    s.column__semantic_fk.c.column_id,
-                    s.column__semantic_fk.c.attribute_id,
-                ],
-                set_={
-                    "use_in_join_paths": statement.excluded.use_in_join_paths,
-                },
-            )
-        )
+    _upsert_link(
+        graph_schema.SEMANTIC_FK, COLUMN, COLUMN_ATTRIBUTE, "use_in_join_paths", rows
+    )
 
 
 def _cached_dialects_and_schemas(
     cache: dict[str | None, tuple[list[str], dict[str, Any]]],
     database_name: str | None,
 ) -> tuple[list[str], dict[str, Any]]:
-    """Memoised ``(dialects, schemas)`` for the life of one import.
-
-    ``get_schemas`` rebuilds a database's whole catalog snapshot per call, which
-    is fine once and expensive across hundreds of attributes that share a
-    handful of database names. Scoped to one call, so it cannot serve stale data
-    across imports.
-    """
+    """Memoised ``(dialects, schemas)`` for the life of one import: building
+    a database's catalog snapshot once is fine, hundreds of times is not."""
     if database_name not in cache:
         cache[database_name] = (get_dialects(database_name), get_schemas(database_name))
     return cache[database_name]
@@ -1566,15 +1436,10 @@ def _safe_cached_dialects_and_schemas(
     cache: dict[str | None, tuple[list[str], dict[str, Any]]],
     database_name: str | None,
 ) -> tuple[list[str], dict[str, Any]]:
-    """Like :func:`_cached_dialects_and_schemas`, but never raises.
-
-    Used by the export path's ``sql_column_resolver``, where
-    ``sql_column_is`` is a best-effort cross-reference: a broken connector
-    or a transient catalog-lookup error for one database must not fail the
-    whole export. The failure is cached too (as empty dialects/schemas), so
-    a persistently broken *database_name* doesn't re-raise on every
-    sql_attribute/custom_analysis that references it.
-    """
+    """Like :func:`_cached_dialects_and_schemas`, but never raises: the
+    export's ``sql_column_is`` is best-effort. A failure is cached as empty
+    dialects and schemas, so a broken database does not raise again for
+    every statement that names it."""
     if database_name not in cache:
         try:
             cache[database_name] = (
@@ -1592,30 +1457,42 @@ def _safe_cached_dialects_and_schemas(
     return cache[database_name]
 
 
+def _parsed(
+    node_label: str,
+    name: str,
+    sql: str,
+    database_name: str | None,
+    schema_cache: dict[str | None, tuple[list[str], dict[str, Any]]],
+) -> Any:
+    """*sql* parsed against *database_name*'s catalog. Raises
+    :class:`ModelImportValidationError` when it does not parse or names what
+    the catalog does not have."""
+    dialects, schemas = _cached_dialects_and_schemas(schema_cache, database_name)
+    try:
+        return validate_sql(sql, dialects, schemas)
+    except SqlParseError as exc:
+        raise ModelImportValidationError(f"{node_label} {name!r}: {exc}") from exc
+
+
 def _persist_sql_object(
     *,
+    query_obj: Any,
     node_label: str,
     node_id: str,
     name: str,
     description: str,
     sql: str,
-    database_name: str | None,
-    schema_cache: dict[str | None, tuple[list[str], dict[str, Any]]],
-    extra_props: dict[str, Any] | None = None,
+    extra_props: Row | None = None,
 ) -> None:
-    """Parse the SQL and link the owner to it through the catalog write path.
+    """Link the owner to its parsed statement through the catalog write path.
 
-    Reuses ``add_query`` rather than writing the statement here, so an imported
-    statement lands with the same table and column links an ingested one gets —
-    which is what makes the SQL attribute show up in the exploration graph and
-    the zone checks afterwards.
+    Reuses ``add_query`` rather than writing the statement here, so an
+    imported statement lands with the same table and column links an
+    ingested one gets, which is what makes the SQL attribute show up in the
+    exploration graph and the zone checks afterwards. The owner exists: it is
+    found by id and left as it is.
     """
-    dialects, schemas = _cached_dialects_and_schemas(schema_cache, database_name)
-    try:
-        query_obj = validate_sql(sql, dialects, schemas)
-    except SqlParseError as exc:
-        raise ModelImportValidationError(f"{node_label} {name!r}: {exc}") from exc
-    props: dict[str, Any] = {"name": name, "description": description}
+    props: Row = {"name": name, "description": description}
     if extra_props:
         props.update(extra_props)
     node = CatalogNode(
@@ -1635,8 +1512,6 @@ def _import_sql_attributes(
     id_map: dict[str, str],
     created: dict[str, int],
     skipped: dict[str, int],
-    embed_buffer: ImportEmbedBuffer | None,
-    term_names: dict[str, str],
     schema_cache: dict[str | None, tuple[list[str], dict[str, Any]]],
 ) -> None:
     grouped: list[tuple[str, ModelSqlAttribute]] = [
@@ -1644,66 +1519,46 @@ def _import_sql_attributes(
         for key in _YAML_SOURCE_KEYS
         for attr in getattr(document.semantic_layer.sql_attributes, key)
     ]
-    attr_results = _resolve_entities_batch(
-        s.sql_attribute,
-        [
-            (
-                attr.id,
-                {
-                    "name": attr.name,
-                    "description": attr.description,
-                    "expression": attr.sql,
-                    "source": source,
-                },
-            )
-            for source, attr in grouped
-        ],
-    )
-    for _source, attr in grouped:
-        id_map[attr.id] = attr_results[attr.id][0]
-
-    # SQL parsing is inherently per-item, but the resolve and the database-name
-    # lookups it needs are batched up front.
-    newly_created_terms = list(
-        {
-            _remap(id_map, attr.term_id, kind="sql attribute term")
-            for _source, attr in grouped
-            if attr_results[attr.id][1]
-        }
-    )
-    db_names = _database_names_for_terms(newly_created_terms)
-
+    found = _find_entities(SQL_ATTRIBUTE, (attr.id for _source, attr in grouped))
+    id_map.update(found)
+    pending: dict[str, tuple[str, ModelSqlAttribute]] = {}
     for source, attr in grouped:
-        live_attr_id, was_created = attr_results[attr.id]
-        if not was_created:
+        if attr.id in found or attr.id in pending:
             skipped["sql_attributes"] += 1
-            continue
-        created["sql_attributes"] += 1
-        live_term_id = _remap(id_map, attr.term_id, kind="sql attribute term")
+        else:
+            pending[attr.id] = (source, attr)
+    db_names = _database_names_for_terms(
+        sorted({id_map[attr.term_id] for _source, attr in pending.values()})
+    )
+
+    for source, attr in pending.values():
+        live_term_id = id_map[attr.term_id]
         database_name = db_names.get(live_term_id)
-        detach_existing_sql_edges(live_attr_id)
-        _persist_sql_object(
-            node_label="SqlAttribute",
-            node_id=live_attr_id,
-            name=attr.name,
-            description=attr.description,
-            sql=attr.sql,
-            database_name=database_name,
-            schema_cache=schema_cache,
-            extra_props={"expression": attr.sql, "source": source},
+        query_obj = _parsed(
+            SQL_ATTRIBUTE, attr.name, attr.sql, database_name, schema_cache
         )
-        link_to_term(live_attr_id, live_term_id)
-        if embed_buffer is not None:
-            embed_buffer.semantic_rows.append(
-                build_sql_attribute_semantic_row(
-                    live_id=live_attr_id,
-                    name=attr.name,
-                    description=attr.description,
-                    term_name=term_names.get(attr.term_id, ""),
-                    sql=attr.sql,
-                    database_name=database_name,
-                ),
+        props = {
+            "name": attr.name,
+            "description": attr.description,
+            "expression": attr.sql,
+            "source": source,
+        }
+        # One transaction per attribute: committed without its statement, a
+        # re-import would find it and never parse the SQL again.
+        with graph_transaction():
+            live_attr_id = _create_entities(SQL_ATTRIBUTE, [(attr.id, props)])[attr.id]
+            _persist_sql_object(
+                query_obj=query_obj,
+                node_label=SQL_ATTRIBUTE,
+                node_id=live_attr_id,
+                name=attr.name,
+                description=attr.description,
+                sql=attr.sql,
+                extra_props={"expression": attr.sql, "source": source},
             )
+            link_to_term(live_attr_id, live_term_id)
+        id_map[attr.id] = live_attr_id
+        created["sql_attributes"] += 1
 
 
 def _import_custom_analyses(
@@ -1711,63 +1566,46 @@ def _import_custom_analyses(
     id_map: dict[str, str],
     created: dict[str, int],
     skipped: dict[str, int],
-    embed_buffer: ImportEmbedBuffer | None,
     schema_cache: dict[str | None, tuple[list[str], dict[str, Any]]],
 ) -> None:
     analyses = document.semantic_layer.custom_analyses
-    results = _resolve_entities_batch(
-        s.custom_analysis,
-        [
-            (analysis.id, {"name": analysis.name, "description": analysis.description})
-            for analysis in analyses
-        ],
-    )
+    found = _find_entities(CUSTOM_ANALYSIS, (analysis.id for analysis in analyses))
+    id_map.update(found)
+    pending: dict[str, ModelCustomAnalysis] = {}
     for analysis in analyses:
-        id_map[analysis.id] = results[analysis.id][0]
-
-    live_column: dict[str, str | None] = {}
-    lookup_ids: list[str] = []
-    for analysis in analyses:
-        _live_id, was_created = results[analysis.id]
-        column_id: str | None = None
-        if was_created and analysis.sql_column_is:
-            try:
-                column_id = _remap(
-                    id_map, analysis.sql_column_is[0], kind="custom analysis column"
-                )
-            except ModelImportValidationError:
-                column_id = None
-        live_column[analysis.id] = column_id
-        if column_id:
-            lookup_ids.append(column_id)
-
-    db_names = _database_names_for_columns(lookup_ids)
-
-    for analysis in analyses:
-        live_ca_id, was_created = results[analysis.id]
-        if not was_created:
+        if analysis.id in found or analysis.id in pending:
             skipped["custom_analyses"] += 1
-            continue
-        created["custom_analyses"] += 1
-        column_id = live_column.get(analysis.id)
+        else:
+            pending[analysis.id] = analysis
+    live_column = {
+        analysis.id: _remap_optional(id_map, analysis.sql_column_is[0])
+        if analysis.sql_column_is
+        else None
+        for analysis in pending.values()
+    }
+    db_names = _database_names_for_columns(
+        sorted({column_id for column_id in live_column.values() if column_id})
+    )
+
+    for analysis in pending.values():
+        column_id = live_column[analysis.id]
         database_name = db_names.get(column_id) if column_id else None
-        detach_ca_sql_edges(live_ca_id)
-        _persist_sql_object(
-            node_label="CustomAnalysis",
-            node_id=live_ca_id,
-            name=analysis.name,
-            description=analysis.description,
-            sql=analysis.sql,
-            database_name=database_name,
-            schema_cache=schema_cache,
+        query_obj = _parsed(
+            CUSTOM_ANALYSIS, analysis.name, analysis.sql, database_name, schema_cache
         )
-        if embed_buffer is not None:
-            embed_buffer.semantic_rows.append(
-                build_custom_analysis_semantic_row(
-                    live_id=live_ca_id,
-                    name=analysis.name,
-                    description=analysis.description,
-                    sql=analysis.sql,
-                    database_name=database_name,
-                ),
+        props = {"name": analysis.name, "description": analysis.description}
+        # One transaction per analysis, for the reason given on SQL attributes.
+        with graph_transaction():
+            live_ca_id = _create_entities(CUSTOM_ANALYSIS, [(analysis.id, props)])[
+                analysis.id
+            ]
+            _persist_sql_object(
+                query_obj=query_obj,
+                node_label=CUSTOM_ANALYSIS,
+                node_id=live_ca_id,
+                name=analysis.name,
+                description=analysis.description,
+                sql=analysis.sql,
             )
+        id_map[analysis.id] = live_ca_id
+        created["custom_analyses"] += 1

@@ -19,7 +19,6 @@ from auto_ontology.conversations.embedding_rows import (
     ConversationEmbeddingRowsOp,
     build_turn_text,
 )
-from auto_ontology.utils.embedding_rows import CatalogEmbeddingRowsOp
 
 
 def _turns_df(**overrides: object) -> pd.DataFrame:
@@ -113,32 +112,6 @@ def test_an_unparseable_anchor_costs_only_the_day_offset() -> None:
 
     assert "days after" not in text
     assert "time_anchor: sometime last spring" in text
-
-
-def test_row_shape_matches_the_tabular_path() -> None:
-    """Both land in the same collection, so both must present the same columns."""
-    conversation_rows = ConversationEmbeddingRowsOp(database_name="beam_42")(
-        _turns_df()
-    )
-    catalog_rows = CatalogEmbeddingRowsOp(database_name="pagila")(
-        (
-            pd.DataFrame(
-                [{"id": "t1", "table_name": "film", "table_schema": "public"}]
-            ),
-            pd.DataFrame(
-                [
-                    {
-                        "id": "c1",
-                        "table_name": "film",
-                        "table_schema": "public",
-                        "column_name": "title",
-                    }
-                ]
-            ),
-        )
-    )
-
-    assert list(conversation_rows.columns) == list(catalog_rows.columns)
 
 
 def test_metadata_locates_the_turn_in_its_transcript() -> None:

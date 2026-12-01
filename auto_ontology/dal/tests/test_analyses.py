@@ -2,73 +2,48 @@
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""CustomAnalysis, PqlAnalysis, and UI-managed connections.
+"""CustomAnalysis, PqlAnalysis, and the ontology's sources.
 
 The zone rule on ``list_custom_analyses`` is the sharpest thing here. It is
 all-or-nothing for a more concrete reason than the Term or SqlAttribute rules:
 the analysis's **SQL text is returned to the caller**, so showing one that
 touches an out-of-zone table discloses that table's name and columns even though
 no rows are ever read.
+
+Built and read through the public surface
+(:mod:`auto_ontology.dal.tests.builders`), so it runs on both stores.
 """
 
 from __future__ import annotations
 
-import os
-import uuid
+from typing import Any
 
 import pytest
 
-pytest.importorskip("sqlalchemy")
-
-from sqlalchemy import select  # noqa: E402
-
-from auto_ontology.dal import connections as conn  # noqa: E402
-from auto_ontology.dal import custom_analyses as ca  # noqa: E402
-from auto_ontology.dal import pql_analyses as pa  # noqa: E402
-from auto_ontology.dal import schema as s  # noqa: E402
-from auto_ontology.dal.session import store  # noqa: E402
-
-
-@pytest.fixture(scope="module", autouse=True)
-def require_schema():
-    if not os.environ.get("POSTGRES_USER"):
-        pytest.skip("POSTGRES_* not set")
-    try:
-        store().query_read("SELECT 1 FROM custom_analysis LIMIT 1")
-    except Exception as exc:  # noqa: BLE001
-        pytest.skip(f"auto_ontology schema unavailable (alembic upgrade head): {exc}")
-
-
-def _add(table, **values) -> str:
-    return store().query_write(table.insert().values(**values).returning(table.c.id))[
-        0
-    ]["id"]
-
-
-def _link(table, **values) -> None:
-    store().query_write(table.insert().values(**values))
+from auto_ontology.vectors import render
+from auto_ontology.catalog.store.queries import get_sql_by_full_query
+from auto_ontology.dal import connections as conn
+from auto_ontology.dal import custom_analyses as ca
+from auto_ontology.dal import pql_analyses as pa
+from auto_ontology.dal.reset import delete_data_layer
+from auto_ontology.dal.tests.builders import Ontology
 
 
 class World:
-    def __init__(self, prefix: str) -> None:
-        self.prefix = prefix
-        self.database = _add(s.catalog_database, name=prefix)
-        self.schema = _add(s.catalog_schema, database_id=self.database, name="public")
+    def __init__(self, ontology: Ontology) -> None:
+        self.ontology = ontology
+        self.prefix = ontology.prefix
+        self.database = ontology.database(self.prefix)
+        self.schema = ontology.schema(self.database, "public")
         self.tables: dict[str, str] = {}
         self.analyses: dict[str, str] = {}
-        self.zones: dict[str, str] = {}
-        self.queries: list[str] = []
 
     def table(self, name: str, columns: tuple[str, ...] = ("id",)) -> str:
-        tid = _add(s.catalog_table, schema_id=self.schema, name=name)
+        tid = self.ontology.table(self.schema, name)
         self.tables[name] = tid
         for position, column in enumerate(columns, start=1):
-            _add(
-                s.catalog_column,
-                table_id=tid,
-                name=column,
-                data_type="integer",
-                ordinal_position=position,
+            self.ontology.column(
+                tid, column, data_type="integer", ordinal_position=position
             )
         return tid
 
@@ -80,38 +55,45 @@ class World:
         tables: tuple[str, ...] = (),
         description: str | None = None,
     ) -> str:
-        aid = _add(
-            s.custom_analysis, name=f"{self.prefix}-{name}", description=description
+        """An analysis whose statement *sql* reads *tables*; with no *sql*,
+        one whose statement was detached."""
+        aid = self.ontology.custom_analysis(
+            f"{self.prefix}-{name}",
+            sql=sql,
+            tables=[self.tables[table] for table in tables],
+            description=description,
         )
+        if sql is None:
+            ca.detach_existing_sql_edges(aid)
         self.analyses[name] = aid
-        if sql is not None:
-            qid = _add(s.sql_query, sql_full_query=sql)
-            self.queries.append(qid)
-            _link(s.custom_analysis__sql, analysis_id=aid, sql_query_id=qid)
-            for table in tables:
-                _link(s.sql_query__table, sql_query_id=qid, table_id=self.tables[table])
         return aid
 
     def zone(self, name: str, *, table: str) -> str:
-        zid = _add(s.zone, name=f"{self.prefix}-{name}")
-        self.zones[name] = zid
-        _link(s.zone_target, zone_id=zid, table_id=self.tables[table])
-        return zid
+        return self.ontology.zone(f"{self.prefix}-{name}", items=[self.tables[table]])
 
 
 @pytest.fixture
-def world():
-    w = World(f"c-{uuid.uuid4().hex[:8]}")
-    yield w
-    for zone_id in w.zones.values():
-        store().query_write(s.zone.delete().where(s.zone.c.id == zone_id))
-    store().query_write(
-        s.catalog_database.delete().where(s.catalog_database.c.id == w.database)
-    )
-    for table in (s.custom_analysis, s.pql_analysis):
-        store().query_write(table.delete().where(table.c.name.like(f"{w.prefix}%")))
-    for query_id in w.queries:
-        store().query_write(s.sql_query.delete().where(s.sql_query.c.id == query_id))
+def world(ontology: Ontology) -> World:
+    return World(ontology)
+
+
+def _rendered(
+    kind: str, analysis_id: str, fields: tuple[str, ...]
+) -> list[dict[str, Any]]:
+    """The documents the renderer of *kind* makes of *analysis_id*: each
+    row's text and the *fields* of its metadata."""
+    return [
+        {"text": row["text"], **{name: row["metadata"][name] for name in fields}}
+        for row in render.rows(kind, [analysis_id])
+    ]
+
+
+def _analysis_docs(analysis_id: str) -> list[dict[str, Any]]:
+    return _rendered(render.CUSTOM_ANALYSIS, analysis_id, ("name", "label", "id"))
+
+
+def _pql_docs(analysis_id: str) -> list[dict[str, Any]]:
+    return _rendered(render.PQL_ANALYSIS, analysis_id, ("name", "id"))
 
 
 def _mine(rows, world):
@@ -247,15 +229,13 @@ def test_empty_id_lists_short_circuit() -> None:
 
 
 def test_detaching_sql_leaves_the_statement_alone(world) -> None:
-    analysis = world.analysis("revenue", sql="SELECT 1")
-    query_id = world.queries[-1]
+    statement = f"SELECT 1 -- {world.prefix}"
+    analysis = world.analysis("revenue", sql=statement)
 
     ca.detach_existing_sql_edges(analysis)
 
     assert ca.fetch_custom_analyses_with_sql([analysis])[0]["sql"] == ""
-    assert store().query_read(
-        select(s.sql_query.c.id).where(s.sql_query.c.id == query_id)
-    )
+    assert get_sql_by_full_query(statement) is not None
 
 
 def test_delete_removes_the_analysis_and_its_statement(world) -> None:
@@ -265,29 +245,21 @@ def test_delete_removes_the_analysis_and_its_statement(world) -> None:
     this analysis — so leaving it behind accumulates unreachable rows that still
     surface in query-history reads.
     """
-    analysis = world.analysis("revenue", sql="SELECT 1")
-    query_id = world.queries[-1]
+    statement = f"SELECT 1 -- {world.prefix}"
+    analysis = world.analysis("revenue", sql=statement)
 
     ca.delete_custom_analysis_node(analysis)
 
     assert ca.get_custom_analysis_by_id(analysis) is None
-    assert (
-        store().query_read(select(s.sql_query.c.id).where(s.sql_query.c.id == query_id))
-        == []
-    )
+    assert get_sql_by_full_query(statement) is None
 
 
 def test_delete_cascades_the_link_row(world) -> None:
-    analysis = world.analysis("revenue", sql="SELECT 1")
+    world.table("orders")
+    analysis = world.analysis("revenue", sql="SELECT 1", tables=("orders",))
     ca.delete_custom_analysis_node(analysis)
-    assert (
-        store().query_read(
-            select(s.custom_analysis__sql.c.sql_query_id).where(
-                s.custom_analysis__sql.c.analysis_id == analysis
-            )
-        )
-        == []
-    )
+    assert ca.fetch_custom_analyses_with_sql([analysis]) == []
+    assert ca.fetch_tables_from_custom_analyses([analysis]) == []
 
 
 # --------------------------------------------------------------------------
@@ -299,7 +271,7 @@ def test_analysis_doc_text_is_reproduced_exactly(world) -> None:
     """Changing a separator silently invalidates every stored vector."""
     analysis = world.analysis("revenue", sql="SELECT 1", description="total revenue")
 
-    assert ca._custom_analysis_docs(analysis) == [
+    assert _analysis_docs(analysis) == [
         {
             "text": (
                 f"custom_analysis: {world.prefix}-revenue, "
@@ -314,7 +286,7 @@ def test_analysis_doc_text_is_reproduced_exactly(world) -> None:
 
 def test_a_blank_analysis_description_is_omitted(world) -> None:
     analysis = world.analysis("revenue", sql="SELECT 1", description="   ")
-    text = ca._custom_analysis_docs(analysis)[0]["text"]
+    text = _analysis_docs(analysis)[0]["text"]
     assert "description:" not in text
 
 
@@ -325,10 +297,10 @@ def test_a_blank_analysis_description_is_omitted(world) -> None:
 
 @pytest.fixture
 def pql(world):
-    pa.upsert_pql_analysis_node(
-        str(uuid.uuid4()), f"{world.prefix}-churn", "who will churn", "PREDICT x"
+    world.pql_id = world.ontology.pql_analysis(
+        f"{world.prefix}-churn", pql="PREDICT x", description="who will churn"
     )
-    world.pql_id = pa.find_pql_analysis_by_name(f"{world.prefix}-churn", None)["id"]
+    assert pa.find_pql_analysis_by_name(f"{world.prefix}-churn", None) is not None
     return world
 
 
@@ -373,7 +345,7 @@ def test_pql_docs_embed_the_question_not_the_pql(pql) -> None:
     Embedding the query body would pull the vector toward syntax and away from
     the question a user actually types.
     """
-    docs = pa._pql_analysis_docs(pql.pql_id)
+    docs = _pql_docs(pql.pql_id)
     assert docs == [
         {
             "text": f"{pql.prefix}-churn: who will churn",
@@ -386,63 +358,89 @@ def test_pql_docs_embed_the_question_not_the_pql(pql) -> None:
 
 def test_a_blank_pql_description_is_omitted(pql) -> None:
     pa.upsert_pql_analysis_node(pql.pql_id, f"{pql.prefix}-churn", "  ", "PREDICT x")
-    assert pa._pql_analysis_docs(pql.pql_id)[0]["text"] == f"{pql.prefix}-churn"
+    assert _pql_docs(pql.pql_id)[0]["text"] == f"{pql.prefix}-churn"
 
 
 # --------------------------------------------------------------------------
-# Connections
+# Sources
 # --------------------------------------------------------------------------
 
 
 def test_insert_connection_creates_the_database_if_absent(world) -> None:
-    """A connection is normally configured *before* anything is ingested."""
+    """A source is normally configured *before* anything is ingested."""
     name = f"{world.prefix}-fresh"
     try:
         result = conn.insert_connection(
-            connection='{"host": "db.example", "port": 5432}', database_name=name
+            connection='{"data_source": "sales", "schemas": ["public"]}',
+            database_name=name,
         )
         assert result["name"] == name
-        assert result["connection"] == {"host": "db.example", "port": 5432}
+        assert result["connection"] == {
+            "data_source": "sales",
+            "schemas": ["public"],
+            "table_regex": None,
+        }
     finally:
-        store().query_write(
-            s.catalog_database.delete().where(s.catalog_database.c.name == name)
-        )
+        delete_data_layer(name)
 
 
 def test_insert_connection_updates_an_existing_database(world) -> None:
-    conn.insert_connection(connection='{"host": "first"}', database_name=world.prefix)
-    conn.insert_connection(connection='{"host": "second"}', database_name=world.prefix)
-    row = store().query_read(
-        select(s.catalog_database.c.connection).where(
-            s.catalog_database.c.id == world.database
+    conn.insert_connection(
+        connection={"data_source": "first"}, database_name=world.prefix
+    )
+    conn.insert_connection(
+        connection={"data_source": "second"}, database_name=world.prefix
+    )
+    [source] = [
+        row for row in conn.list_connections() if row["database_name"] == world.prefix
+    ]
+    assert source["data_source"] == "second"
+
+
+def test_a_source_refuses_credentials(world) -> None:
+    """Credentials come from the Hopsworks data source and never reach the row."""
+    with pytest.raises(ValueError, match="credentials"):
+        conn.insert_connection(
+            connection={"data_source": "sales", "password": "secret"},
+            database_name=world.prefix,
         )
-    )[0]
-    assert row["connection"] == {"host": "second"}
 
 
-def test_databases_without_a_connection_are_skipped(world, monkeypatch) -> None:
-    """This is "connections", not "databases" — an ingested catalog with no UI
-    connection has nothing to return."""
-    monkeypatch.setattr(conn, "read_secret", lambda name: None)
+def test_databases_without_a_source_are_skipped(world) -> None:
+    """These are sources, not databases: an imported catalog with none is not one."""
     before = conn.list_connections()
 
-    conn.insert_connection(connection='{"host": "db"}', database_name=world.prefix)
+    conn.insert_connection(connection={"data_source": "db"}, database_name=world.prefix)
     after = conn.list_connections()
 
-    assert {"host": "db"} in after
+    assert {
+        "data_source": "db",
+        "schemas": [],
+        "table_regex": None,
+        "database_name": world.prefix,
+    } in after
     assert len(after) == len(before) + 1
-
-
-def test_a_vault_secret_wins_over_the_stored_connection(world, monkeypatch) -> None:
-    conn.insert_connection(connection='{"host": "stored"}', database_name=world.prefix)
-    monkeypatch.setattr(
-        conn,
-        "read_secret",
-        lambda name: {"host": "vault"} if name == world.prefix else None,
-    )
-    assert {"host": "vault"} in conn.list_connections()
-    assert {"host": "stored"} not in conn.list_connections()
 
 
 def test_verify_connectivity_succeeds_against_a_live_store() -> None:
     conn.verify_connectivity()
+
+
+def test_the_project_copy_admits_the_analyses_the_list_returns(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from auto_ontology.store.allowlist import ALLOWLIST
+
+    listed = ca.listed
+    asked: list[str] = []
+
+    def recorded(variable: str) -> str:
+        asked.append(variable)
+        return listed(variable)
+
+    monkeypatch.setattr(ca, "listed", recorded)
+    ca.list_custom_analyses()
+    ca.count_custom_analyses()
+
+    assert ALLOWLIST.where["CustomAnalysis"] is listed
+    assert asked == ["ca", "ca"]

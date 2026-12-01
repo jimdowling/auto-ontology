@@ -35,7 +35,7 @@ from pydantic import BaseModel, Field
 from auto_ontology.dal import rules as rules_dal
 from auto_ontology.dal import tags as tags_dal
 from auto_ontology.dal.search import search_tokens
-from auto_ontology.dal.session import write_transaction
+from auto_ontology.server import graph_binding
 from auto_ontology.server.identity import resolve_internal_user
 from auto_ontology.server.pagination import LIMIT_QUERY, SKIP_QUERY
 from auto_ontology.server.responses import IdResponse, RulePageResponse, RuleResponse
@@ -138,7 +138,7 @@ def _validated_search_term(raw: str) -> str:
     floor and still leaves no tokens -- and the two search paths then disagree
     about it. Creating the rule goes through ``global_search``, which reads no
     tokens as "matches nothing" and returns an empty page, so the rule is
-    saved. Replaying it goes through ``match_selects``, which raises rather
+    saved. Replaying it goes through ``match_ids``, which raises rather
     than erase a rule's labels over a term it could not read. The rule is
     therefore stored labelling nothing and throwing on every nightly pass for
     the rest of its life, with no way to notice but the log.
@@ -351,7 +351,7 @@ def create_rule(request: Request, body: RuleCreate) -> dict:
         filters=filters,
     )
 
-    with write_transaction():
+    with graph_binding.transaction():
         try:
             rule_id = rules_dal.create_rule(
                 name=name,

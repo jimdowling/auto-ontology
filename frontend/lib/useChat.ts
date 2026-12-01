@@ -2,8 +2,6 @@
 // All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-'use client';
-
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { cancelChat, streamChat, watchChat } from '@/api/chat';
 import { conversationsApi, toConversation } from '@/api/conversations';
@@ -96,12 +94,15 @@ export const useChat = () => {
 		setLiveSql(sql);
 	}, []);
 
-	// Purely local UI state — the chat proxy route persists both the user's
+	// Purely local UI state — the chat completions endpoint persists both the user's
 	// and the assistant's turns to the conversation server-side (so history
 	// stays correct even if this component unmounts mid-stream), so there is
 	// no DB write to do here.
 	const appendAssistantMessage = useCallback(
-		(content: string, extras?: { sql?: string; sqlResponse?: string; thoughts?: string }) => {
+		(
+			content: string,
+			extras?: Pick<ChatMessage, 'sql' | 'sqlResponse' | 'thoughts' | 'sources'>,
+		) => {
 			const assistantMsg: ChatMessage = {
 				id: uid(),
 				role: 'assistant',
@@ -109,6 +110,7 @@ export const useChat = () => {
 				sql: extras?.sql,
 				sqlResponse: extras?.sqlResponse,
 				thoughts: extras?.thoughts,
+				sources: extras?.sources,
 				timestamp: Date.now(),
 			};
 			setMessages((prev) => [...prev, assistantMsg]);
@@ -120,9 +122,15 @@ export const useChat = () => {
 	// FastAPI persists the same response + SQL fields, so a reloaded
 	// conversation matches what the user watched arrive.
 	const appendSqlAnswerMessage = useCallback(
-		(answer: ResultEvent['answer']) => {
-			const msg = buildSqlAnswerMessage(answer);
-			if (msg) appendAssistantMessage(msg.content, { sql: msg.sql, thoughts: msg.thoughts });
+		(event: ResultEvent) => {
+			const msg = buildSqlAnswerMessage(event.answer);
+			if (msg) {
+				appendAssistantMessage(msg.content, {
+					sql: msg.sql,
+					thoughts: msg.thoughts,
+					sources: event.sources,
+				});
+			}
 		},
 		[appendAssistantMessage],
 	);
@@ -266,7 +274,7 @@ export const useChat = () => {
 						while (cut > 0 && prev[cut - 1].role === 'assistant') cut -= 1;
 						return cut === prev.length ? prev : prev.slice(0, cut);
 					});
-					appendSqlAnswerMessage(event.answer);
+					appendSqlAnswerMessage(event);
 					// The answer bubble carries the SQL from here on; leaving the
 					// live copy up would show it twice through the chart step.
 					updateLiveSql(null);
@@ -320,7 +328,10 @@ export const useChat = () => {
 					// Keep the query that failed attached to the error bubble —
 					// the backend persists it the same way, so a reload shows the
 					// same thing.
-					appendAssistantMessage(message, { sql: liveSqlRef.current ?? undefined });
+					appendAssistantMessage(message, {
+						sql: liveSqlRef.current ?? undefined,
+						sources: event.sources,
+					});
 					updateLiveSql(null);
 					setSteps((prev) => prev.map((s) => ({ ...s, status: 'completed' as const })));
 					setIsLoading(false);
@@ -373,7 +384,11 @@ export const useChat = () => {
 	// refused before the stream started — the caller uses that to decide
 	// whether the typed text can be discarded.
 	const sendMessage = useCallback(
-		async (text: string, conversationId: string | null): Promise<boolean> => {
+		async (
+			text: string,
+			conversationId: string | null,
+			targetDb: string | null = null,
+		): Promise<boolean> => {
 			// A background resume may still be tailing this conversation (its
 			// `isLoading` only flips on the first step, so the input isn't locked).
 			// Drop it — this send supersedes it.
@@ -417,7 +432,7 @@ export const useChat = () => {
 			});
 
 			const controller = streamChat(
-				{ question: text, conversationId },
+				{ question: text, conversationId, target_db: targetDb },
 				{
 					onStart() {
 						settle(true);
@@ -432,7 +447,7 @@ export const useChat = () => {
 					},
 
 					onResult(event) {
-						appendSqlAnswerMessage(event.answer);
+						appendSqlAnswerMessage(event);
 						// The answer bubble owns the SQL from here on.
 						updateLiveSql(null);
 
@@ -489,6 +504,7 @@ export const useChat = () => {
 						// the backend persists it the same way, so a reload matches.
 						appendAssistantMessage(message, {
 							sql: liveSqlRef.current ?? undefined,
+							sources: event.sources,
 						});
 						updateLiveSql(null);
 						settle(true);

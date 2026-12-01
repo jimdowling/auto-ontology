@@ -2,7 +2,7 @@
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Rules on Postgres: the saved search, and the tags it applies.
+"""Rules: the saved search, and the tags it applies.
 
 Concentrated on the parts of a rule that are not a plain row.
 
@@ -50,59 +50,50 @@ Needs a migrated database and skips without one.
 
 from __future__ import annotations
 
-import os
 import uuid
+from collections.abc import Iterator
 
 import pytest
+from sqlalchemy.exc import IntegrityError
 
-pytest.importorskip("sqlalchemy")
-
-from sqlalchemy.exc import IntegrityError  # noqa: E402
-
-from auto_ontology.dal import schema as s  # noqa: E402
-from auto_ontology.dal.rules import (  # noqa: E402
+from auto_ontology.dal.rules import (
     count_rules,
     create_rule,
     delete_rule,
     list_rules,
     update_rule,
 )
-from auto_ontology.dal.session import store  # noqa: E402
-from auto_ontology.dal.tags import (  # noqa: E402
+from auto_ontology.dal.tags import (
     PII_TAG_NAME,
     TARGET_TERM,
     attach_tag,
     attach_tags_by_rule,
     create_tag,
+    delete_tag,
     get_or_create_tag,
+    get_tag,
+    list_tags,
+    update_tag,
 )
+from auto_ontology.dal.tests.builders import Ontology
+from auto_ontology.store.cypher import MissingNodeError
 
 FILTERS = {"description": False, "synonyms": True, "objects": None}
 
 
-@pytest.fixture(scope="module", autouse=True)
-def require_schema():
-    if not os.environ.get("POSTGRES_USER"):
-        pytest.skip("POSTGRES_* not set")
-    try:
-        store().query_read("SELECT 1 FROM rule__tag LIMIT 1")
-    except Exception as exc:  # noqa: BLE001
-        pytest.skip(f"auto_ontology schema unavailable (alembic upgrade head): {exc}")
-
-
 @pytest.fixture
-def prefix():
+def prefix(ontology: Ontology) -> Iterator[str]:
     """A name prefix unique to this test, and its cleanup.
 
-    The rules go first: ``rule__tag`` cascades from both sides, so deleting the
-    tags would take the links with them and leave the rules tagless rather than
-    gone.
+    The rules go first: deleting a tag takes its place on every rule applying
+    it, which would leave the rules tagless rather than gone.
     """
     value = f"r-{uuid.uuid4().hex[:8]}"
     yield value
-    store().query_write(s.rule.delete().where(s.rule.c.name.like(f"%{value}%")))
-    store().query_write(s.tag.delete().where(s.tag.c.name.like(f"%{value}%")))
-    store().query_write(s.term.delete().where(s.term.c.name.like(f"%{value}%")))
+    for rule in list_rules(search=value):
+        delete_rule(rule["id"])
+    for tag in list_tags(search=value):
+        delete_tag(tag["id"])
 
 
 def _saved(prefix: str, *, name: str | None = None, tags: list[str]) -> str:
@@ -121,16 +112,13 @@ def _read(rule_id: str) -> dict:
     return next(rule for rule in list_rules() if rule["id"] == rule_id)
 
 
-def _term(prefix: str) -> str:
-    """Something for a tag to label, for the tests about emptying one.
-
-    A Term because it is the one target that hangs off nothing: the catalog
-    kinds would need a database, schema and table above them to be reached, and
-    what these tests care about is only whether a label exists.
-    """
-    return store().query_write(
-        s.term.insert().values(name=f"{prefix}-Order").returning(s.term.c.id)
-    )[0]["id"]
+def _term(ontology: Ontology, prefix: str) -> str:
+    """Something for a tag to label, for the tests about emptying one: what
+    these tests care about is only whether a label exists."""
+    schema = ontology.schema(ontology.database(f"{prefix}-db"))
+    return ontology.term(
+        f"{prefix}-Order", represents=[ontology.table(schema, "orders")]
+    )
 
 
 def test_a_saved_rule_reads_back_with_what_it_was_given(prefix) -> None:
@@ -170,9 +158,7 @@ def test_a_renamed_tag_reads_back_under_its_new_name(prefix) -> None:
     tag = create_tag(name=f"{prefix}-pii")
     rule_id = _saved(prefix, tags=[tag["id"]])
 
-    store().query_write(
-        s.tag.update().where(s.tag.c.id == tag["id"]).values(name=f"{prefix}-gdpr")
-    )
+    update_tag(tag_id=tag["id"], name=f"{prefix}-gdpr")
 
     assert _read(rule_id)["tags"][0]["name"] == f"{prefix}-gdpr"
 
@@ -192,14 +178,16 @@ def test_a_deleted_tag_leaves_the_rules_that_applied_it(prefix) -> None:
     dropped = create_tag(name=f"{prefix}-dropped")
     rule_id = _saved(prefix, tags=[kept["id"], dropped["id"]])
 
-    store().query_write(s.tag.delete().where(s.tag.c.id == dropped["id"]))
+    delete_tag(dropped["id"])
 
     assert [tag["id"] for tag in _read(rule_id)["tags"]] == [kept["id"]]
 
 
 def test_a_tag_that_is_not_a_tag_saves_no_rule(prefix) -> None:
     """The transaction: a rule row that outlived its tags would apply nothing."""
-    with pytest.raises(IntegrityError):
+    # RonDB's foreign key raised IntegrityError, relate raises MissingNodeError
+    # (test_a_rule_applying_a_tag_twice_or_a_missing_one_is_refused_whole).
+    with pytest.raises((IntegrityError, MissingNodeError)):
         _saved(prefix, tags=["not-a-tag"])
 
     assert [rule for rule in list_rules() if prefix in rule["name"]] == []
@@ -420,17 +408,23 @@ def test_keeping_the_tags_of_an_id_that_is_not_a_rule_is_reported_too(prefix) ->
     assert delete_rule(str(uuid.uuid4()), keep_tags=True) is False
 
 
-def test_deleting_a_rule_takes_its_tag_links_with_it(prefix) -> None:
-    """``rule__tag`` cascades, so no link outlives the rule that held it."""
+def test_deleting_a_rule_takes_its_tag_links_with_it(prefix, ontology) -> None:
+    """No link outlives the rule that held it: the tag, kept by a label of
+    its own, is applied by no rule afterwards."""
     tag = create_tag(name=f"{prefix}-pii")
-    rule_id = _saved(prefix, tags=[tag["id"]])
+    attach_tag(
+        tag_id=tag["id"],
+        kind=TARGET_TERM,
+        item_id=_term(ontology, prefix),
+        tagged_by="user-1",
+    )
+    rule_id = _saved(prefix, name=f"{prefix}-links", tags=[tag["id"]])
 
     delete_rule(rule_id)
 
-    assert (
-        store().query_read(s.rule__tag.select().where(s.rule__tag.c.rule_id == rule_id))
-        == []
-    )
+    assert get_tag(tag["id"]) is not None
+    assert list_rules(search=tag["name"]) == []
+    assert count_rules(search=tag["name"]) == 0
 
 
 def test_deleting_a_rule_takes_a_tag_it_leaves_labelling_nothing(prefix) -> None:
@@ -439,7 +433,7 @@ def test_deleting_a_rule_takes_a_tag_it_leaves_labelling_nothing(prefix) -> None
 
     delete_rule(_saved(prefix, tags=[tag["id"]]))
 
-    assert store().query_read(s.tag.select().where(s.tag.c.id == tag["id"])) == []
+    assert get_tag(tag["id"]) is None
 
 
 def test_deleting_a_rule_leaves_the_system_pii_tag(prefix) -> None:
@@ -448,13 +442,13 @@ def test_deleting_a_rule_leaves_the_system_pii_tag(prefix) -> None:
 
     delete_rule(_saved(prefix, tags=[pii["id"]]))
 
-    assert store().query_read(s.tag.select().where(s.tag.c.id == pii["id"]))
+    assert get_tag(pii["id"]) is not None
 
 
-def test_deleting_a_rule_takes_the_tag_it_had_labelled_with(prefix) -> None:
+def test_deleting_a_rule_takes_the_tag_it_had_labelled_with(prefix, ontology) -> None:
     """The cascade empties the tag, and the tag then follows the labels."""
     tag = create_tag(name=f"{prefix}-pii")
-    term = _term(prefix)
+    term = _term(ontology, prefix)
     rule_id = _saved(prefix, tags=[tag["id"]])
     attach_tags_by_rule(
         rule_id=rule_id, tag_ids=[tag["id"]], targets=[(TARGET_TERM, term)]
@@ -462,18 +456,20 @@ def test_deleting_a_rule_takes_the_tag_it_had_labelled_with(prefix) -> None:
 
     delete_rule(rule_id)
 
-    assert store().query_read(s.tag.select().where(s.tag.c.id == tag["id"])) == []
+    assert get_tag(tag["id"]) is None
 
 
-def test_deleting_a_rule_leaves_a_tag_that_still_labels_something(prefix) -> None:
+def test_deleting_a_rule_leaves_a_tag_that_still_labels_something(
+    prefix, ontology
+) -> None:
     """The vocabulary is only the rule's to take back as far as it reached."""
     tag = create_tag(name=f"{prefix}-pii")
-    term = _term(prefix)
+    term = _term(ontology, prefix)
     attach_tag(tag_id=tag["id"], kind=TARGET_TERM, item_id=term, tagged_by="user-1")
 
     delete_rule(_saved(prefix, tags=[tag["id"]]))
 
-    assert store().query_read(s.tag.select().where(s.tag.c.id == tag["id"]))
+    assert get_tag(tag["id"]) is not None
 
 
 def test_deleting_a_rule_leaves_a_tag_another_rule_applies(prefix) -> None:
@@ -483,14 +479,14 @@ def test_deleting_a_rule_leaves_a_tag_another_rule_applies(prefix) -> None:
 
     delete_rule(_saved(prefix, name=f"{prefix}-one", tags=[tag["id"]]))
 
-    assert store().query_read(s.tag.select().where(s.tag.c.id == tag["id"]))
+    assert get_tag(tag["id"]) is not None
     assert [applied["id"] for applied in _read(kept)["tags"]] == [tag["id"]]
 
 
-def test_keeping_the_tags_keeps_the_tag_itself(prefix) -> None:
+def test_keeping_the_tags_keeps_the_tag_itself(prefix, ontology) -> None:
     """Nothing was emptied, so nothing is cleaned up: the labels are still on."""
     tag = create_tag(name=f"{prefix}-pii")
-    term = _term(prefix)
+    term = _term(ontology, prefix)
     rule_id = _saved(prefix, tags=[tag["id"]])
     attach_tags_by_rule(
         rule_id=rule_id, tag_ids=[tag["id"]], targets=[(TARGET_TERM, term)]
@@ -498,7 +494,7 @@ def test_keeping_the_tags_keeps_the_tag_itself(prefix) -> None:
 
     delete_rule(rule_id, keep_tags=True)
 
-    assert store().query_read(s.tag.select().where(s.tag.c.id == tag["id"]))
+    assert get_tag(tag["id"]) is not None
 
 
 def test_deleting_one_rule_leaves_another_that_applies_the_same_tag(prefix) -> None:

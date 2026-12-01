@@ -371,8 +371,8 @@ def _all_bridge_sourced(sql_attr_hits: list[dict]) -> bool:
     they are always structurally relevant when retrieved. Skipping the LLM
     filter for a pure-bridge batch avoids its latency; any other source (or
     an empty/mixed batch) still goes through the filter as usual. ``source``
-    rides along on the hit's own VDB metadata (see ``embed_docs_into_vdb``),
-    so this needs no extra lookup.
+    rides along on the hit's own metadata (the SqlAttribute renderer of
+    :mod:`auto_ontology.vectors.render`), so this needs no extra lookup.
     """
     if not sql_attr_hits:
         return False

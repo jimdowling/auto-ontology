@@ -1,114 +1,139 @@
-# SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES.
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
 # All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""UI-managed database connections.
+"""The ontology's sources on the relate store: the Hopsworks data sources its
+catalog is read from.
 
-Connection metadata lives on the catalog database row, so the UI connection and
-the catalog database are the same record and cannot drift apart. A database is a
-UI-managed connection when it has a ``connection`` value; the catalog name
-doubles as the connection's identity.
+A source is the ``connection`` property of its ``Database`` node, so the
+source and the catalog database are one node and cannot drift apart; the
+database name is the source's identity. ``connection`` holds, as JSON text::
+
+    {"data_source": <Hopsworks data source name>,
+     "schemas": [<schema to ingest>, ...],   # empty: every schema
+     "table_regex": <regex a table name must match> | None}
+
+and never credentials: a connector reads those from the data source with the
+caller's Hopsworks identity when it is built.
+
+A source is a fact a person establishes, on the Sources page, or that
+``ontology.yaml`` lists for a new system. The writes here stamp what the
+binding and its :func:`~auto_ontology.store.provenance.source` block say:
+a person's request, or the seeding's block around them.
 """
 
 from __future__ import annotations
 
 import json
-import logging
+from collections.abc import Mapping
 from typing import Any
 
-from sqlalchemy import select, update
-from sqlalchemy.dialects.postgresql import insert
+from auto_ontology.catalog.table_filter import compile_pattern
+from auto_ontology.store import cypher, graph_schema
 
-from auto_ontology.connectors.vault import read_secret
-from auto_ontology.dal import schema as s
-from auto_ontology.dal.session import store
+SOURCE_KEYS = frozenset({"data_source", "schemas", "table_regex"})
 
-logger = logging.getLogger(__name__)
+_MODEL = graph_schema.node(graph_schema.DATABASE)
+_connection = _MODEL.property("connection").decode
+
+
+def _source(raw: Mapping[str, Any]) -> dict[str, Any]:
+    """*raw* as a stored source. Raises ``ValueError`` on any other key, which
+    is what keeps a host, user or password off the node."""
+    unknown = set(raw) - SOURCE_KEYS
+    if unknown:
+        raise ValueError(
+            f"a source holds only {sorted(SOURCE_KEYS)}, not {sorted(unknown)}: "
+            "credentials come from the Hopsworks data source"
+        )
+    data_source = raw.get("data_source")
+    if not isinstance(data_source, str) or not data_source.strip():
+        raise ValueError("a source needs the name of a Hopsworks data source")
+    schemas = raw.get("schemas") or []
+    if not isinstance(schemas, list) or not all(
+        isinstance(name, str) for name in schemas
+    ):
+        raise ValueError("a source's schemas are a list of schema names")
+    table_regex = raw.get("table_regex") or None
+    compile_pattern(table_regex, field="table_regex")
+    return {
+        "data_source": data_source.strip(),
+        "schemas": [name.strip() for name in schemas if name.strip()],
+        "table_regex": table_regex,
+    }
 
 
 def list_connections() -> list[dict[str, Any]]:
-    """Every catalog database's resolved connection.
+    """Every source, ordered by database name.
 
-    Vault wins when it holds a secret for the database name; otherwise the
-    stored value is used. Databases with neither are skipped, which is what
-    makes this "connections" rather than "databases" — an ingested catalog with
-    no UI connection has nothing to return.
+    Each is the stored ``{"data_source", "schemas", "table_regex"}`` plus
+    ``database_name``. A database with no source, such as one a model import
+    created, is skipped.
     """
-    connections: list[dict[str, Any]] = []
-    for row in store().query_read(
-        select(s.catalog_database.c.name, s.catalog_database.c.connection).order_by(
-            s.catalog_database.c.name
+    return [
+        {**_connection(row["connection"]), "database_name": row["name"]}
+        for row in cypher.read(
+            "MATCH (d:Database) WHERE d.connection IS NOT NULL\n"
+            "RETURN d.name AS name, d.connection AS connection\n"
+            "ORDER BY name"
         )
-    ):
-        secret = read_secret(str(row["name"]))
-        if secret:
-            connections.append(secret)
-            continue
-        stored = row["connection"]
-        if stored:
-            # jsonb here, a JSON *string* on the graph node. Callers get the
-            # object either way, so decoding a string keeps a database written
-            # before this column existed readable.
-            connections.append(
-                json.loads(stored) if isinstance(stored, str) else stored
-            )
-    return connections
+    ]
 
 
 def insert_connection(
     *,
-    connection: str,
+    connection: str | Mapping[str, Any],
     database_name: str,
 ) -> dict[str, Any]:
-    """Attach connection metadata to the catalog database, creating it if needed.
+    """Set the source of a catalog database, creating the ``Database`` node if
+    needed, and return the node's row.
 
-    Creating it matters: a connection is normally configured *before* anything
-    is ingested, so there is usually no database row to attach to yet.
+    Creating it matters: a source is normally configured *before* anything is
+    ingested, so there is usually no database to attach to yet. *connection*
+    is the source as a mapping or its JSON text. Raises ``ValueError`` when it
+    is not a valid source (see the module docstring), before anything is
+    written. Setting the source a database already has changes nothing, its
+    provenance included.
     """
-    # An empty string means "no connection JSON on the row" -- the Vault path
-    # writes the credentials to Vault and deliberately keeps them off the
-    # catalog. `json.loads("")` raises, and because the Vault write happens
-    # first, the secret was already stored when the insert 500s: no
-    # catalog_database row, so the connection is invisible to list_connections
-    # and cannot be ingested.
-    payload = json.loads(connection) if connection and connection.strip() else None
-    statement = insert(s.catalog_database).values(
-        name=database_name, connection=payload
+    raw = json.loads(connection) if isinstance(connection, str) else connection
+    if not isinstance(raw, Mapping):
+        raise ValueError("a source is a JSON object")
+    source = _source(raw)
+    database_id = cypher.merge_node(
+        _MODEL,
+        {"name": database_name, "connection": source},
+        on_match={"connection": source},
     )
-    rows = store().query_write(
-        statement.on_conflict_do_update(
-            index_elements=[s.catalog_database.c.name],
-            set_={"connection": statement.excluded.connection},
-        ).returning(s.catalog_database)
+    rows = cypher.read(
+        "MATCH (d:Database {id: $id}) RETURN properties(d) AS p", id=database_id
     )
-    return dict(rows[0])
+    return _MODEL.row(rows[0]["p"])
 
 
 def clear_connection(*, database_name: str) -> None:
-    """Detach connection metadata from the catalog database.
+    """Detach the source from the catalog database.
 
-    The counterpart to :func:`insert_connection`, and the write that actually
-    makes a database stop being a connection — "connections" are exactly the
-    catalog rows carrying a connection value.
-
-    The row itself stays. ``catalog_schema`` cascades off it, so deleting it
-    here would drop the ingested catalog while leaving behind the semantic rows
-    and pgvector embeddings that are identified *through* it — the half-state
-    :func:`auto_ontology.dal.reset.delete_all_data` orders its own deletes to avoid.
-    Tearing the graph down is that function's job.
+    The counterpart to :func:`insert_connection`, and the write that makes a
+    database stop being a source. The ``Database`` node stays, with the
+    catalog under it: tearing that down is a reset's job. A database that
+    does not exist, or has no source, is left as it is.
     """
-    store().query_write(
-        update(s.catalog_database)
-        .where(s.catalog_database.c.name == database_name)
-        .values(connection=None)
+    cypher.write(
+        "MATCH (d:Database {name: $name})\n"
+        + cypher.changing("d", "REMOVE d.connection"),
+        name=database_name,
     )
 
 
 def verify_connectivity() -> None:
-    """Probe the store. Raises if it is unreachable.
+    """Probe the graph bound to the calling context with the cheapest read
+    there is.
 
-    Backs the health endpoint, so it must fail rather than report healthy — the
-    ``SELECT 1`` is deliberately the cheapest statement that still proves a
-    connection can be checked out of the pool and used.
+    Backs the health endpoint, so it fails rather than report healthy: raises
+    :class:`~auto_ontology.store.context.GraphNotBoundError` when the caller
+    bound no graph, and relate's error when the bound store does not answer.
+    RonDB, which still holds the operational tables, is not probed here.
     """
-    store().query_read("SELECT 1")
+    rows = cypher.read("RETURN 1 AS ok")
+    if not rows or rows[0]["ok"] != 1:
+        raise RuntimeError("the graph answered a probe with nothing")

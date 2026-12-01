@@ -71,17 +71,13 @@ def _stubbed(monkeypatch: MonkeyPatch) -> None:
     )
 
 
-def _run(embedder: Any = None) -> None:
-    visit_enter.process_table(
-        TABLE, CTX, domain_summary=None, embedder=embedder, database_name="mydb"
-    )
+def _run() -> None:
+    visit_enter.process_table(TABLE, CTX, domain_summary=None, database_name="mydb")
 
 
 def test_each_step_is_logged(_stubbed: None, caplog: LogCaptureFixture) -> None:
-    embedder = SimpleNamespace(embed_term=lambda *_a: None)
-
     with caplog.at_level(logging.INFO, logger="auto_ontology.semantic.visit_enter"):
-        _run(embedder)
+        _run()
 
     messages = [record.getMessage() for record in caplog.records]
 
@@ -104,10 +100,8 @@ def test_each_step_is_logged(_stubbed: None, caplog: LogCaptureFixture) -> None:
 def test_steps_are_logged_in_pipeline_order(
     _stubbed: None, caplog: LogCaptureFixture
 ) -> None:
-    embedder = SimpleNamespace(embed_term=lambda *_a: None)
-
     with caplog.at_level(logging.INFO, logger="auto_ontology.semantic.visit_enter"):
-        _run(embedder)
+        _run()
 
     starts = [m for m in (r.getMessage() for r in caplog.records) if m.endswith("…")]
     order = [
@@ -124,20 +118,19 @@ def test_steps_are_logged_in_pipeline_order(
 def test_unreadable_pii_tags_skip_the_inline_embed(
     _stubbed: None, monkeypatch: MonkeyPatch, caplog: LogCaptureFixture
 ) -> None:
-    """The embed reads catalog sample_values, so unknown PII tags skip it."""
+    """The vectors' text reads catalog sample_values, so unknown PII tags
+    skip the refresh."""
 
     def _unreadable(_ids: list[str]) -> set[str]:
         raise RuntimeError("store down")
 
     monkeypatch.setattr(visit_enter, "pii_tagged_column_ids", _unreadable)
     embedded: list[Any] = []
-    embedder = SimpleNamespace(embed_term=lambda *a: embedded.append(a))
+    monkeypatch.setattr(visit_enter.bound_vectors, "refresh", embedded.append)
     ctx = {"columns": [{"id": "c1", "name": "status"}], "fks": []}
 
     with caplog.at_level(logging.INFO, logger="auto_ontology.semantic.visit_enter"):
-        visit_enter.process_table(
-            TABLE, ctx, domain_summary=None, embedder=embedder, database_name="mydb"
-        )
+        visit_enter.process_table(TABLE, ctx, domain_summary=None, database_name="mydb")
 
     assert embedded == []
     messages = [record.getMessage() for record in caplog.records]
@@ -182,14 +175,11 @@ def test_sql_attribute_extraction_runs_last_when_enabled(
         "_extract_sql_attrs_for_terms",
         lambda *_a, **_k: (["Margin"], []),
     )
-    embedder = SimpleNamespace(embed_term=lambda *_a: None)
-
     with caplog.at_level(logging.INFO, logger="auto_ontology.semantic.visit_enter"):
         result = visit_enter.process_table(
             TABLE,
             CTX,
             domain_summary=None,
-            embedder=embedder,
             database_name="mydb",
             extract_table_sql_attributes=True,
         )

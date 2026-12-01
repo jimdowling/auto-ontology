@@ -27,10 +27,10 @@ from auto_ontology.utils.embedding import (
     _embed_frame,
     _is_fatal,
     _embed_with_retry,
-    batch_embed,
-    embed_rows,
+    batch_embed_chunks,
     embed_texts,
 )
+from auto_ontology.vectors.store import DimensionError
 
 Handler = Callable[[httpx.Request], httpx.Response]
 
@@ -107,6 +107,30 @@ def test_the_request_carries_the_nvidia_fields(endpoint, input_type: str) -> Non
         "truncate": "END",
         "modality": "text",
     }
+
+
+def test_embed_dimensions_asks_the_model_for_that_many(
+    endpoint, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen = endpoint(_ok)
+    monkeypatch.delenv("EMBED_DIMENSIONS", raising=False)
+    embed_texts(["orders"], _params(), "passage")
+    monkeypatch.setenv("EMBED_DIMENSIONS", "2")
+    embed_texts(["orders"], _params(), "passage")
+
+    unsized, sized = (json.loads(request.content) for request in seen)
+    assert "dimensions" not in unsized
+    assert sized["dimensions"] == 2
+
+
+def test_a_vector_of_another_length_than_asked_for_is_refused_at_once(
+    endpoint, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    endpoint(_ok)
+    monkeypatch.setenv("EMBED_DIMENSIONS", "1024")
+
+    with pytest.raises(DimensionError, match="answered 2 dimensions, 1024"):
+        embed_texts(["orders"], _params(), "passage")
 
 
 @pytest.mark.parametrize("input_type", ["passage", "query"])
@@ -312,49 +336,9 @@ def test_embed_frame_reports_a_failure_instead_of_raising(endpoint) -> None:
 
 def test_empty_rows_short_circuit_without_calling_the_endpoint(endpoint) -> None:
     seen = endpoint(_ok)
-    assert batch_embed([], _params()).empty
-    assert batch_embed(pd.DataFrame(), _params()).empty
+    assert list(batch_embed_chunks([], _params())) == []
+    assert list(batch_embed_chunks(pd.DataFrame(), _params())) == []
     assert seen == []
-
-
-def test_batch_embed_returns_every_row(endpoint) -> None:
-    endpoint(_ok)
-    out = batch_embed(_rows("a", "b", "c"), _params())
-    assert [m["id"] for m in out["metadata"]] == ["a", "b", "c"]
-    assert all(m["embedding"] for m in out["metadata"])
-
-
-def test_embed_rows_keeps_only_the_embedded_rows(endpoint) -> None:
-    endpoint(_ok)
-    out = embed_rows(_rows("a", " "), _params(), what="Thing")
-    assert [r["metadata"]["id"] for r in out] == ["a"]
-
-
-def test_embed_rows_raises_when_the_endpoint_fails(endpoint) -> None:
-    endpoint(lambda request: httpx.Response(401, json={"error": "bad key"}))
-    with pytest.raises(RuntimeError, match="Thing"):
-        embed_rows(_rows("a"), _params(), what="Thing")
-
-
-def test_embed_rows_is_bounded_for_interactive_callers(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A save in a request handler must fail in about a minute, not an hour."""
-    seen: list[dict] = []
-
-    def _embed(texts: list[str], params: Any, input_type: str, **kw: Any) -> list:
-        seen.append(kw)
-        return [[0.5] for _ in texts]
-
-    monkeypatch.setattr(embedding, "embed_texts", _embed)
-    embed_rows(_rows("a"), _params(), what="Thing")
-    assert seen == [{"timeout": 60.0, "retries": 1}]
-
-
-def test_embed_rows_raises_when_nothing_embeds(endpoint) -> None:
-    endpoint(_ok)
-    with pytest.raises(RuntimeError, match="0/1 Thing"):
-        embed_rows(_rows(" "), _params(), what="Thing")
 
 
 # ---------------------------------------------------------------------------

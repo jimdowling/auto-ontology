@@ -92,7 +92,7 @@ def test_fill_stores_only_undocumented_columns_and_refreshes_them() -> None:
             return_value={"amount": "Total paid.", "note": "Free-text remark."},
         ) as generate,
         patch(f"{_MODULE}.store_column_descriptions", return_value=["c2"]) as store,
-        patch(f"{_MODULE}.refresh_catalog_embeddings") as refresh,
+        patch(f"{_MODULE}.bound_vectors.refresh") as refresh,
     ):
         written = fill_missing_column_descriptions("t1", columns)
 
@@ -104,7 +104,7 @@ def test_fill_stores_only_undocumented_columns_and_refreshes_them() -> None:
     assert written == ["amount"]
     assert columns[1]["description"] == "Total paid."
     assert columns[2]["description"] == "note"
-    refresh.assert_called_once_with(["c2", "t1"])
+    refresh.assert_called_once_with({"Column": ["c2"]}, dependents=True)
 
 
 def test_fill_without_undocumented_columns_calls_nothing() -> None:

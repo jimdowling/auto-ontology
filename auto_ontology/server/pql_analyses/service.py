@@ -21,13 +21,15 @@ from auto_ontology.dal.pql_analyses import (
     PqlAnalysisPqlConflict,
     count_pql_analyses,
     delete_pql_analysis_node,
-    embed_pql_analyses,
     find_pql_analysis_by_name,
     find_pql_analysis_by_pql,
     get_pql_analysis_by_id,
     list_pql_analyses,
     upsert_pql_analysis_node,
 )
+from auto_ontology.server import graph_binding
+from auto_ontology.vectors import bound as bound_vectors
+from auto_ontology.vectors import render
 
 logger = logging.getLogger(__name__)
 
@@ -42,14 +44,11 @@ __all__ = [
 ]
 
 
-def _embed(analysis_id: str) -> None:
-    from auto_ontology.utils import get_embed_params
-    from auto_ontology.vdb import get_semantic_vdb
-
-    embed_pql_analyses(
-        embed_params=get_embed_params(),
-        vdb=get_semantic_vdb(),
-        analysis_id=analysis_id,
+def _refresh_vector(analysis_id: str) -> None:
+    """Once the write is accepted, the analysis's vector is refreshed, or
+    deleted when the analysis is gone."""
+    graph_binding.after_commit(
+        lambda: bound_vectors.refresh({render.PQL_ANALYSIS: [analysis_id]})
     )
 
 
@@ -80,7 +79,7 @@ def create_pql_analysis(
 
     analysis_id = str(uuid.uuid4())
     upsert_pql_analysis_node(analysis_id, name, description, pql)
-    _embed(analysis_id)
+    _refresh_vector(analysis_id)
 
     return {"id": analysis_id, "name": name, "description": description, "pql": pql}
 
@@ -114,11 +113,7 @@ def update_pql_analysis(
         )
 
     upsert_pql_analysis_node(analysis_id, name, description, pql)
-
-    from auto_ontology.vdb import get_semantic_vdb
-
-    get_semantic_vdb().delete_by_id(analysis_id)
-    _embed(analysis_id)
+    _refresh_vector(analysis_id)
 
     return {"id": analysis_id, "name": name, "description": description, "pql": pql}
 
@@ -132,9 +127,6 @@ def delete_pql_analysis(analysis_id: str) -> dict[str, str] | None:
         return None
 
     delete_pql_analysis_node(analysis_id)
-
-    from auto_ontology.vdb import get_semantic_vdb
-
-    get_semantic_vdb().delete_by_id(analysis_id)
+    _refresh_vector(analysis_id)
 
     return {"id": analysis_id}

@@ -4,23 +4,43 @@
 
 """Auto Ontology data access layer, organised by topic.
 
-Each module is the single source of truth for a domain:
-  datasources     — Database / Schema / Table / Column catalog
-  terms           — Term CRUD and synonym reads (semantic compilation)
-  attributes      — ColumnAttribute, SEMANTIC_FK, join path traversal
-  custom_analyses — CustomAnalysis and its SQL
-  sql_attributes  — SqlAttribute and its SQL
-  connections     — UI-managed database connection metadata
-  reset           — Deleting a database's catalog/semantic rows and embeddings
-  candidates      — Vector-hit enrichment at retrieval time
-  exploration     — The data- and semantic-layer Exploration graphs
-  search          — Fulltext global search across catalog and semantic rows
-  users           — Zone-scope helpers. Accounts live in Prisma's tables, not here.
-  groups          — User groups and their membership. Accounts stay in Prisma;
-                    a membership stores the Better Auth id with no foreign key.
+The ontology is a relate graph store (:mod:`auto_ontology.store`), which the
+domain modules below reach through :mod:`auto_ontology.store.context` and
+:mod:`auto_ontology.store.cypher` only (``README.md`` says how to write one);
+RonDB keeps the operational tables. Each module is the single source of truth
+for a domain:
+  datasources       — Database / Schema / Table / Column catalog
+  terms             — Term CRUD and synonym reads (semantic compilation)
+  attributes        — ColumnAttribute, SEMANTIC_FK, join path traversal
+  custom_analyses   — CustomAnalysis and its SQL
+  pql_analyses      — PqlAnalysis, a question paired with a KumoRFM PQL query
+  sql_attributes    — SqlAttribute and its SQL
+  connections       — The ontology's sources: the Hopsworks data source each
+                      catalog database is read from, never its credentials
+  reset             — Deleting a database's catalog/semantic rows and embeddings
+  candidates        — Vector-hit enrichment at retrieval time
+  exploration       — The data- and semantic-layer Exploration graphs
+  model_interchange — Model YAML export and import
+  search            — Substring global search across catalog and semantic rows
+  settings          — Configuration flags, acronyms and custom prompts
+  users             — Zone-scope helpers. Accounts are Hopsworks project members.
+  groups            — User groups and their membership; a membership stores a
+                      Hopsworks username with no foreign key.
 
-``schema`` holds the SQLAlchemy Core table metadata and ``session`` the pooled
-engine; everything else queries through them.
+  entity_columns    — Which columns name entities of which Term (``NAMES``)
+  owners            — Which node an edit is about, and its owner id
+  pii               — The ``PII`` tag carried onto attributes, values withheld
+  rules             — Saved searches and the tags they apply
+  tags              — Tags and the objects they label
+  term_families     — Families of Terms, one per schema version
+  zones             — Named grants of databases, schemas and tables
+
+The operational tables are RonDB's: ``schema`` holds their SQLAlchemy Core
+metadata, ``session`` the pooled engine, ``ops`` the write idioms MySQL lacks
+(``RETURNING``, targeted upserts), ``migrations`` the recorded schema steps and
+``schema_version`` the check of them; ``settings`` keeps its configurations
+and prompts there, and lists the questions' analytics from the chat files
+(:mod:`auto_ontology.infra.chat_files`).
 """
 
 from __future__ import annotations

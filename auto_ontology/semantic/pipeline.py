@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import threading
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from types import TracebackType
 
@@ -22,13 +23,45 @@ from auto_ontology.infra.feature_flags import (
 )
 from auto_ontology.semantic.cancellation import is_cancelled
 from auto_ontology.semantic.domain import DomainSummary, load_domain_summary
-from auto_ontology.semantic.embed import SemanticEmbedder
 from auto_ontology.semantic.models import ProcessTableResult
 from auto_ontology.semantic.visit_enter import process_table, reset_sampling_breaker
+from auto_ontology.store.context import carry
 
 logger = logging.getLogger(__name__)
 
 _WORKERS = 3
+
+# Returned by a table worker whose processing raised, so the run can tell a
+# failed table from one it skipped on purpose (no columns, or cancelled).
+_FAILED = object()
+
+
+class TableCompilationError(RuntimeError):
+    """One or more tables raised during :func:`compile_semantic_layer`.
+
+    Raised only after every table has had its turn, so one bad table still
+    does not stop the others. It carries the count of tables that did compile,
+    so a caller can finish the stages that build on them before re-raising.
+
+    A later pass retries only tables with no Term. A table that raised after
+    its Term was written (``commit_terms`` writes the Term and its column links
+    separately) keeps a partial Term and is not retried; this error is what
+    reports it, but nothing here repairs it.
+    """
+
+    def __init__(self, failed_tables: list[str], compiled: int, total: int) -> None:
+        self.failed_tables = failed_tables
+        self.compiled = compiled
+        self.total = total
+        super().__init__(
+            f"{len(failed_tables)} of {total} table(s) failed to compile: "
+            f"{', '.join(failed_tables)}"
+        )
+
+
+def _qualified_name(table: dict) -> str:
+    schema = table.get("schema_name")
+    return f"{schema}.{table['name']}" if schema else table["name"]
 
 
 class _OrderedCommitQueue:
@@ -131,7 +164,7 @@ def compile_semantic_layer(
     database_name: str,
     *,
     domain_summary: DomainSummary | None = None,
-    embedder: SemanticEmbedder | None = None,
+    on_progress: Callable[[int, int], None] | None = None,
 ) -> int:
     """Run full taxonomy compilation over every table in the store.
 
@@ -139,6 +172,16 @@ def compile_semantic_layer(
     extraction run concurrently). Term commits run in canonical table order,
     making ownership of an unqualified colliding name deterministic while
     leaving the expensive LLM work parallel.
+
+    Returns the number of tables compiled. A table that raises does not stop
+    the others; once every table has run, :class:`TableCompilationError` is
+    raised naming the failed ones, so the pass is not reported as a success.
+
+    ``on_progress`` is called with the tables done and the tables to compile
+    (those without a Term), once before the first table and again as each
+    table finishes, whether it compiled, was skipped or failed. It runs in the
+    calling thread, never in a pool worker; what it raises propagates once the
+    tables already submitted have run.
     """
     # A warehouse that was unreachable during an earlier run in this worker
     # must not stay un-sampled for this one.
@@ -177,7 +220,7 @@ def compile_semantic_layer(
 
     def _process(
         table: dict, position: int, display_index: int
-    ) -> ProcessTableResult | None:
+    ) -> ProcessTableResult | object | None:
         commit_slot = _OrderedCommitSlot(commit_queue, position)
         table_name = table["name"]
         # Checked here rather than before submitting: every table is queued up
@@ -213,7 +256,6 @@ def compile_semantic_layer(
                 table,
                 ctx,
                 domain_summary=summary,
-                embedder=embedder,
                 database_name=database_name,
                 probe_distinct_values=is_probe_distinct_values,
                 probe_key_values=is_probe_key_values,
@@ -222,24 +264,26 @@ def compile_semantic_layer(
             )
         except Exception:
             logger.exception("Unexpected error processing table %s", table_name)
-            return None
+            return _FAILED
         finally:
             commit_slot.skip_if_unused()
 
     count = 0
+    failed_tables: list[str] = []
     sql_attr_failures: dict[str, list[str]] = {}
 
-    if embedder is not None:
-        embedder.vdb.create_index()
-
+    if on_progress is not None:
+        on_progress(0, len(tables))
     with ThreadPoolExecutor(max_workers=_WORKERS) as pool:
         futures = {
-            pool.submit(_process, table, position, position + 1): table
+            pool.submit(carry(_process), table, position, position + 1): table
             for position, table in enumerate(tables)
         }
-        for future in as_completed(futures):
+        for done, future in enumerate(as_completed(futures), start=1):
             result = future.result()
-            if result is not None:
+            if result is _FAILED:
+                failed_tables.append(_qualified_name(futures[future]))
+            elif result is not None:
                 count += 1
                 logger.debug(
                     "  terms=%s attrs=%s sql_attrs=%s",
@@ -248,10 +292,10 @@ def compile_semantic_layer(
                     result.sql_attr_names,
                 )
                 if result.sql_attr_failed_terms:
-                    table = futures[future]
-                    schema = table.get("schema_name")
-                    qualified = f"{schema}.{table['name']}" if schema else table["name"]
+                    qualified = _qualified_name(futures[future])
                     sql_attr_failures[qualified] = result.sql_attr_failed_terms
+            if on_progress is not None:
+                on_progress(done, len(tables))
 
     if sql_attr_failures:
         logger.error(
@@ -270,6 +314,17 @@ def compile_semantic_layer(
             count,
             len(tables),
         )
+    elif failed_tables:
+        logger.error(
+            "Compilation complete with failures — %d table(s) processed, %d failed: %s",
+            count,
+            len(failed_tables),
+            ", ".join(sorted(failed_tables)),
+        )
     else:
         logger.info("Compilation complete — %d table(s) processed", count)
+
+    if failed_tables:
+        # This pass must not be recorded as a success with tables missing.
+        raise TableCompilationError(sorted(failed_tables), count, len(tables))
     return count

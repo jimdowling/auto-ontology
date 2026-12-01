@@ -2,17 +2,13 @@
 // All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-'use client';
-
 import { useMemo } from 'react';
 import type { ChatMessage } from '@/types/chat';
-import { Button, CopyButton } from '@/common/Button';
-import { ButtonTheme, Size } from '@/enums/button';
+import { CopyButton } from '@/common/Button';
 import { formatDate } from '@/common/date';
 import { parseSqlResponse, type ParsedTable } from '@/lib/parseSqlResponse';
 import { SqlBlock } from '@/common/SqlBlock';
-import { Download } from '@/adapters/ui/icons';
-import { downloadCsvText, tableToCsv } from '@/components/ResultChart';
+import { AnswerSourcesSection } from './AnswerSourcesSection';
 import { DynamicTable } from './DynamicTable';
 import { FormattedContent } from './FormattedContent';
 
@@ -22,42 +18,18 @@ type QueryResultsSectionProps = {
 	sqlResponse: string | undefined;
 	parsedTable: ParsedTable | null;
 	singleCell: SingleCellResult | null;
-	timestamp: ChatMessage['timestamp'];
 	className?: string;
-};
-
-const exportTable = (table: ParsedTable, timestamp: ChatMessage['timestamp']) => {
-	const { filename, csv } = tableToCsv(
-		table,
-		`query-results-${formatDate(timestamp, 'YYYYMMDD-HHmm')}`,
-	);
-	downloadCsvText(filename, csv);
 };
 
 const QueryResultsSection = ({
 	sqlResponse,
 	parsedTable,
 	singleCell,
-	timestamp,
 	className,
 }: QueryResultsSectionProps) => (
 	<div className={className}>
-		<div className="mb-1 flex items-center justify-between">
-			<span className="text-xs font-medium text-secondary dark:text-zinc-400">
-				Query results
-			</span>
-			{parsedTable && (
-				<Button
-					theme={ButtonTheme.Secondary}
-					size={Size.SMALL}
-					iconPosition="left"
-					title="Download the Query Results as CSV"
-					onClick={() => exportTable(parsedTable, timestamp)}
-				>
-					<Download className="h-3.5 w-3.5" />
-					CSV
-				</Button>
-			)}
+		<div className="mb-1 text-xs font-medium text-secondary dark:text-zinc-400">
+			Query results
 		</div>
 		{!sqlResponse && <p className="text-xs italic text-secondary dark:text-zinc-500">null</p>}
 		{sqlResponse && singleCell && (
@@ -112,17 +84,19 @@ export const MessageBubble = ({ message }: MessageBubbleProps) => {
 	const showSql = !isUser && Boolean(message.sql) && !showCharts;
 	const showQueryResults = !isUser && !showCharts && Boolean(message.sqlResponse);
 	const showText = Boolean(message.content.trim());
+	const sources = isUser ? undefined : message.sources;
 
 	// Stretch assistant bubbles that carry SQL / charts / tables to the same
 	// width so Message 2 matches Message 1's SQL block.
-	const wideAssistant = !isUser && (showSql || showCharts || showQueryResults);
+	const wideAssistant =
+		!isUser && (showSql || showCharts || showQueryResults || Boolean(sources));
 
 	return (
 		<div className={`flex ${isUser ? 'justify-end' : 'justify-start'}`}>
 			<div
 				className={`max-w-[80%] rounded-2xl px-4 py-3 ${wideAssistant ? 'w-full' : ''} ${
 					isUser
-						? 'bg-[#76b900] text-white'
+						? 'bg-accent text-white'
 						: 'bg-zinc-100 text-heading dark:bg-zinc-800 dark:text-zinc-100'
 				}`}
 			>
@@ -148,10 +122,11 @@ export const MessageBubble = ({ message }: MessageBubbleProps) => {
 						sqlResponse={message.sqlResponse}
 						parsedTable={parsedTable}
 						singleCell={singleCellResult}
-						timestamp={message.timestamp}
 						className={showText || showSql ? 'mt-3' : undefined}
 					/>
 				)}
+
+				{sources && <AnswerSourcesSection sources={sources} className="mt-3" />}
 
 				<time className="mt-1.5 block text-right text-[10px] opacity-50">
 					{formatDate(message.timestamp, 'HH:mm')}

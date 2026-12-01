@@ -47,9 +47,11 @@ _ROOT = Path(__file__).resolve().parents[3]
 def replayed(request: pytest.FixtureRequest) -> runner.Replay:
     """The scenario, run against the store under test.
 
-    Skips only when no store is configured at all, and outside CI. With a
-    store, a missing fixture source is a failure: a write golden that quietly
-    did not run is the one outcome this suite exists to rule out.
+    Skips only when no store is configured at all, and outside CI: a write
+    golden that quietly did not run is the one outcome this suite exists to
+    rule out. The fixture's catalog is the recording
+    (``dev_tools/fixtures/recorded_catalog.py``), so no source database is
+    read.
 
     The scenario runs on a candidate of the session's graph, bound as a job
     for this fixture only (:mod:`dev_tools.fixtures.binding`) and discarded
@@ -59,10 +61,6 @@ def replayed(request: pytest.FixtureRequest) -> runner.Replay:
         if os.environ.get("CI"):
             pytest.fail("MYSQL_* not set in CI: the write golden would not run")
         pytest.skip("MYSQL_* not set; there is no store to replay against")
-    assert os.environ.get("CONNECTION_STRINGS"), (
-        "CONNECTION_STRINGS is not set, so the fixture sources cannot be read "
-        "and the write golden cannot run; see the Makefile's TEST_ENV"
-    )
     accepted = {name: entry["record"] for name, entry in GRAPH_ACCEPTED.items()}
     with binding.bound(request.getfixturevalue("_graph_session"), "golden-writes"):
         return runner.replay(ORACLE, accepted)

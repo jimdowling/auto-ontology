@@ -24,7 +24,7 @@ from types import SimpleNamespace
 from typing import Any
 from unittest import mock
 
-from dev_tools.fixtures import binding
+from dev_tools.fixtures import binding, seed_graph_fixture
 from dev_tools.fixtures.write_golden import scenario
 from dev_tools.fixtures.write_golden.normalise import (
     Binder,
@@ -49,7 +49,6 @@ def empty_store() -> None:
     """
     from auto_ontology.connectors.registry import invalidate_connectors_cache
     from auto_ontology.dal import groups, rules, settings, tags
-    from dev_tools.fixtures import seed_graph_fixture
 
     seed_graph_fixture.reset_graph()
     for rule in rules.list_rules():
@@ -222,12 +221,11 @@ class Run:
                 )
         return state, bound
 
-    def seed(self) -> dict[str, Any]:
-        """Build the fixture the read golden uses and return its whole state."""
-        from dev_tools.fixtures import seed_graph_fixture
-
+    def seed(self, source: seed_graph_fixture.Source = "recording") -> dict[str, Any]:
+        """Build the fixture the read golden uses, its catalog read from
+        *source*, and return its whole state."""
         empty_store()
-        seed_graph_fixture.build(reset=False)
+        seed_graph_fixture.build(reset=False, source=source)
         self._state, _ = self._observe()
         return self._state
 

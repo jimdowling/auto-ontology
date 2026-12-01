@@ -21,18 +21,28 @@ Two deliberate choices:
   embedding endpoint to build a fixture.
 
 The replay builds it on a candidate of the test session's graph, bound for
-the read golden alone and discarded afterwards (``test_golden.py``); with
-``CONNECTION_STRINGS`` naming the pagila and chinook sources.
+the read golden alone and discarded afterwards (``test_golden.py``).
+
+The catalog comes from the recording of what ingest takes from pagila and
+chinook (:mod:`dev_tools.fixtures.recorded_catalog`), so the fixture needs no
+source database. While the connectors exist it can also be read from the
+sources named in ``CONNECTION_STRINGS`` (``source="connectors"``), which is
+how the recording is checked against them
+(``auto_ontology/dal/tests/test_golden_fixture.py``).
 """
 
 from __future__ import annotations
 
 import logging
-import os
-from typing import Any
+from collections.abc import Iterator
+from typing import Any, Literal
 
 
 logger = logging.getLogger("dev_tools.fixtures.seed_graph_fixture")
+
+#: Where the catalog is read from: the recording, or the fixture databases
+#: through the connectors.
+Source = Literal["recording", "connectors"]
 
 
 # ---------------------------------------------------------------------------
@@ -40,23 +50,38 @@ logger = logging.getLogger("dev_tools.fixtures.seed_graph_fixture")
 # ---------------------------------------------------------------------------
 
 
-def ingest_catalog() -> None:
-    """Write both fixture databases' catalogs into the graph."""
-    from auto_ontology.catalog import ingest_catalog as write_catalog
+def catalogs(source: Source) -> Iterator[Any]:
+    """Each fixture database as ingest reads it, pagila then chinook, open
+    until the caller closes it. Only ``connectors`` imports a connector."""
+    if source == "recording":
+        from dev_tools.fixtures import recorded_catalog
+
+        for database in recorded_catalog.DATABASES:
+            yield recorded_catalog.load(database)
+        return
+
     from auto_ontology.connectors.registry import create_connector
+    from dev_tools.fixtures import record_catalog
 
-    raw = os.environ.get("CONNECTION_STRINGS", "")
-    connection_strings = [cs.strip() for cs in raw.split(",") if cs.strip()]
-    if not connection_strings:
-        raise SystemExit("CONNECTION_STRINGS is empty; nothing to ingest")
+    for connection_string in record_catalog.connection_strings():
+        yield create_connector(connection_string)
 
-    for connection_string in connection_strings:
-        connector = create_connector(connection_string)
+
+def ingest_catalog(source: Source = "recording") -> None:
+    """Write both fixture databases' catalogs into the graph.
+
+    Raises :class:`~dev_tools.fixtures.recorded_catalog.RecordingError` when
+    the recording lacks what ingest reads; with ``connectors``, exits when
+    ``CONNECTION_STRINGS`` names no source.
+    """
+    from auto_ontology.catalog import ingest_catalog as write_catalog
+
+    for catalog in catalogs(source):
         try:
-            logger.info("ingesting %s (%s)", connector.database_name, connector.dialect)
-            write_catalog(connector)
+            logger.info("ingesting %s (%s)", catalog.database_name, catalog.dialect)
+            write_catalog(catalog)
         finally:
-            connector.close()
+            catalog.close()
 
 
 # ---------------------------------------------------------------------------
@@ -459,7 +484,7 @@ def reset_graph() -> None:
     logger.info("store cleared")
 
 
-def build(*, reset: bool) -> None:
+def build(*, reset: bool, source: Source = "recording") -> None:
     """Write the fixture into the bound graph; ``reset`` empties it first.
 
     The caller stubs the embed calls and binds the graph
@@ -468,8 +493,8 @@ def build(*, reset: bool) -> None:
     if reset:
         reset_graph()
 
-    logger.info("ingesting catalogs...")
-    ingest_catalog()
+    logger.info("ingesting catalogs from the %s...", source)
+    ingest_catalog(source)
 
     logger.info("seeding terms...")
     term_ids = seed_terms()

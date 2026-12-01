@@ -53,6 +53,29 @@ drives `auto_ontology/connectors/sqlite.py` and a second sqlglot dialect through
 parsers, and carries a self-referencing FK (`Employee.ReportsTo`) that Pagila
 has nowhere.
 
+## The recorded catalog
+
+The goldens (`auto_ontology/dal/tests/test_golden.py`, `test_golden_writes.py`)
+do not read these databases. Their fixture's catalog is
+`dev_tools/fixtures/recorded/pagila.json` and `chinook.json`: the frames ingest
+takes from each database (tables, columns, views, query history, primary keys,
+foreign keys), its name and its dialect, one row per line. The query history
+is recorded without rows, since it is what the server ran lately and not part
+of a fixture.
+
+After changing a fixture database, record again and commit the files with the
+change:
+
+```bash
+make ndb-up
+CONNECTION_STRINGS="postgresql://auto_ontology:auto_ontology@127.0.0.1:55432/pagila,sqlite:///$PWD/dev_tools/fixtures/sql/chinook.sqlite" \
+  uv run --no-sync python -m dev_tools.fixtures.record_catalog
+```
+
+`auto_ontology/dal/tests/test_golden_fixture.py` fails while the files differ
+from what the connectors return, and compares the fixture built from the
+recording with the one built through the connectors.
+
 ## How `pagila.sql` was produced
 
 Not a verbatim upstream file. Reproduce with

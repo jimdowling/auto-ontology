@@ -17,11 +17,10 @@ ontology left RonDB: a change to DAL output that is *intended* edits
 ``golden/dal_reads.json`` in its own commit, beside the named case that pins
 it.
 
-The replay seeds the fixture itself, from the sources named in
-``CONNECTION_STRINGS`` (the pagila Postgres database and the chinook SQLite
-file), on a candidate of the session's graph that is discarded afterwards
-(``uv run --no-sync python -m dev_tools.fixtures.seed_fixtures`` builds the
-sources; pagila needs ``POSTGRES_*``).
+The replay seeds the fixture itself, its catalog from the recording of what
+ingest takes from pagila and chinook
+(``dev_tools/fixtures/recorded_catalog.py``), on a candidate of the session's
+graph that is discarded afterwards. It reads no source database.
 
 Results are normalised before comparison — ids become stable tokens, timestamps
 are redacted, and undirected edges are oriented consistently. See
@@ -54,9 +53,9 @@ def live(request: pytest.FixtureRequest) -> capture_dal_golden.Capture:
     """The captured reads; skips without a store, except in CI.
 
     Worth remembering as a shape: a skip guard naming the wrong dependency
-    turns a whole suite off silently, and still reports green. So with a
-    store, missing fixture sources are a failure, and in CI so is a missing
-    store.
+    turns a whole suite off silently, and still reports green. So in CI a
+    missing store is a failure, and with a store so is a recording that
+    lacks what the fixture needs.
 
     The fixture is seeded and read on a candidate of the session's graph,
     bound as a job for this fixture only (:mod:`dev_tools.fixtures.binding`)
@@ -66,10 +65,6 @@ def live(request: pytest.FixtureRequest) -> capture_dal_golden.Capture:
         if os.environ.get("CI"):
             pytest.fail("MYSQL_* not set in CI: the read golden would not run")
         pytest.skip("MYSQL_* not set; the golden fixture is unavailable")
-    assert os.environ.get("CONNECTION_STRINGS"), (
-        "CONNECTION_STRINGS is not set, so the fixture sources cannot be read "
-        "and the read golden cannot run; see the Makefile's TEST_ENV"
-    )
     from dev_tools.fixtures import binding
 
     with binding.bound(request.getfixturevalue("_graph_session"), "golden-reads"):

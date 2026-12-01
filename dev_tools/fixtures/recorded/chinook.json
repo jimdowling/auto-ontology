@@ -1,0 +1,132 @@
+{
+ "database_name": "chinook",
+ "dialect": "sqlite",
+ "frames": {
+  "tables": {
+   "columns": [["table_schema", "object"], ["table_name", "object"], ["table_type", "object"]],
+   "rows": [
+    ["main", "Album", "base table"],
+    ["main", "Artist", "base table"],
+    ["main", "Customer", "base table"],
+    ["main", "Employee", "base table"],
+    ["main", "Genre", "base table"],
+    ["main", "Invoice", "base table"],
+    ["main", "InvoiceLine", "base table"],
+    ["main", "MediaType", "base table"],
+    ["main", "Playlist", "base table"],
+    ["main", "PlaylistTrack", "base table"],
+    ["main", "Track", "base table"]
+   ]
+  },
+  "columns": {
+   "columns": [["table_schema", "object"], ["table_name", "object"], ["column_name", "object"], ["data_type", "object"], ["is_nullable", "bool"], ["ordinal_position", "int64"]],
+   "rows": [
+    ["main", "Album", "AlbumId", "INTEGER", false, 1],
+    ["main", "Album", "Title", "NVARCHAR(160)", false, 2],
+    ["main", "Album", "ArtistId", "INTEGER", false, 3],
+    ["main", "Artist", "ArtistId", "INTEGER", false, 1],
+    ["main", "Artist", "Name", "NVARCHAR(120)", true, 2],
+    ["main", "Customer", "CustomerId", "INTEGER", false, 1],
+    ["main", "Customer", "FirstName", "NVARCHAR(40)", false, 2],
+    ["main", "Customer", "LastName", "NVARCHAR(20)", false, 3],
+    ["main", "Customer", "Company", "NVARCHAR(80)", true, 4],
+    ["main", "Customer", "Address", "NVARCHAR(70)", true, 5],
+    ["main", "Customer", "City", "NVARCHAR(40)", true, 6],
+    ["main", "Customer", "State", "NVARCHAR(40)", true, 7],
+    ["main", "Customer", "Country", "NVARCHAR(40)", true, 8],
+    ["main", "Customer", "PostalCode", "NVARCHAR(10)", true, 9],
+    ["main", "Customer", "Phone", "NVARCHAR(24)", true, 10],
+    ["main", "Customer", "Fax", "NVARCHAR(24)", true, 11],
+    ["main", "Customer", "Email", "NVARCHAR(60)", false, 12],
+    ["main", "Customer", "SupportRepId", "INTEGER", true, 13],
+    ["main", "Employee", "EmployeeId", "INTEGER", false, 1],
+    ["main", "Employee", "LastName", "NVARCHAR(20)", false, 2],
+    ["main", "Employee", "FirstName", "NVARCHAR(20)", false, 3],
+    ["main", "Employee", "Title", "NVARCHAR(30)", true, 4],
+    ["main", "Employee", "ReportsTo", "INTEGER", true, 5],
+    ["main", "Employee", "BirthDate", "DATETIME", true, 6],
+    ["main", "Employee", "HireDate", "DATETIME", true, 7],
+    ["main", "Employee", "Address", "NVARCHAR(70)", true, 8],
+    ["main", "Employee", "City", "NVARCHAR(40)", true, 9],
+    ["main", "Employee", "State", "NVARCHAR(40)", true, 10],
+    ["main", "Employee", "Country", "NVARCHAR(40)", true, 11],
+    ["main", "Employee", "PostalCode", "NVARCHAR(10)", true, 12],
+    ["main", "Employee", "Phone", "NVARCHAR(24)", true, 13],
+    ["main", "Employee", "Fax", "NVARCHAR(24)", true, 14],
+    ["main", "Employee", "Email", "NVARCHAR(60)", true, 15],
+    ["main", "Genre", "GenreId", "INTEGER", false, 1],
+    ["main", "Genre", "Name", "NVARCHAR(120)", true, 2],
+    ["main", "Invoice", "InvoiceId", "INTEGER", false, 1],
+    ["main", "Invoice", "CustomerId", "INTEGER", false, 2],
+    ["main", "Invoice", "InvoiceDate", "DATETIME", false, 3],
+    ["main", "Invoice", "BillingAddress", "NVARCHAR(70)", true, 4],
+    ["main", "Invoice", "BillingCity", "NVARCHAR(40)", true, 5],
+    ["main", "Invoice", "BillingState", "NVARCHAR(40)", true, 6],
+    ["main", "Invoice", "BillingCountry", "NVARCHAR(40)", true, 7],
+    ["main", "Invoice", "BillingPostalCode", "NVARCHAR(10)", true, 8],
+    ["main", "Invoice", "Total", "NUMERIC(10,2)", false, 9],
+    ["main", "InvoiceLine", "InvoiceLineId", "INTEGER", false, 1],
+    ["main", "InvoiceLine", "InvoiceId", "INTEGER", false, 2],
+    ["main", "InvoiceLine", "TrackId", "INTEGER", false, 3],
+    ["main", "InvoiceLine", "UnitPrice", "NUMERIC(10,2)", false, 4],
+    ["main", "InvoiceLine", "Quantity", "INTEGER", false, 5],
+    ["main", "MediaType", "MediaTypeId", "INTEGER", false, 1],
+    ["main", "MediaType", "Name", "NVARCHAR(120)", true, 2],
+    ["main", "Playlist", "PlaylistId", "INTEGER", false, 1],
+    ["main", "Playlist", "Name", "NVARCHAR(120)", true, 2],
+    ["main", "PlaylistTrack", "PlaylistId", "INTEGER", false, 1],
+    ["main", "PlaylistTrack", "TrackId", "INTEGER", false, 2],
+    ["main", "Track", "TrackId", "INTEGER", false, 1],
+    ["main", "Track", "Name", "NVARCHAR(200)", false, 2],
+    ["main", "Track", "AlbumId", "INTEGER", true, 3],
+    ["main", "Track", "MediaTypeId", "INTEGER", false, 4],
+    ["main", "Track", "GenreId", "INTEGER", true, 5],
+    ["main", "Track", "Composer", "NVARCHAR(220)", true, 6],
+    ["main", "Track", "Milliseconds", "INTEGER", false, 7],
+    ["main", "Track", "Bytes", "INTEGER", true, 8],
+    ["main", "Track", "UnitPrice", "NUMERIC(10,2)", false, 9]
+   ]
+  },
+  "views": {
+   "columns": [["table_schema", "object"], ["table_name", "object"], ["view_definition", "object"]],
+   "rows": []
+  },
+  "queries": {
+   "columns": [["end_time", "object"], ["query_text", "object"]],
+   "rows": []
+  },
+  "pks": {
+   "columns": [["table_schema", "object"], ["table_name", "object"], ["column_name", "object"], ["ordinal_position", "int64"]],
+   "rows": [
+    ["main", "Album", "AlbumId", 1],
+    ["main", "Artist", "ArtistId", 1],
+    ["main", "Customer", "CustomerId", 1],
+    ["main", "Employee", "EmployeeId", 1],
+    ["main", "Genre", "GenreId", 1],
+    ["main", "Invoice", "InvoiceId", 1],
+    ["main", "InvoiceLine", "InvoiceLineId", 1],
+    ["main", "MediaType", "MediaTypeId", 1],
+    ["main", "Playlist", "PlaylistId", 1],
+    ["main", "PlaylistTrack", "PlaylistId", 1],
+    ["main", "PlaylistTrack", "TrackId", 2],
+    ["main", "Track", "TrackId", 1]
+   ]
+  },
+  "fks": {
+   "columns": [["table_schema", "object"], ["table_name", "object"], ["column_name", "object"], ["referenced_schema", "object"], ["referenced_table", "object"], ["referenced_column", "object"]],
+   "rows": [
+    ["main", "Album", "ArtistId", "main", "Artist", "ArtistId"],
+    ["main", "Customer", "SupportRepId", "main", "Employee", "EmployeeId"],
+    ["main", "Employee", "ReportsTo", "main", "Employee", "EmployeeId"],
+    ["main", "Invoice", "CustomerId", "main", "Customer", "CustomerId"],
+    ["main", "InvoiceLine", "TrackId", "main", "Track", "TrackId"],
+    ["main", "InvoiceLine", "InvoiceId", "main", "Invoice", "InvoiceId"],
+    ["main", "PlaylistTrack", "TrackId", "main", "Track", "TrackId"],
+    ["main", "PlaylistTrack", "PlaylistId", "main", "Playlist", "PlaylistId"],
+    ["main", "Track", "MediaTypeId", "main", "MediaType", "MediaTypeId"],
+    ["main", "Track", "GenreId", "main", "Genre", "GenreId"],
+    ["main", "Track", "AlbumId", "main", "Album", "AlbumId"]
+   ]
+  }
+ }
+}
